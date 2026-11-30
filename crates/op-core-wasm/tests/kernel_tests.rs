@@ -14,7 +14,8 @@ use op_core_wasm::WorkstationKernel;
 
 #[test]
 fn full_tt_limb_knee_patella_qa_and_contoured_trimlines() {
-    let tt = synthetic::generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, false, true, 44, 64, 0);
+    let tt = synthetic::generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, false, true, 44, 64, 0)
+        .expect("TT limb should generate");
     assert!(tt.mesh.is_watertight_manifold());
     assert!(tt.mesh.signed_volume() > 0.0);
 
@@ -47,7 +48,8 @@ fn full_tt_limb_knee_patella_qa_and_contoured_trimlines() {
         &tt.mesh,
         tt.landmark_coords.get("mpt").copied(),
         tt.landmark_coords.get("distal_end").copied(),
-    );
+    )
+    .expect("scan QA should succeed");
     assert_eq!(qa.status, "PASS", "QA errors: {:?}", qa.errors);
 
     for preset in ["ptb", "ptb_sc", "ptb_scsp"] {
@@ -72,7 +74,8 @@ fn full_tt_limb_knee_patella_qa_and_contoured_trimlines() {
 
 #[test]
 fn afo_anatomical_heel_arch_forefoot_and_shell() {
-    let afo0 = synthetic::generate_foot_ankle_mesh(0.0, 0.0, 240.0, 230.0, 56, 60);
+    let afo0 = synthetic::generate_foot_ankle_mesh(0.0, 0.0, 240.0, 230.0, 56, 60, 0)
+        .expect("neutral foot-ankle mesh should generate");
     assert!(afo0.mesh.is_watertight_manifold());
 
     let ach_y = afo0
@@ -91,8 +94,10 @@ fn afo_anatomical_heel_arch_forefoot_and_shell() {
         .fold(f64::INFINITY, f64::min);
     assert!(ach_y - heel_y > 10.0);
 
-    let afo_pf = synthetic::generate_foot_ankle_mesh(12.0, 5.0, 240.0, 230.0, 56, 60);
-    let neutral = rectify::apply_afo_posture(&afo_pf.mesh, 12.0, 5.0, 10.0);
+    let afo_pf = synthetic::generate_foot_ankle_mesh(12.0, 5.0, 240.0, 230.0, 56, 60, 0)
+        .expect("plantarflexed foot-ankle mesh should generate");
+    let neutral = rectify::apply_afo_posture(&afo_pf.mesh, 12.0, 5.0, 10.0)
+        .expect("AFO posture correction should succeed");
     let sh = shell::build_afo_shell(&neutral, 4.5, 2.5, 10.0).expect("AFO shell should build");
     assert!(sh.shell_mesh.is_watertight_manifold());
     assert!(sh.shell_mesh.signed_volume() > 0.0);
@@ -101,7 +106,8 @@ fn afo_anatomical_heel_arch_forefoot_and_shell() {
 
 #[test]
 fn sculpt_strokes_taubin_smoothing_and_dual_cam_exports() {
-    let tt = synthetic::generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, false, true, 44, 64, 3);
+    let tt = synthetic::generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, false, true, 44, 64, 3)
+        .expect("TT limb should generate");
     let n0 = tt.mesh.vertex_normals();
     let pt_add = tt.landmark_coords["tibial_crest"];
     let pt_rem = tt.landmark_coords["popliteal"];
@@ -260,7 +266,8 @@ fn workstation_kernel_end_to_end_tt_tf_afo_and_upload() {
     assert_eq!(afo_build["lint"]["passed"], true);
 
     // STL upload roundtrip
-    let raw = synthetic::generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, true, false, 44, 64, 2);
+    let raw = synthetic::generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, true, false, 44, 64, 2)
+        .expect("raw TT limb should generate");
     let stl_bytes = mesh::write_binary_stl_bytes(&raw.mesh, "upload test");
     let up_str = kernel.upload_stl_bytes(&stl_bytes).expect("upload STL");
     let up: serde_json::Value = serde_json::from_str(&up_str).expect("parse upload");

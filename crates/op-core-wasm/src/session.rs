@@ -1,26 +1,19 @@
 //! Stateful in-memory clinical workstation session coordinating Scan QA, rectification, and CAM.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 
+use op_core::{math3d, mesh, OpError, OpResult, TriMesh, Vec3};
+use op_rectify::recipe::{self, OpRecipe};
+use op_rectify::rectify;
+use op_rectify::scan_qa::{self, ScanQaReport};
+use op_rectify::shell;
+use op_rectify::synthetic;
 use serde::Serialize;
-use serde_json::Map;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::carver_cam;
 use crate::export_3mf;
 use crate::linter;
-use crate::math3d;
-use crate::math3d::Vec3;
-use crate::mesh;
-use crate::mesh::TriMesh;
-use crate::recipe;
-use crate::recipe::OpRecipe;
-use crate::rectify;
-use crate::scan_qa;
-use crate::scan_qa::ScanQaReport;
-use crate::shell;
-use crate::synthetic;
 
 #[derive(Debug, Clone, Serialize)]
 struct MeshBoundsPayload {
@@ -101,7 +94,7 @@ pub struct WorkstationKernel {
     qa_report: Option<ScanQaReport>,
     baseline_recipe: Option<OpRecipe>,
     current_recipe: Option<OpRecipe>,
-    artifacts: HashMap<String, Vec<u8>>,
+    artifacts: BTreeMap<String, Vec<u8>>,
 }
 
 impl WorkstationKernel {
@@ -111,10 +104,10 @@ impl WorkstationKernel {
     }
 
     /// Loads a procedural clinical limb/foot sample (`"tt"`, `"tf"`, or `"afo"`) and returns JSON.
-    pub fn load_sample(&mut self, device: &str) -> Result<String, String> {
+    pub fn load_sample(&mut self, device: &str) -> OpResult<String> {
         let (aligned, qa_rep, mut rec) = if device == "afo" {
-            let case = synthetic::generate_foot_ankle_mesh(12.0, 5.0, 240.0, 230.0, 56, 60);
-            let slices = scan_qa::measure_circumferences(&case.mesh, 220.0, 20.0, 140.0);
+            let case = synthetic::generate_foot_ankle_mesh(12.0, 5.0, 240.0, 230.0, 56, 60, 0)?;
+            let slices = scan_qa::measure_circumferences(&case.mesh, 220.0, 20.0, 140.0)?;
             let qa = ScanQaReport {
                 status: "PASS".to_string(),
                 floater_components_removed: 0,
@@ -130,12 +123,12 @@ impl WorkstationKernel {
             let r = recipe::default_recipe_for_device("afo", &case.landmark_coords);
             (case.mesh, qa, r)
         } else if device == "tf" {
-            let case = synthetic::generate_transfemoral_limb(235.0, 68.0, 95.0, false, 58, 64, 7);
+            let case = synthetic::generate_transfemoral_limb(235.0, 68.0, 95.0, false, 58, 64, 7)?;
             let (al, qa) = scan_qa::run_scan_qa(
                 &case.mesh,
                 case.landmark_coords.get("mpt").copied(),
                 case.landmark_coords.get("distal_end").copied(),
-            );
+            )?;
             let aligned_lms =
                 remap_landmarks(&case.landmarks, &case.mesh, &al, &case.landmark_coords);
             let r = recipe::default_recipe_for_device("tf", &aligned_lms);
@@ -143,12 +136,12 @@ impl WorkstationKernel {
         } else {
             let case = synthetic::generate_transtibial_limb(
                 180.0, 54.0, 34.0, 35.0, false, true, 44, 64, 0,
-            );
+            )?;
             let (al, qa) = scan_qa::run_scan_qa(
                 &case.mesh,
                 case.landmark_coords.get("mpt").copied(),
                 case.landmark_coords.get("distal_end").copied(),
-            );
+            )?;
             let aligned_lms =
                 remap_landmarks(&case.landmarks, &case.mesh, &al, &case.landmark_coords);
             let r = recipe::default_recipe_for_device("tt", &aligned_lms);
@@ -169,13 +162,13 @@ impl WorkstationKernel {
         self.baseline_recipe = Some(rec.clone());
         self.current_recipe = Some(rec);
 
-        serde_json::to_string(&payload).map_err(|e| e.to_string())
+        serde_json::to_string(&payload).map_err(OpError::from)
     }
 
     /// Parses uploaded binary/ASCII STL bytes, runs chairside Scan QA, and initializes a session.
-    pub fn upload_stl_bytes(&mut self, stl_bytes: &[u8]) -> Result<String, String> {
+    pub fn upload_stl_bytes(&mut self, stl_bytes: &[u8]) -> OpResult<String> {
         let raw_mesh = mesh::read_stl_bytes(stl_bytes, 1e-5)?;
-        let (aligned, qa_rep) = scan_qa::run_scan_qa(&raw_mesh, None, None);
+        let (aligned, qa_rep) = scan_qa::run_scan_qa(&raw_mesh, None, None)?;
         let mut rec = recipe::default_recipe_for_device("tt", &BTreeMap::new());
         rec.scan_sha256 = recipe::mesh_sha256_hex(&aligned);
 
@@ -192,16 +185,16 @@ impl WorkstationKernel {
         self.baseline_recipe = Some(rec.clone());
         self.current_recipe = Some(rec);
 
-        serde_json::to_string(&payload).map_err(|e| e.to_string())
+        serde_json::to_string(&payload).map_err(OpError::from)
     }
 
     /// Applies an `.oprecipe.json` string to the canonical scan and returns rectified mesh + deltas.
-    pub fn rectify(&mut self, recipe_json: &str) -> Result<String, String> {
+    pub fn rectify(&mut self, recipe_json: &str) -> OpResult<String> {
         let canonical = self
             .canonical_mesh
             .as_ref()
-            .ok_or_else(|| "No scan loaded in session".to_string())?;
-        let rec: OpRecipe = serde_json::from_str(recipe_json).map_err(|e| e.to_string())?;
+            .ok_or_else(|| OpError::InvalidGeometry("No scan loaded in session".to_string()))?;
+        let rec = OpRecipe::from_json(recipe_json)?;
         let res = rectify::apply_recipe(canonical, &rec)?;
 
         let deltas: Vec<f64> = if res.rectified_mesh.vertices.len() == canonical.vertices.len() {
@@ -222,34 +215,34 @@ impl WorkstationKernel {
         let payload = serde_json::json!({
             "rectified": mesh_payload(&res.rectified_mesh, Some(&deltas)),
         });
-        serde_json::to_string(&payload).map_err(|e| e.to_string())
+        serde_json::to_string(&payload).map_err(OpError::from)
     }
 
     /// Computes structured diff JSON between the intake baseline recipe and `recipe_json`.
-    pub fn diff_recipe(&self, recipe_json: &str) -> Result<String, String> {
+    pub fn diff_recipe(&self, recipe_json: &str) -> OpResult<String> {
         let baseline = self
             .baseline_recipe
             .as_ref()
-            .ok_or_else(|| "No baseline recipe loaded".to_string())?;
-        let cur: OpRecipe = serde_json::from_str(recipe_json).map_err(|e| e.to_string())?;
+            .ok_or_else(|| OpError::InvalidRecipe("No baseline recipe loaded".to_string()))?;
+        let cur = OpRecipe::from_json(recipe_json)?;
         let diff = recipe::diff_recipes(baseline, &cur);
-        serde_json::to_string(&serde_json::json!({ "diff": diff })).map_err(|e| e.to_string())
+        serde_json::to_string(&serde_json::json!({ "diff": diff })).map_err(OpError::from)
     }
 
     /// Compiles watertight shell, `.3mf`, carver positive/G-code, safety lint, and PDF dossier.
-    pub fn build(&mut self, recipe_json: &str, target: &str) -> Result<String, String> {
+    pub fn build(&mut self, recipe_json: &str, target: &str) -> OpResult<String> {
         let canonical = self
             .canonical_mesh
             .as_ref()
-            .ok_or_else(|| "No scan loaded in session".to_string())?
+            .ok_or_else(|| OpError::InvalidGeometry("No scan loaded in session".to_string()))?
             .clone();
         let qa_rep = self
             .qa_report
             .as_ref()
-            .ok_or_else(|| "No Scan QA report in session".to_string())?
+            .ok_or_else(|| OpError::InvalidGeometry("No Scan QA report in session".to_string()))?
             .clone();
 
-        let rec: OpRecipe = serde_json::from_str(recipe_json).map_err(|e| e.to_string())?;
+        let rec = OpRecipe::from_json(recipe_json)?;
         let res = rectify::apply_recipe(&canonical, &rec)?;
 
         let trimline_val = rec.shell.get("trimline");
@@ -292,15 +285,15 @@ impl WorkstationKernel {
 
         self.artifacts.insert(
             "rectified_positive.stl".to_string(),
-            mesh::write_binary_stl_bytes(&res.rectified_mesh, "op-core rectified positive"),
+            mesh::try_write_binary_stl_bytes(&res.rectified_mesh, "op-core rectified positive")?,
         );
         self.artifacts.insert(
             "recipe.oprecipe.json".to_string(),
-            (serde_json::to_string_pretty(&rec).unwrap_or_default() + "\n").into_bytes(),
+            (rec.to_json_pretty()? + "\n").into_bytes(),
         );
         self.artifacts.insert(
             "device_shell.stl".to_string(),
-            mesh::write_binary_stl_bytes(&sh.shell_mesh, "op-core device shell"),
+            mesh::try_write_binary_stl_bytes(&sh.shell_mesh, "op-core device shell")?,
         );
         let threemf_name = format!("device_{target}.3mf");
         let threemf_bytes =
@@ -336,7 +329,7 @@ impl WorkstationKernel {
             )?;
             self.artifacts.insert(
                 "carver_positive.stl".to_string(),
-                mesh::write_binary_stl_bytes(&carver.positive_mesh, "op-core carver positive"),
+                mesh::try_write_binary_stl_bytes(&carver.positive_mesh, "op-core carver positive")?,
             );
             let cam =
                 carver_cam::generate_4axis_gcode_and_simulate(&carver.positive_mesh, 4.0, 2.0, 60);
@@ -390,7 +383,7 @@ impl WorkstationKernel {
             "hardware_metrics": sh.hardware_metrics,
             "downloads": Value::Object(downloads),
         });
-        serde_json::to_string(&payload).map_err(|e| e.to_string())
+        serde_json::to_string(&payload).map_err(OpError::from)
     }
 
     /// Returns generated artifact bytes (STL, 3MF, G-code, JSON, MD, PDF) by filename.

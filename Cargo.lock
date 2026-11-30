@@ -287,6 +287,8 @@ dependencies = [
 name = "op-core-wasm"
 version = "0.1.0"
 dependencies = [
+ "op-core",
+ "op-rectify",
  "serde",
  "serde_json",
  "wasm-bindgen",

@@ -6,12 +6,10 @@ use std::fmt::Write;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::math3d;
-use crate::math3d::Vec3;
-use crate::mesh::TriMesh;
-use crate::recipe::OpRecipe;
-use crate::scan_qa::ScanQaReport;
-use crate::shell;
+use op_core::{math3d, TriMesh, Vec3};
+use op_rectify::recipe::OpRecipe;
+use op_rectify::scan_qa::ScanQaReport;
+use op_rectify::shell;
 
 /// Pre-print structural and geometric safety check results.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::mesh::TriMesh;
+use op_core::{OpError, OpResult, TriMesh};
 
 fn xml_escape(input: &str) -> String {
     input
@@ -158,10 +158,13 @@ pub fn export_3mf_bytes(
     target: &str,
     infill_pct: u32,
     wall_loops: u32,
-) -> Result<Vec<u8>, String> {
+) -> OpResult<Vec<u8>> {
+    shell_mesh.validate()?;
+    modifier_mesh.validate()?;
     if target != "prusaslicer" && target != "orcaslicer" {
-        return Err(format!(
-            "Unsupported slicer target {target:?}; choose prusaslicer or orcaslicer"
+        return Err(OpError::invalid_parameter(
+            "target",
+            format!("Unsupported slicer target {target:?}; choose prusaslicer or orcaslicer"),
         ));
     }
 

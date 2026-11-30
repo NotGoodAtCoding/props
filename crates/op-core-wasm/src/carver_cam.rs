@@ -7,9 +7,9 @@ use std::fmt::Write;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::math3d;
-use crate::math3d::Vec3;
-use crate::mesh::TriMesh;
+use op_core::math3d;
+use op_core::TriMesh;
+use op_core::Vec3;
 
 /// Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
