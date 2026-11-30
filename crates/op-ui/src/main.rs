@@ -3,6 +3,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
+        depth_buffer: op_ui::viewport::VIEWPORT_DEPTH_BUFFER_BITS,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([960.0, 640.0])

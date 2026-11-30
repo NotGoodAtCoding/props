@@ -1,6 +1,6 @@
 //! Dual-target `eframe::App` implementing the 4-step O&P clinician wizard.
 
-use egui::{Color32, Pos2, Rect, RichText, Stroke, Vec2 as EguiVec2};
+use egui::{Color32, RichText};
 use op_core::{OpError, TriMesh};
 use op_mfg::{LinerMaterialProfile, SlicerTarget, SocketMaterialProfile};
 
@@ -9,6 +9,7 @@ use crate::project_io;
 use crate::state::{
     ClinicianState, DeviceKind, LinerSkinOption, WizardStep,
 };
+use crate::viewport::ViewportState;
 
 #[cfg(target_arch = "wasm32")]
 use std::{cell::RefCell, rc::Rc};
@@ -20,6 +21,7 @@ use crate::project_io::wasm::{BrowserUpload, UploadKind};
 pub struct OpUiApp {
     pub state: ClinicianState,
     pub jobs: JobRunner,
+    pub viewport: ViewportState,
     pub last_progress: Option<JobProgress>,
     pub last_job_summary: Option<String>,
     pub native_opproj_dir: String,
@@ -38,10 +40,12 @@ impl OpUiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = Self::new_headless();
+        app.viewport.init_wgpu(cc);
         // Pre-load deterministic TT sample so browser/portfolio visitors see live anatomy immediately.
         if let Err(err) = app.state.load_sample(DeviceKind::Transtibial) {
             app.state.last_error = Some(err.to_string());
         }
+        app.viewport.sync_from_state(&app.state);
         app
     }
 
@@ -50,6 +54,7 @@ impl OpUiApp {
         Self {
             state: ClinicianState::new(),
             jobs: JobRunner::Idle,
+            viewport: ViewportState::new(),
             last_progress: None,
             last_job_summary: None,
             native_opproj_dir: "patient_project.opproj".to_string(),
@@ -866,7 +871,7 @@ impl OpUiApp {
         }
     }
 
-    fn draw_central_preview(&self, ui: &mut egui::Ui) {
+    fn draw_central_preview(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Project: {}", self.state.project_name)).strong());
@@ -888,45 +893,7 @@ impl OpUiApp {
                 ));
             });
             ui.separator();
-
-            // Clean 2D sagittal (Y-Z) wireframe silhouette preview until TASK-011 mounts wgpu 3D viewport.
-            let avail = ui.available_size();
-            let (rect, _resp) = ui.allocate_exact_size(
-                EguiVec2::new(avail.x.max(200.0), avail.y.max(200.0)),
-                egui::Sense::hover(),
-            );
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 6.0, Color32::from_rgb(20, 24, 32));
-
-            let active_mesh = self
-                .state
-                .liner_mesh
-                .as_ref()
-                .or_else(|| {
-                    self.state
-                        .rectification
-                        .as_ref()
-                        .map(|r| &r.rectified_mesh)
-                })
-                .or(self.state.canonical_mesh.as_ref());
-
-            if let Some(mesh) = active_mesh {
-                draw_sagittal_preview(
-                    &painter,
-                    rect,
-                    mesh,
-                    self.state.socket_mesh.as_ref(),
-                    &self.state.landmarks,
-                );
-            } else {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "No scan loaded.\nUse Step 1 (Import & Align) to load TT / TF / AFO or upload STL.",
-                    egui::FontId::proportional(16.0),
-                    Color32::GRAY,
-                );
-            }
+            self.viewport.show(ui, &self.state);
         });
     }
 }
@@ -948,78 +915,4 @@ fn mesh_stat(mesh: &Option<TriMesh>) -> String {
     mesh.as_ref()
         .map(|m| format!("{} tris", m.faces.len()))
         .unwrap_or_else(|| "--".to_string())
-}
-
-fn draw_sagittal_preview(
-    painter: &egui::Painter,
-    rect: Rect,
-    primary: &TriMesh,
-    socket: Option<&TriMesh>,
-    landmarks: &std::collections::BTreeMap<String, op_core::Vec3>,
-) {
-    let (mut bmin, mut bmax) = primary.bounds();
-    if let Some(sock) = socket {
-        let (smin, smax) = sock.bounds();
-        bmin.y = bmin.y.min(smin.y);
-        bmin.z = bmin.z.min(smin.z);
-        bmax.y = bmax.y.max(smax.y);
-        bmax.z = bmax.z.max(smax.z);
-    }
-    let span_y = (bmax.y - bmin.y).max(1.0) as f32;
-    let span_z = (bmax.z - bmin.z).max(1.0) as f32;
-    let pad = 28.0_f32;
-    let scale = ((rect.width() - 2.0 * pad) / span_y)
-        .min((rect.height() - 2.0 * pad) / span_z)
-        .max(0.1);
-    let cy = 0.5 * (bmin.y + bmax.y) as f32;
-    let cz = 0.5 * (bmin.z + bmax.z) as f32;
-
-    let project = |y: f64, z: f64| -> Pos2 {
-        Pos2::new(
-            rect.center().x + (y as f32 - cy) * scale,
-            rect.center().y - (z as f32 - cz) * scale,
-        )
-    };
-
-    if let Some(sock) = socket {
-        let stride = (sock.faces.len() / 2500).max(1);
-        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 175, 255, 70));
-        for &[a, b, c] in sock.faces.iter().step_by(stride) {
-            let p0 = project(sock.vertices[a].y, sock.vertices[a].z);
-            let p1 = project(sock.vertices[b].y, sock.vertices[b].z);
-            let p2 = project(sock.vertices[c].y, sock.vertices[c].z);
-            painter.line_segment([p0, p1], stroke);
-            painter.line_segment([p1, p2], stroke);
-        }
-    }
-
-    let stride = (primary.faces.len() / 3000).max(1);
-    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(80, 220, 165, 95));
-    for &[a, b, c] in primary.faces.iter().step_by(stride) {
-        let p0 = project(primary.vertices[a].y, primary.vertices[a].z);
-        let p1 = project(primary.vertices[b].y, primary.vertices[b].z);
-        let p2 = project(primary.vertices[c].y, primary.vertices[c].z);
-        painter.line_segment([p0, p1], stroke);
-        painter.line_segment([p1, p2], stroke);
-    }
-
-    for (name, v) in landmarks {
-        let pos = project(v.y, v.z);
-        painter.circle_filled(pos, 4.0, Color32::YELLOW);
-        painter.text(
-            pos + EguiVec2::new(6.0, -4.0),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::FontId::monospace(11.0),
-            Color32::YELLOW,
-        );
-    }
-
-    painter.text(
-        rect.left_top() + EguiVec2::new(10.0, 10.0),
-        egui::Align2::LEFT_TOP,
-        "Sagittal (+Y Anterior / +Z Proximal) Preview",
-        egui::FontId::proportional(12.0),
-        Color32::LIGHT_GRAY,
-    );
 }

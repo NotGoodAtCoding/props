@@ -2923,10 +2923,12 @@ dependencies = [
 name = "op-ui"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "eframe",
  "egui",
  "js-sys",
  "log",
+ "naga",
  "nalgebra",
  "op-core",
  "op-lattice",
