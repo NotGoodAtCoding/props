@@ -3395,6 +3395,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "op-rve"
+version = "0.1.0"
+dependencies = [
+ "approx",
+ "faer",
+ "nalgebra",
+ "op-core",
+ "op-fem-core",
+ "op-lattice",
+ "serde",
+]
+
+[[package]]
 name = "op-ui"
 version = "0.1.0"
 dependencies = [

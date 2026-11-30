@@ -1,0 +1,21 @@
+//! Periodic voxel Representative Volume Element (RVE) meshing and homogenization
+//! for O&P TPU lattice unit cells.
+//!
+//! Coordinates are strictly in millimeters (`mm`, right-handed Z-up with `+Z` axial/build axis),
+//! forces in Newtons (`N`), and moduli/stresses in Megapascals (`MPa` = `N/mm^2`).
+//!
+//! Under `--no-default-features`, this crate compiles cleanly on `wasm32-unknown-unknown`
+//! without `faer`, `op-fem-core`, or `op-lattice`.
+
+#[cfg(feature = "native")]
+pub mod pbc;
+#[cfg(feature = "native")]
+pub mod voxel_rve;
+
+#[cfg(feature = "native")]
+pub use pbc::{
+    solve_pbc_linear, solve_pbc_linear_per_element, OrthotropicProperties, PbcDofMap,
+    PbcLinearResult, PbcModeSolution,
+};
+#[cfg(feature = "native")]
+pub use voxel_rve::{PeriodicNodePair, PeriodicVoxelMesh, VoxelGridSpec};

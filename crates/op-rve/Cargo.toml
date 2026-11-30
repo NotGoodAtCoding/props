@@ -1,0 +1,21 @@
+[package]
+name = "op-rve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Periodic voxel RVE meshing, linear/nonlinear PBC homogenization, buckling-onset detection, and pre-baked orthotropic TPU lookup table."
+
+[features]
+default = ["native"]
+native = ["dep:faer", "dep:op-fem-core", "dep:op-lattice"]
+
+[dependencies]
+faer = { version = "0.24", optional = true }
+nalgebra.workspace = true
+op-core = { path = "../op-core" }
+op-fem-core = { path = "../op-fem-core", optional = true }
+op-lattice = { path = "../op-lattice", optional = true }
+serde.workspace = true
+
+[dev-dependencies]
+approx = "0.5"
