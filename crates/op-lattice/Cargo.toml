@@ -15,3 +15,6 @@ nalgebra.workspace = true
 op-core = { path = "../op-core" }
 rayon = { version = "1.12", optional = true }
 serde.workspace = true
+
+[dev-dependencies]
+op-rectify = { path = "../op-rectify", features = ["sdf"] }
