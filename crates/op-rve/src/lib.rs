@@ -8,10 +8,17 @@
 //! without `faer`, `op-fem-core`, or `op-lattice`.
 
 #[cfg(feature = "native")]
+pub mod buckling;
+#[cfg(feature = "native")]
 pub mod pbc;
 #[cfg(feature = "native")]
 pub mod voxel_rve;
 
+#[cfg(feature = "native")]
+pub use buckling::{
+    solve_pbc_buckling, solve_pbc_buckling_per_element, BucklingCriterion, BucklingStepReport,
+    PbcBucklingConfig, PbcBucklingResult, PbcCompressionMode,
+};
 #[cfg(feature = "native")]
 pub use pbc::{
     solve_pbc_linear, solve_pbc_linear_per_element, OrthotropicProperties, PbcDofMap,
