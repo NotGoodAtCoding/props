@@ -1,0 +1,13 @@
+[package]
+name = "op-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared contracts, physical units, typed errors, spatial fields, and mesh bridges for the O&P CAD/CAM suite."
+
+[dependencies]
+bytemuck.workspace = true
+nalgebra.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
