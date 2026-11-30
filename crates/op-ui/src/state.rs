@@ -1,6 +1,8 @@
 //! Clinician wizard state machine, clinical parameters, and Stage 1/2/3 workflow integration.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 use nalgebra::Point3;
 use op_core::{
@@ -342,6 +344,60 @@ impl ClinicalParams {
     }
 }
 
+/// Summary of full 3D biomechanical FEA optimization (`op-macro-fea`) or bundled demo results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeaOptimizationSummary {
+    pub source_label: String,
+    pub baseline_peak_pressure_mpa: f64,
+    pub optimized_peak_pressure_mpa: f64,
+    pub baseline_crest_pressure_mpa: f64,
+    pub optimized_crest_pressure_mpa: f64,
+    pub baseline_gain_fibular_pressure_mpa: f64,
+    pub optimized_gain_fibular_pressure_mpa: f64,
+    pub peak_pressure_reduction_pct: f64,
+    pub crest_pressure_reduction_pct: f64,
+    pub solve_time_secs: f64,
+    pub node_count: usize,
+    pub element_count: usize,
+    pub is_precomputed_demo: bool,
+}
+
+impl FeaOptimizationSummary {
+    /// Bundled pre-computed TT biomechanical FEA benchmark summary (used for instant WASM demo display).
+    pub fn precomputed_tt_demo() -> Self {
+        Self {
+            source_label: "Pre-computed Demo FEA (Synthetic TT Limb, Stance + +/-5% Volume)".to_string(),
+            baseline_peak_pressure_mpa: 0.6823,
+            optimized_peak_pressure_mpa: 0.4149,
+            baseline_crest_pressure_mpa: 0.3255,
+            optimized_crest_pressure_mpa: 0.1193,
+            baseline_gain_fibular_pressure_mpa: 3.2443,
+            optimized_gain_fibular_pressure_mpa: 0.5669,
+            peak_pressure_reduction_pct: 39.2,
+            crest_pressure_reduction_pct: 63.3,
+            solve_time_secs: 9.54,
+            node_count: 660,
+            element_count: 2448,
+            is_precomputed_demo: true,
+        }
+    }
+}
+
+/// Complete inputs extracted from [`ClinicianState`] for native biomechanical FEA optimization.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct FeaJobInput {
+    pub limb_mesh: TriMesh,
+    pub coupled_sdfs: CoupledSdfs,
+    pub landmarks: ClinicalLandmarks,
+    pub liner_thickness_mm: f64,
+    pub bony_relief_softness: f64,
+    pub volume_swing_accommodation: f64,
+    pub blend_spec: BlendLatticeSpec,
+    pub liner_material: LinerMaterialProfile,
+    pub seed: u64,
+}
+
 /// Complete inputs extracted from [`ClinicianState`] for launching a native or WASM lattice job.
 #[derive(Debug, Clone)]
 pub struct LatticeJobInput {
@@ -357,6 +413,8 @@ pub struct LatticeJobInput {
     pub advanced: AdvancedParams,
     pub z_min_mm: f64,
     pub z_max_mm: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fea_plan: Option<Arc<op_macro_fea::OptimizedLinerPlan>>,
 }
 
 /// Full stateful session for the 4-step dual-target O&P clinician wizard.
@@ -372,6 +430,10 @@ pub struct ClinicianState {
     pub recipe: Option<OpRecipe>,
     pub rectification: Option<RectificationResult>,
     pub coupled_sdfs: Option<CoupledSdfs>,
+    pub fea_summary: Option<FeaOptimizationSummary>,
+    pub fea_revision: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fea_plan: Option<Arc<op_macro_fea::OptimizedLinerPlan>>,
     pub liner_mesh: Option<TriMesh>,
     pub socket_mesh: Option<TriMesh>,
     pub liner_dfm: Option<DfmReport>,
@@ -404,6 +466,10 @@ impl ClinicianState {
             recipe: None,
             rectification: None,
             coupled_sdfs: None,
+            fea_summary: None,
+            fea_revision: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            fea_plan: None,
             liner_mesh: None,
             socket_mesh: None,
             liner_dfm: None,
@@ -550,6 +616,9 @@ impl ClinicianState {
         self.baseline_recipe = Some(rec.clone());
         self.recipe = Some(rec);
         self.clear_downstream_from_rectify();
+        if cfg!(target_arch = "wasm32") && device == DeviceKind::Transtibial {
+            self.load_precomputed_fea_demo();
+        }
         self.step = WizardStep::ImportAndAlign;
         self.last_error = None;
         self.status_message = format!("Loaded {} sample (Scan QA PASS).", device.label());
@@ -705,7 +774,76 @@ impl ClinicianState {
             advanced: self.params.advanced.clone(),
             z_min_mm,
             z_max_mm,
+            #[cfg(not(target_arch = "wasm32"))]
+            fea_plan: self.fea_plan.clone(),
         })
+    }
+
+    /// Loads bundled pre-computed TT FEA benchmark summary (used on WASM alongside instant heuristic fields).
+    pub fn load_precomputed_fea_demo(&mut self) {
+        self.fea_summary = Some(FeaOptimizationSummary::precomputed_tt_demo());
+        self.fea_revision = self.fea_revision.wrapping_add(1);
+    }
+
+    /// Packages validated inputs for running native 3D biomechanical FEA (`op-macro-fea`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn build_fea_job_input(&self) -> OpResult<FeaJobInput> {
+        self.can_go_to(WizardStep::LinerAndLattice)?;
+        self.params.validate()?;
+        let limb_mesh = self
+            .rectification
+            .as_ref()
+            .map(|r| r.rectified_mesh.clone())
+            .or_else(|| self.canonical_mesh.clone())
+            .ok_or_else(|| OpError::InvalidGeometry("No rectified limb mesh available".to_string()))?;
+        let coupled = self
+            .coupled_sdfs
+            .as_ref()
+            .ok_or_else(|| OpError::InvalidGeometry("Coupled SDFs not built".to_string()))?
+            .clone();
+        let (landmarks, _) = self.resolve_clinical_landmarks()?;
+        let blend_spec = self.params.to_blend_spec()?;
+        Ok(FeaJobInput {
+            limb_mesh,
+            coupled_sdfs: coupled,
+            landmarks,
+            liner_thickness_mm: self.params.liner_thickness_mm,
+            bony_relief_softness: self.params.bony_relief_softness,
+            volume_swing_accommodation: self.params.volume_swing_accommodation,
+            blend_spec,
+            liner_material: self.params.liner_material,
+            seed: self.params.advanced.seed,
+        })
+    }
+
+    /// Applies completed native biomechanical FEA optimization outputs to the clinician state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_fea_result(
+        &mut self,
+        summary: FeaOptimizationSummary,
+        plan: Arc<op_macro_fea::OptimizedLinerPlan>,
+    ) {
+        self.status_message = format!(
+            "Biomechanical FEA complete ({:.2} s): peak pressure {:.3} -> {:.3} MPa ({:.1}% reduction).",
+            summary.solve_time_secs,
+            summary.baseline_peak_pressure_mpa,
+            summary.optimized_peak_pressure_mpa,
+            summary.peak_pressure_reduction_pct
+        );
+        self.fea_summary = Some(summary);
+        self.fea_plan = Some(plan);
+        self.fea_revision = self.fea_revision.wrapping_add(1);
+        self.last_error = None;
+    }
+
+    /// Runs full native 3D biomechanical FEA synchronously (useful for headless workflows and tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_biomechanical_fea(&mut self) -> OpResult<FeaOptimizationSummary> {
+        let input = self.build_fea_job_input()?;
+        let out = crate::jobs::run_fea_job(&input)?;
+        let summary = out.summary.clone();
+        self.apply_fea_result(out.summary, out.plan);
+        Ok(summary)
     }
 
     /// Stores generated liner (and optional rigid outer socket) meshes and clears stale DFM/3MF outputs.
@@ -852,6 +990,12 @@ impl ClinicianState {
     fn clear_downstream_from_rectify(&mut self) {
         self.rectification = None;
         self.coupled_sdfs = None;
+        self.fea_summary = None;
+        self.fea_revision = self.fea_revision.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fea_plan = None;
+        }
         self.clear_downstream_from_lattice();
     }
 
@@ -1010,5 +1154,52 @@ mod tests {
             .dossier_markdown
             .as_deref()
             .is_some_and(|md| md.contains("Custom O&P Device Fabrication Dossier")));
+    }
+
+    #[test]
+    fn precomputed_fea_demo_and_native_fea_integration_work_cleanly() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+        // Pre-computed demo summary (used on WASM) is well-formed and reports >= 20% reduction.
+        state.load_precomputed_fea_demo();
+        let demo = state.fea_summary.as_ref().unwrap();
+        assert!(demo.is_precomputed_demo);
+        assert!(demo.peak_pressure_reduction_pct >= 20.0);
+
+        // Invalidation clears stale FEA results cleanly.
+        state.invalidate_rectification();
+        assert!(state.fea_summary.is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(state.fea_plan.is_none());
+
+        // Re-rectify and run full native biomechanical FEA on the Step 3 TT workflow.
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let summary = state.run_biomechanical_fea().unwrap();
+            assert!(!summary.is_precomputed_demo);
+            assert!(summary.peak_pressure_reduction_pct >= 20.0);
+            assert!(summary.optimized_peak_pressure_mpa < summary.baseline_peak_pressure_mpa);
+            assert!(state.fea_plan.is_some());
+
+            // Downstream lattice job input picks up the FEA-optimized plan, and viewport
+            // computes finite normalized FEA pressure/density scalars without errors.
+            let job_input = state.build_lattice_job_input().unwrap();
+            assert!(job_input.fea_plan.is_some());
+            let rect_mesh = &state.rectification.as_ref().unwrap().rectified_mesh;
+            let p_scalars = crate::viewport::compute_vertex_scalars(
+                rect_mesh,
+                &state,
+                0.0,
+                crate::viewport::HeatmapMode::HeuristicPressure,
+            )
+            .unwrap();
+            assert_eq!(p_scalars.len(), rect_mesh.vertices.len());
+            assert!(p_scalars.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        }
     }
 }

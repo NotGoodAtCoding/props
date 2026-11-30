@@ -129,6 +129,7 @@ struct ViewportSyncKey {
     nozzle_bits: u64,
     skin_mode: LinerSkinOption,
     liner_thickness_bits: u64,
+    fea_revision: u64,
 }
 
 fn landmarks_hash(landmarks: &std::collections::BTreeMap<String, op_core::Vec3>) -> u64 {
@@ -204,6 +205,38 @@ pub fn compute_vertex_scalars(
         HeatmapMode::HeuristicPressure
         | HeatmapMode::LatticeDensity
         | HeatmapMode::AirflowPorosity => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref plan) = state.fea_plan {
+                let min_d = plan.config.min_relative_density;
+                let span_d = (plan.config.max_relative_density - min_d).max(1e-6);
+                let p_norm_ref = plan.baseline_peak_pressure_mpa.max(1e-6);
+                let p_field = plan.pressure_field();
+                let d_field = plan.density_field();
+                let scalars = mesh
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let p = Point3::new(v.x, v.y, v.z);
+                        match mode {
+                            HeatmapMode::HeuristicPressure => {
+                                (p_field.eval(p) / p_norm_ref).clamp(0.0, 1.0) as f32
+                            }
+                            HeatmapMode::LatticeDensity => {
+                                let d = d_field.eval(p);
+                                ((d - min_d) / span_d).clamp(0.0, 1.0) as f32
+                            }
+                            HeatmapMode::AirflowPorosity => {
+                                let d = d_field.eval(p);
+                                let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
+                                (1.0 - norm_d) as f32
+                            }
+                            HeatmapMode::SocketLinerClearance => unreachable!(),
+                        }
+                    })
+                    .collect();
+                return Ok(scalars);
+            }
+
             let (landmarks, _) = state.resolve_clinical_landmarks()?;
             let cfg = state.params.to_heuristic_config()?;
             let heuristic = ClinicalHeuristicField::new(landmarks, cfg.clone())?;
@@ -447,6 +480,7 @@ impl ViewportState {
             nozzle_bits: state.params.nozzle_mm.to_bits(),
             skin_mode: state.params.liner_skin_mode,
             liner_thickness_bits: state.params.liner_thickness_mm.to_bits(),
+            fea_revision: state.fea_revision,
         };
 
         if self.last_sync_key.as_ref() == Some(&sync_key) {

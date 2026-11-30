@@ -11,10 +11,14 @@ pub mod state;
 pub mod viewport;
 
 pub use app::OpUiApp;
+#[cfg(not(target_arch = "wasm32"))]
+pub use jobs::{FeaJobOutput, FeaJobPoll, FeaJobRunner};
 pub use jobs::{JobPoll, JobProgress, JobRunner, LatticeJobOutput, TimeSlicedRunner};
+#[cfg(not(target_arch = "wasm32"))]
+pub use state::FeaJobInput;
 pub use state::{
-    AdvancedParams, ClinicalParams, ClinicianState, DeviceKind, LatticeJobInput, LinerSkinOption,
-    WizardStep,
+    AdvancedParams, ClinicalParams, ClinicianState, DeviceKind, FeaOptimizationSummary,
+    LatticeJobInput, LinerSkinOption, WizardStep,
 };
 pub use viewport::{HeatmapMode, ViewportState};
 

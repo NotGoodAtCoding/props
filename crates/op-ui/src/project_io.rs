@@ -7,7 +7,7 @@ use op_core::{read_stl_bytes, try_write_binary_stl_bytes, OpError, OpResult, Tri
 use op_rectify::{build_coupled_liner_socket_sdfs, OpRecipe, RectificationResult, ScanQaReport};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{ClinicalParams, ClinicianState, WizardStep};
+use crate::state::{ClinicalParams, ClinicianState, FeaOptimizationSummary, WizardStep};
 
 pub const OPPROJ_SCHEMA_VERSION: &str = "opproj-v1";
 
@@ -20,6 +20,8 @@ pub struct ProjectManifest {
     pub params: ClinicalParams,
     pub landmarks: BTreeMap<String, Vec3>,
     pub qa_report: Option<ScanQaReport>,
+    #[serde(default)]
+    pub fea_summary: Option<FeaOptimizationSummary>,
     pub status_message: String,
 }
 
@@ -45,6 +47,7 @@ pub fn build_manifest(state: &ClinicianState) -> OpResult<ProjectManifest> {
         params: state.params.clone(),
         landmarks: state.landmarks.clone(),
         qa_report: state.qa_report.clone(),
+        fea_summary: state.fea_summary.clone(),
         status_message: state.status_message.clone(),
     })
 }
@@ -146,6 +149,7 @@ fn restore_state(
     state.params = manifest.params;
     state.landmarks = manifest.landmarks;
     state.qa_report = manifest.qa_report;
+    state.fea_summary = manifest.fea_summary;
     state.baseline_recipe = baseline_recipe;
     state.recipe = recipe;
     state.canonical_mesh = canonical_mesh;

@@ -4,6 +4,8 @@ use egui::{Color32, RichText};
 use op_core::{OpError, TriMesh};
 use op_mfg::{LinerMaterialProfile, SlicerTarget, SocketMaterialProfile};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::jobs::{FeaJobPoll, FeaJobRunner};
 use crate::jobs::{JobPoll, JobProgress, JobRunner};
 use crate::project_io;
 use crate::state::{
@@ -21,8 +23,12 @@ use crate::project_io::wasm::{BrowserUpload, UploadKind};
 pub struct OpUiApp {
     pub state: ClinicianState,
     pub jobs: JobRunner,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fea_jobs: FeaJobRunner,
     pub viewport: ViewportState,
     pub last_progress: Option<JobProgress>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub last_fea_progress: Option<JobProgress>,
     pub last_job_summary: Option<String>,
     pub native_opproj_dir: String,
     #[cfg(target_arch = "wasm32")]
@@ -54,8 +60,12 @@ impl OpUiApp {
         Self {
             state: ClinicianState::new(),
             jobs: JobRunner::Idle,
+            #[cfg(not(target_arch = "wasm32"))]
+            fea_jobs: FeaJobRunner::Idle,
             viewport: ViewportState::new(),
             last_progress: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_fea_progress: None,
             last_job_summary: None,
             native_opproj_dir: "patient_project.opproj".to_string(),
             #[cfg(target_arch = "wasm32")]
@@ -65,6 +75,16 @@ impl OpUiApp {
 
     fn set_error(&mut self, err: impl std::fmt::Display) {
         self.state.last_error = Some(err.to_string());
+    }
+
+    fn reset_active_jobs(&mut self) {
+        self.jobs.cancel();
+        self.last_progress = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fea_jobs.cancel();
+            self.last_fea_progress = None;
+        }
     }
 
     fn poll_async_inputs_and_jobs(&mut self, ctx: &egui::Context) {
@@ -104,6 +124,27 @@ impl OpUiApp {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fea_jobs.is_running() {
+            match self.fea_jobs.poll() {
+                FeaJobPoll::Idle => {
+                    self.last_fea_progress = None;
+                }
+                FeaJobPoll::Running(prog) => {
+                    self.last_fea_progress = Some(prog);
+                    ctx.request_repaint();
+                }
+                FeaJobPoll::Done(out) => {
+                    self.last_fea_progress = None;
+                    self.state.apply_fea_result(out.summary, out.plan);
+                }
+                FeaJobPoll::Failed(err) => {
+                    self.last_fea_progress = None;
+                    self.set_error(err);
+                }
+            }
+        }
+
         // 2. Poll drag-and-dropped STL / .opproj.json files across native & WASM.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
@@ -114,8 +155,7 @@ impl OpUiApp {
                     match project_io::native::load_opproj_dir(path) {
                         Ok(loaded) => {
                             self.state = loaded;
-                            self.jobs.cancel();
-                            self.last_progress = None;
+                            self.reset_active_jobs();
                         }
                         Err(err) => self.set_error(err),
                     }
@@ -184,8 +224,7 @@ impl OpUiApp {
                                 Ok(snap) => match project_io::from_snapshot(snap) {
                                     Ok(loaded) => {
                                         self.state = loaded;
-                                        self.jobs.cancel();
-                                        self.last_progress = None;
+                                        self.reset_active_jobs();
                                     }
                                     Err(err) => self.set_error(err),
                                 },
@@ -208,8 +247,7 @@ impl OpUiApp {
             {
                 Ok(loaded) => {
                     self.state = loaded;
-                    self.jobs.cancel();
-                    self.last_progress = None;
+                    self.reset_active_jobs();
                 }
                 Err(err) => self.set_error(err),
             }
@@ -246,7 +284,7 @@ impl OpUiApp {
                                 match project_io::native::load_opproj_dir(&dir) {
                                     Ok(loaded) => {
                                         self.state = loaded;
-                                        self.jobs.cancel();
+                                        self.reset_active_jobs();
                                     }
                                     Err(err) => self.set_error(err),
                                 }
@@ -541,8 +579,7 @@ impl OpUiApp {
 
         if changed {
             self.state.invalidate_rectification();
-            self.jobs.cancel();
-            self.last_progress = None;
+            self.reset_active_jobs();
             self.last_job_summary = None;
         }
 
@@ -693,6 +730,104 @@ impl OpUiApp {
                     ui.add(egui::DragValue::new(&mut adv.seed).speed(1));
                 });
             });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("Biomechanical FEA Optimization").strong());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.fea_jobs.is_running() {
+                let can_run_fea = !self.jobs.is_running();
+                if ui
+                    .add_enabled(can_run_fea, egui::Button::new("Run Full Biomechanical FEA"))
+                    .clicked()
+                {
+                    match self.state.build_fea_job_input() {
+                        Ok(input) => {
+                            if let Err(err) = self.fea_jobs.start(input) {
+                                self.set_error(err);
+                            } else {
+                                self.state.last_error = None;
+                                self.state.status_message =
+                                    "Running 3D biomechanical FEA (Stance, -5%, +5%)...".to_string();
+                            }
+                        }
+                        Err(err) => self.set_error(err),
+                    }
+                }
+            } else {
+                if let Some(ref prog) = self.last_fea_progress {
+                    ui.label(RichText::new(&prog.phase).strong());
+                    ui.add(
+                        egui::ProgressBar::new(prog.fraction)
+                            .show_percentage()
+                            .animate(true),
+                    );
+                    ui.small(&prog.detail);
+                } else {
+                    ui.add(egui::ProgressBar::new(0.1).animate(true));
+                }
+                if ui.button("Cancel FEA").clicked() {
+                    self.fea_jobs.cancel();
+                    self.last_fea_progress = None;
+                    self.state.status_message = "Biomechanical FEA cancelled.".to_string();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            ui.small(
+                "Browser WASM uses instant heuristic pressure fields. Full Neo-Hookean FEA solving is available on native desktop.",
+            );
+            if self.state.fea_summary.is_none() && ui.button("Load Pre-Computed TT FEA Demo").clicked() {
+                self.state.load_precomputed_fea_demo();
+            }
+        }
+
+        if let Some(ref fea) = self.state.fea_summary {
+            ui.add_space(4.0);
+            let badge_color = if fea.is_precomputed_demo {
+                Color32::LIGHT_BLUE
+            } else {
+                Color32::LIGHT_GREEN
+            };
+            ui.colored_label(badge_color, &fea.source_label);
+            ui.label(format!(
+                "Stance peak: {:.4} -> {:.4} MPa (-{:.1}%)",
+                fea.baseline_peak_pressure_mpa,
+                fea.optimized_peak_pressure_mpa,
+                fea.peak_pressure_reduction_pct
+            ));
+            let crest_delta_pct = if fea.baseline_crest_pressure_mpa > 1e-9 {
+                (fea.optimized_crest_pressure_mpa - fea.baseline_crest_pressure_mpa)
+                    / fea.baseline_crest_pressure_mpa
+                    * 100.0
+            } else {
+                0.0
+            };
+            ui.label(format!(
+                "Tibial crest peak: {:.4} -> {:.4} MPa ({:+.1}%)",
+                fea.baseline_crest_pressure_mpa,
+                fea.optimized_crest_pressure_mpa,
+                crest_delta_pct
+            ));
+            if fea.baseline_gain_fibular_pressure_mpa > 0.0 {
+                let fib_delta_pct = (fea.optimized_gain_fibular_pressure_mpa
+                    - fea.baseline_gain_fibular_pressure_mpa)
+                    / fea.baseline_gain_fibular_pressure_mpa
+                    * 100.0;
+                ui.label(format!(
+                    "+5% swelling fibular head: {:.4} -> {:.4} MPa ({:+.1}%)",
+                    fea.baseline_gain_fibular_pressure_mpa,
+                    fea.optimized_gain_fibular_pressure_mpa,
+                    fib_delta_pct
+                ));
+            }
+            ui.small(format!(
+                "Mesh: {} nodes, {} tets | Solve: {:.2} s",
+                fea.node_count, fea.element_count, fea.solve_time_secs
+            ));
+        }
 
         ui.add_space(8.0);
         if !self.jobs.is_running() {

@@ -13,6 +13,7 @@
 pub mod contact;
 pub mod extruded_mesh;
 pub mod load_cases;
+pub mod optimizer;
 pub mod winkler_limb;
 
 pub use contact::{
@@ -29,6 +30,11 @@ pub use load_cases::{
     solve_volume_swing_load_case, ClinicalLoadCaseKind, ClinicalLoadCasesConfig,
     ClinicalLoadCasesResult, NodalSurfaceScalarField, SingleLoadCaseResult, StanceLoadConfig,
     VolumeSwingConfig,
+};
+pub use optimizer::{
+    build_optimized_element_materials, build_optimized_fields_from_pv,
+    optimize_liner_from_load_cases, run_field_driven_optimization, solve_baseline_uniform_cases,
+    OptimizedDensityField, OptimizedLinerPlan, OptimizedTopologyWeights, OptimizerConfig,
 };
 pub use winkler_limb::{
     WinklerConfig, WinklerFoundation, WinklerSpring, WinklerStiffnessField, WinklerSupportMode,
