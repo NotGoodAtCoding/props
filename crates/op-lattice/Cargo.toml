@@ -1,0 +1,17 @@
+[package]
+name = "op-lattice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-target implicit FFF-printable lattice engine, SDF interval bridge, multi-topology blending, and modular O&P liner/socket synthesis."
+
+[features]
+default = ["native"]
+native = ["fidget/jit", "dep:rayon"]
+
+[dependencies]
+fidget = { version = "0.4.3", default-features = false }
+nalgebra.workspace = true
+op-core = { path = "../op-core" }
+rayon = { version = "1.12", optional = true }
+serde.workspace = true
