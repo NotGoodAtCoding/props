@@ -12,6 +12,9 @@ pub mod buckling;
 #[cfg(feature = "native")]
 pub mod pbc;
 #[cfg(feature = "native")]
+pub mod sweep;
+pub mod table;
+#[cfg(feature = "native")]
 pub mod voxel_rve;
 
 #[cfg(feature = "native")]
@@ -23,6 +26,16 @@ pub use buckling::{
 pub use pbc::{
     solve_pbc_linear, solve_pbc_linear_per_element, OrthotropicProperties, PbcDofMap,
     PbcLinearResult, PbcModeSolution,
+};
+#[cfg(feature = "native")]
+pub use sweep::{
+    generate_and_write_ron_table, run_tpu_rve_sweep, RveSweepConfig, DEFAULT_SWEEP_DENSITIES,
+};
+#[cfg(feature = "native")]
+pub use table::RveFilamentLookup;
+pub use table::{
+    query_tpu_rve, OrthotropicCellProps, RveCurve, RveSweepPoint, RveTopology, RveTpuTable,
+    TpuFilament,
 };
 #[cfg(feature = "native")]
 pub use voxel_rve::{PeriodicNodePair, PeriodicVoxelMesh, VoxelGridSpec};

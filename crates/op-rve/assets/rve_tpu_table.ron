@@ -1,0 +1,364 @@
+(
+    version: 1,
+    seed: 5933005787534524438,
+    linear_grid_dims: (
+        24,
+        24,
+        24,
+    ),
+    buckling_grid_dims: (
+        12,
+        12,
+        12,
+    ),
+    curves: [
+        (
+            filament: Tpu85A,
+            topology: Gyroid,
+            base_youngs_modulus_mpa: 12.0,
+            base_poissons_ratio: 0.48,
+            points: [
+                (
+                    target_relative_density: 0.15,
+                    measured_relative_density: 0.16666666666666666,
+                    props: (e_axial: 0.6136034948768027, e_radial: 0.6136034948768457, nu_axial_radial: 0.35632623784156636, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.2,
+                    measured_relative_density: 0.19444444444444445,
+                    props: (e_axial: 0.7442481563285095, e_radial: 0.7442481563285618, nu_axial_radial: 0.3628031348928257, buckling_onset_strain: 0.14999999999999997),
+                ),
+                (
+                    target_relative_density: 0.25,
+                    measured_relative_density: 0.24305555555555555,
+                    props: (e_axial: 0.9762224428691717, e_radial: 0.9762224428692154, nu_axial_radial: 0.36158679930360227, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.3,
+                    measured_relative_density: 0.29398148148148145,
+                    props: (e_axial: 1.2175045918387708, e_radial: 1.2175045918387255, nu_axial_radial: 0.3692955015434368, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.35,
+                    measured_relative_density: 0.34953703703703703,
+                    props: (e_axial: 1.6387401170701856, e_radial: 1.638740117070122, nu_axial_radial: 0.3571963968516725, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.4,
+                    measured_relative_density: 0.38425925925925924,
+                    props: (e_axial: 1.9253106269767066, e_radial: 1.9253106269766345, nu_axial_radial: 0.3562750258245457, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.45,
+                    measured_relative_density: 0.44675925925925924,
+                    props: (e_axial: 2.4071692985170268, e_radial: 2.407169298516952, nu_axial_radial: 0.35757218507025923, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.5,
+                    measured_relative_density: 0.48842592592592593,
+                    props: (e_axial: 2.7683732323169585, e_radial: 2.7683732323169075, nu_axial_radial: 0.3595632783208291, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.55,
+                    measured_relative_density: 0.5300925925925926,
+                    props: (e_axial: 3.2106773778790636, e_radial: 3.2106773778789233, nu_axial_radial: 0.3593157524308675, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.6,
+                    measured_relative_density: 0.5995370370370371,
+                    props: (e_axial: 3.982759558702644, e_radial: 3.982759558702507, nu_axial_radial: 0.36605512861112804, buckling_onset_strain: 0.25),
+                ),
+            ],
+        ),
+        (
+            filament: Tpu85A,
+            topology: OffsetDiamond,
+            base_youngs_modulus_mpa: 12.0,
+            base_poissons_ratio: 0.48,
+            points: [
+                (
+                    target_relative_density: 0.15,
+                    measured_relative_density: 0.13657407407407407,
+                    props: (e_axial: 0.17346377200770483, e_radial: 0.17346377200765378, nu_axial_radial: 0.3795543070223657, buckling_onset_strain: 0.07499999999999998),
+                ),
+                (
+                    target_relative_density: 0.2,
+                    measured_relative_density: 0.20601851851851852,
+                    props: (e_axial: 0.3589072914734927, e_radial: 0.358907291473447, nu_axial_radial: 0.3547634639859665, buckling_onset_strain: 0.125),
+                ),
+                (
+                    target_relative_density: 0.25,
+                    measured_relative_density: 0.24074074074074073,
+                    props: (e_axial: 0.4562790122312888, e_radial: 0.4562790122313314, nu_axial_radial: 0.3756803464729844, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.3,
+                    measured_relative_density: 0.30324074074074076,
+                    props: (e_axial: 0.7747011739562158, e_radial: 0.7747011739562499, nu_axial_radial: 0.3547485517738271, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.35,
+                    measured_relative_density: 0.3611111111111111,
+                    props: (e_axial: 1.0396804155358919, e_radial: 1.039680415535918, nu_axial_radial: 0.3601931593680838, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.4,
+                    measured_relative_density: 0.3958333333333333,
+                    props: (e_axial: 1.2182088973172966, e_radial: 1.2182088973173284, nu_axial_radial: 0.3620882354124203, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.45,
+                    measured_relative_density: 0.4513888888888889,
+                    props: (e_axial: 1.6677891352216596, e_radial: 1.6677891352216903, nu_axial_radial: 0.35811666483839144, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.5,
+                    measured_relative_density: 0.5,
+                    props: (e_axial: 2.0407391965119888, e_radial: 2.0407391965120616, nu_axial_radial: 0.35963624583695564, buckling_onset_strain: 0.27499999999999997),
+                ),
+                (
+                    target_relative_density: 0.55,
+                    measured_relative_density: 0.5486111111111112,
+                    props: (e_axial: 2.4667815499536134, e_radial: 2.466781549953677, nu_axial_radial: 0.3647300779601602, buckling_onset_strain: 0.225),
+                ),
+                (
+                    target_relative_density: 0.6,
+                    measured_relative_density: 0.6041666666666666,
+                    props: (e_axial: 3.215594615115998, e_radial: 3.2155946151160864, nu_axial_radial: 0.36458258495939844, buckling_onset_strain: 0.25),
+                ),
+            ],
+        ),
+        (
+            filament: Tpu85A,
+            topology: ReEntrantAuxetic,
+            base_youngs_modulus_mpa: 12.0,
+            base_poissons_ratio: 0.48,
+            points: [
+                (
+                    target_relative_density: 0.15,
+                    measured_relative_density: 0.19386574074074073,
+                    props: (e_axial: 0.7016552629735315, e_radial: 0.437135438021931, nu_axial_radial: -0.06367340464398044, buckling_onset_strain: 0.024999999999999998),
+                ),
+                (
+                    target_relative_density: 0.2,
+                    measured_relative_density: 0.21354166666666666,
+                    props: (e_axial: 0.7736684619219949, e_radial: 0.5892610960148462, nu_axial_radial: -0.00749957928477275, buckling_onset_strain: 0.07499999999999998),
+                ),
+                (
+                    target_relative_density: 0.25,
+                    measured_relative_density: 0.30150462962962965,
+                    props: (e_axial: 1.4690539293446017, e_radial: 1.2464762543227743, nu_axial_radial: 0.11889545255073411, buckling_onset_strain: 0.07499999999999998),
+                ),
+                (
+                    target_relative_density: 0.3,
+                    measured_relative_density: 0.3177083333333333,
+                    props: (e_axial: 1.5138828141310803, e_radial: 1.381557195822204, nu_axial_radial: 0.11179895519804722, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.35,
+                    measured_relative_density: 0.3802083333333333,
+                    props: (e_axial: 2.0055497678328056, e_radial: 1.6813309160955967, nu_axial_radial: 0.14175850045103336, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.4,
+                    measured_relative_density: 0.42650462962962965,
+                    props: (e_axial: 2.3917835846410855, e_radial: 1.9898372963213498, nu_axial_radial: 0.15761800880714863, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.45,
+                    measured_relative_density: 0.4583333333333333,
+                    props: (e_axial: 2.843101014971709, e_radial: 2.552600272648901, nu_axial_radial: 0.19647001843102954, buckling_onset_strain: 0.14999999999999997),
+                ),
+                (
+                    target_relative_density: 0.5,
+                    measured_relative_density: 0.49710648148148145,
+                    props: (e_axial: 3.1937384868008833, e_radial: 2.862599854977087, nu_axial_radial: 0.21107625415595707, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.55,
+                    measured_relative_density: 0.5462962962962963,
+                    props: (e_axial: 3.764417989033598, e_radial: 3.2935071918748395, nu_axial_radial: 0.2318235242406288, buckling_onset_strain: 0.14999999999999997),
+                ),
+                (
+                    target_relative_density: 0.6,
+                    measured_relative_density: 0.5711805555555556,
+                    props: (e_axial: 4.022226087514262, e_radial: 3.4362741408469106, nu_axial_radial: 0.24073643752420304, buckling_onset_strain: 0.14999999999999997),
+                ),
+            ],
+        ),
+        (
+            filament: Tpu95A,
+            topology: Gyroid,
+            base_youngs_modulus_mpa: 26.0,
+            base_poissons_ratio: 0.45,
+            points: [
+                (
+                    target_relative_density: 0.15,
+                    measured_relative_density: 0.16666666666666666,
+                    props: (e_axial: 1.338220654275086, e_radial: 1.338220654275152, nu_axial_radial: 0.3481436764168133, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.2,
+                    measured_relative_density: 0.19444444444444445,
+                    props: (e_axial: 1.621332378661492, e_radial: 1.6213323786615388, nu_axial_radial: 0.35401275885206746, buckling_onset_strain: 0.14999999999999997),
+                ),
+                (
+                    target_relative_density: 0.25,
+                    measured_relative_density: 0.24305555555555555,
+                    props: (e_axial: 2.1243345178452913, e_radial: 2.124334517845357, nu_axial_radial: 0.3526205104424396, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.3,
+                    measured_relative_density: 0.29398148148148145,
+                    props: (e_axial: 2.6484010622762475, e_radial: 2.6484010622761875, nu_axial_radial: 0.3603940723529984, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.35,
+                    measured_relative_density: 0.34953703703703703,
+                    props: (e_axial: 3.5580098125577453, e_radial: 3.558009812557664, nu_axial_radial: 0.34713948784711945, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.4,
+                    measured_relative_density: 0.38425925925925924,
+                    props: (e_axial: 4.175692220347803, e_radial: 4.175692220347772, nu_axial_radial: 0.3457400311579306, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.45,
+                    measured_relative_density: 0.44675925925925924,
+                    props: (e_axial: 5.2168109050316875, e_radial: 5.216810905031627, nu_axial_radial: 0.34633640803649435, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.5,
+                    measured_relative_density: 0.48842592592592593,
+                    props: (e_axial: 5.99889947318569, e_radial: 5.998899473185709, nu_axial_radial: 0.34763624038451224, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.55,
+                    measured_relative_density: 0.5300925925925926,
+                    props: (e_axial: 6.949549752327712, e_radial: 6.9495497523276395, nu_axial_radial: 0.3464966186720139, buckling_onset_strain: 0.27499999999999997),
+                ),
+                (
+                    target_relative_density: 0.6,
+                    measured_relative_density: 0.5995370370370371,
+                    props: (e_axial: 8.615818570074909, e_radial: 8.615818570074815, nu_axial_radial: 0.3518895842183054, buckling_onset_strain: 0.27499999999999997),
+                ),
+            ],
+        ),
+        (
+            filament: Tpu95A,
+            topology: OffsetDiamond,
+            base_youngs_modulus_mpa: 26.0,
+            base_poissons_ratio: 0.45,
+            points: [
+                (
+                    target_relative_density: 0.15,
+                    measured_relative_density: 0.13657407407407407,
+                    props: (e_axial: 0.37677976075948405, e_radial: 0.3767797607593608, nu_axial_radial: 0.3776304747807331, buckling_onset_strain: 0.07499999999999998),
+                ),
+                (
+                    target_relative_density: 0.2,
+                    measured_relative_density: 0.20601851851851852,
+                    props: (e_axial: 0.7831131913803815, e_radial: 0.7831131913804574, nu_axial_radial: 0.3510630055845493, buckling_onset_strain: 0.125),
+                ),
+                (
+                    target_relative_density: 0.25,
+                    measured_relative_density: 0.24074074074074073,
+                    props: (e_axial: 0.9931697703038568, e_radial: 0.9931697703038895, nu_axial_radial: 0.37244036104670164, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.3,
+                    measured_relative_density: 0.30324074074074076,
+                    props: (e_axial: 1.6905654677168591, e_radial: 1.6905654677169175, nu_axial_radial: 0.349489301422493, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.35,
+                    measured_relative_density: 0.3611111111111111,
+                    props: (e_axial: 2.268940036855584, e_radial: 2.2689400368556716, nu_axial_radial: 0.35436803247865667, buckling_onset_strain: 0.19999999999999998),
+                ),
+                (
+                    target_relative_density: 0.4,
+                    measured_relative_density: 0.3958333333333333,
+                    props: (e_axial: 2.659284642306527, e_radial: 2.6592846423066065, nu_axial_radial: 0.355672852710297, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.45,
+                    measured_relative_density: 0.4513888888888889,
+                    props: (e_axial: 3.6365879837701978, e_radial: 3.636587983770287, nu_axial_radial: 0.35047029644321603, buckling_onset_strain: 0.27499999999999997),
+                ),
+                (
+                    target_relative_density: 0.5,
+                    measured_relative_density: 0.5,
+                    props: (e_axial: 4.449186895590976, e_radial: 4.44918689559111, nu_axial_radial: 0.35089316901901735, buckling_onset_strain: 0.27499999999999997),
+                ),
+                (
+                    target_relative_density: 0.55,
+                    measured_relative_density: 0.5486111111111112,
+                    props: (e_axial: 5.36851664170819, e_radial: 5.368516641708306, nu_axial_radial: 0.3550889736342221, buckling_onset_strain: 0.25),
+                ),
+                (
+                    target_relative_density: 0.6,
+                    measured_relative_density: 0.6041666666666666,
+                    props: (e_axial: 6.991855081387319, e_radial: 6.991855081387554, nu_axial_radial: 0.35276069707280455, buckling_onset_strain: 0.27499999999999997),
+                ),
+            ],
+        ),
+        (
+            filament: Tpu95A,
+            topology: ReEntrantAuxetic,
+            base_youngs_modulus_mpa: 26.0,
+            base_poissons_ratio: 0.45,
+            points: [
+                (
+                    target_relative_density: 0.15,
+                    measured_relative_density: 0.19386574074074073,
+                    props: (e_axial: 1.5125697527948, e_radial: 0.9371050983168943, nu_axial_radial: -0.07383011087862884, buckling_onset_strain: 0.024999999999999998),
+                ),
+                (
+                    target_relative_density: 0.2,
+                    measured_relative_density: 0.21354166666666666,
+                    props: (e_axial: 1.6687606157447916, e_radial: 1.2679699741736803, nu_axial_radial: -0.015643387544152544, buckling_onset_strain: 0.07499999999999998),
+                ),
+                (
+                    target_relative_density: 0.25,
+                    measured_relative_density: 0.30150462962962965,
+                    props: (e_axial: 3.1705940158696113, e_radial: 2.6807028080269033, nu_axial_radial: 0.10923759303095915, buckling_onset_strain: 0.07499999999999998),
+                ),
+                (
+                    target_relative_density: 0.3,
+                    measured_relative_density: 0.3177083333333333,
+                    props: (e_axial: 3.2658432733932714, e_radial: 2.9707659435588907, nu_axial_radial: 0.10232324950440436, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.35,
+                    measured_relative_density: 0.3802083333333333,
+                    props: (e_axial: 4.327928233134599, e_radial: 3.614815648240631, nu_axial_radial: 0.13101719788028204, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.4,
+                    measured_relative_density: 0.42650462962962965,
+                    props: (e_axial: 5.160051389670399, e_radial: 4.280686096847136, nu_axial_radial: 0.14645697199950936, buckling_onset_strain: 0.09999999999999999),
+                ),
+                (
+                    target_relative_density: 0.45,
+                    measured_relative_density: 0.4583333333333333,
+                    props: (e_axial: 6.135966576930629, e_radial: 5.486645641599475, nu_axial_radial: 0.18387482257724583, buckling_onset_strain: 0.14999999999999997),
+                ),
+                (
+                    target_relative_density: 0.5,
+                    measured_relative_density: 0.49710648148148145,
+                    props: (e_axial: 6.891583285865845, e_radial: 6.152300970077288, nu_axial_radial: 0.19778940432622982, buckling_onset_strain: 0.175),
+                ),
+                (
+                    target_relative_density: 0.55,
+                    measured_relative_density: 0.5462962962962963,
+                    props: (e_axial: 8.122915881556656, e_radial: 7.081322177517612, nu_axial_radial: 0.2174166491907939, buckling_onset_strain: 0.14999999999999997),
+                ),
+                (
+                    target_relative_density: 0.6,
+                    measured_relative_density: 0.5711805555555556,
+                    props: (e_axial: 8.679637411092578, e_radial: 7.387567222394983, nu_axial_radial: 0.22562545241159807, buckling_onset_strain: 0.14999999999999997),
+                ),
+            ],
+        ),
+    ],
+)

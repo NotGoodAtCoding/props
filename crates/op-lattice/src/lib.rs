@@ -14,8 +14,10 @@ pub mod socket;
 pub mod unit_cells;
 
 pub use blend::{
-    BlendLatticeSpec, BlendedLatticeField, ConstantWeights, NormalizedWeightField,
-    SoftmaxWeightField, TopologyWeightField,
+    invert_blended_stiffness_to_density, invert_target_stiffness_to_density, BlendLatticeSpec,
+    BlendedLatticeField, ConstantWeights, NormalizedWeightField, OrthotropicCellEstimate,
+    OrthotropicStiffnessLookup, SoftmaxWeightField, StiffnessTargetAxis, TabulatedStiffnessLookup,
+    TargetStiffnessDensityField, TopologyWeightField,
 };
 pub use bridge::{
     classify_interval, smooth_max, smooth_min, AxialZSlab, CellClass, FidgetIntervalField,
