@@ -5,6 +5,8 @@ pub mod recipe;
 pub mod rectify;
 pub mod repair;
 pub mod scan_qa;
+#[cfg(feature = "sdf")]
+pub mod sdf;
 pub mod shell;
 pub mod synthetic;
 
@@ -12,6 +14,11 @@ pub use recipe::{default_recipe_for_device, diff_recipes, mesh_sha256_hex, OpRec
 pub use rectify::{apply_afo_posture, apply_recipe, taubin_smooth_mesh, RectificationResult};
 pub use repair::{repair_scan_mesh, RepairReport};
 pub use scan_qa::{run_scan_qa, ScanQaReport};
+#[cfg(feature = "sdf")]
+pub use sdf::{
+    build_coupled_liner_socket_sdfs, measure_sdf_circumferences, measure_sdf_slice_z,
+    CoupledSdfs, MeshSdf, OffsetSdf, SdfGrid,
+};
 pub use shell::{
     build_afo_shell, build_tf_socket_shell, build_tt_socket_shell, export_carver_positive,
     CarverPositiveResult, ShellBuildResult,

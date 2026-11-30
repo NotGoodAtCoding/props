@@ -6,10 +6,12 @@ license.workspace = true
 description = "Stage 1 O&P clinical scan QA, mesh repair, non-destructive rectification, synthetic limb generation, and socket/AFO shelling."
 
 [features]
-default = []
+default = ["sdf"]
+sdf = ["dep:parry3d"]
 
 [dependencies]
 nalgebra.workspace = true
 op-core = { path = "../op-core" }
+parry3d = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
