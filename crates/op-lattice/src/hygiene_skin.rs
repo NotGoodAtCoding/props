@@ -437,17 +437,15 @@ impl<S, L> HygieneSkinLiner<S, L> {
         self.z_slab
     }
 
-    /// Evaluates the shell/skin/port envelope using a precomputed `limb_d = limb_sdf.eval(p)`
-    /// and optional lattice value, enabling fast short-circuiting in batch evaluation.
+    /// Evaluates the hygiene skin + lattice + flush-flute core using precomputed `limb_d` and `lattice_val`.
     #[inline]
-    pub(crate) fn combine_with_limb_and_lattice(
+    pub(crate) fn eval_core_with_limb_and_lattice(
         &self,
         p: Point3<f64>,
         limb_d: f64,
         lattice_val: f64,
     ) -> f64 {
         let t = self.config.liner_thickness_mm;
-        let shell = (-limb_d).max(limb_d - t);
         let k = self.config.skin_fillet_mm;
 
         let mut core = lattice_val;
@@ -477,6 +475,21 @@ impl<S, L> HygieneSkinLiner<S, L> {
                 core = smooth_max(core, -flute_sdf, 0.30);
             }
         }
+        core
+    }
+
+    /// Evaluates the shell/skin/port envelope using a precomputed `limb_d = limb_sdf.eval(p)`
+    /// and optional lattice value, enabling fast short-circuiting in batch evaluation.
+    #[inline]
+    pub(crate) fn combine_with_limb_and_lattice(
+        &self,
+        p: Point3<f64>,
+        limb_d: f64,
+        lattice_val: f64,
+    ) -> f64 {
+        let t = self.config.liner_thickness_mm;
+        let shell = (-limb_d).max(limb_d - t);
+        let core = self.eval_core_with_limb_and_lattice(p, limb_d, lattice_val);
 
         let mut val = shell.max(core);
         if let Some(slab) = self.z_slab {
@@ -522,6 +535,62 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
             config,
             z_slab,
         })
+    }
+
+    /// Evaluates conservative `(c_lo, c_hi)` bounds for the hygiene skin + lattice + flush-flute core.
+    pub(crate) fn eval_core_interval_with_d(
+        &self,
+        min: Point3<f64>,
+        max: Point3<f64>,
+        d_lo: f64,
+        d_hi: f64,
+    ) -> (f64, f64) {
+        let t = self.config.liner_thickness_mm;
+        let (mut c_lo, mut c_hi) = self.lattice.eval_interval(min, max);
+        if !c_lo.is_finite() || !c_hi.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+
+        let eff_outer = self.config.effective_outer_skin_mm();
+        let k = self.config.skin_fillet_mm;
+        if self.config.inner_skin_mm > 0.0 {
+            let in_lo = d_lo - self.config.inner_skin_mm;
+            let in_hi = d_hi - self.config.inner_skin_mm;
+            c_lo = smooth_min(c_lo, in_lo, k);
+            c_hi = smooth_min(c_hi, in_hi, k);
+        }
+        if eff_outer > 0.0 {
+            let out_lo = (t - eff_outer) - d_hi;
+            let out_hi = (t - eff_outer) - d_lo;
+            c_lo = smooth_min(c_lo, out_lo, k);
+            c_hi = smooth_min(c_hi, out_hi, k);
+        }
+        if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
+            let d_lo_band = (self.config.inner_skin_mm + 1.4).min(t - eff_outer - 0.5);
+            let d_hi_band = t - eff_outer;
+            if d_hi_band > d_lo_band {
+                let d_mid = 0.5 * (d_lo_band + d_hi_band);
+                let d_half = 0.5 * (d_hi_band - d_lo_band);
+                let rb_lo = if d_lo <= d_mid && d_mid <= d_hi {
+                    -d_half
+                } else {
+                    (d_lo - d_mid).abs().min((d_hi - d_mid).abs()) - d_half
+                };
+                let rb_hi = (d_lo - d_mid).abs().max((d_hi - d_mid).abs()) - d_half;
+                let (ray_lo, ray_hi) = radial_flute_interval(
+                    min,
+                    max,
+                    self.config.flush_axis_xy,
+                    self.config.flush_flute_count,
+                    self.config.flush_flute_radius_mm,
+                );
+                let flute_lo = ray_lo.max(rb_lo);
+                let flute_hi = ray_hi.max(rb_hi);
+                c_lo = smooth_max(c_lo, -flute_hi, 0.30);
+                c_hi = smooth_max(c_hi, -flute_lo, 0.30);
+            }
+        }
+        (c_lo, c_hi)
     }
 
     /// Evaluates at point `p` with finite validation.
@@ -604,51 +673,10 @@ impl<S: IntervalField, L: IntervalField> IntervalField for HygieneSkinLiner<S, L
             }
         }
 
-        let (mut c_lo, mut c_hi) = self.lattice.eval_interval(min, max);
+        let (c_lo, c_hi) = self.eval_core_interval_with_d(min, max, d_lo, d_hi);
         if !c_lo.is_finite() || !c_hi.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-
-        let eff_outer = self.config.effective_outer_skin_mm();
-        let k = self.config.skin_fillet_mm;
-        if self.config.inner_skin_mm > 0.0 {
-            let in_lo = d_lo - self.config.inner_skin_mm;
-            let in_hi = d_hi - self.config.inner_skin_mm;
-            c_lo = smooth_min(c_lo, in_lo, k);
-            c_hi = smooth_min(c_hi, in_hi, k);
-        }
-        if eff_outer > 0.0 {
-            let out_lo = (t - eff_outer) - d_hi;
-            let out_hi = (t - eff_outer) - d_lo;
-            c_lo = smooth_min(c_lo, out_lo, k);
-            c_hi = smooth_min(c_hi, out_hi, k);
-        }
-        if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
-            let d_lo_band = (self.config.inner_skin_mm + 1.4).min(t - eff_outer - 0.5);
-            let d_hi_band = t - eff_outer;
-            if d_hi_band > d_lo_band {
-                let d_mid = 0.5 * (d_lo_band + d_hi_band);
-                let d_half = 0.5 * (d_hi_band - d_lo_band);
-                let rb_lo = if d_lo <= d_mid && d_mid <= d_hi {
-                    -d_half
-                } else {
-                    (d_lo - d_mid).abs().min((d_hi - d_mid).abs()) - d_half
-                };
-                let rb_hi = (d_lo - d_mid).abs().max((d_hi - d_mid).abs()) - d_half;
-                let (ray_lo, ray_hi) = radial_flute_interval(
-                    min,
-                    max,
-                    self.config.flush_axis_xy,
-                    self.config.flush_flute_count,
-                    self.config.flush_flute_radius_mm,
-                );
-                let flute_lo = ray_lo.max(rb_lo);
-                let flute_hi = ray_hi.max(rb_hi);
-                c_lo = smooth_max(c_lo, -flute_hi, 0.30);
-                c_hi = smooth_max(c_hi, -flute_lo, 0.30);
-            }
-        }
-
         (env_lo.max(c_lo), env_hi.max(c_hi))
     }
 }
