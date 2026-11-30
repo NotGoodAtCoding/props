@@ -1,0 +1,15 @@
+[package]
+name = "op-rectify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage 1 O&P clinical scan QA, mesh repair, non-destructive rectification, synthetic limb generation, and socket/AFO shelling."
+
+[features]
+default = []
+
+[dependencies]
+nalgebra.workspace = true
+op-core = { path = "../op-core" }
+serde.workspace = true
+serde_json.workspace = true
