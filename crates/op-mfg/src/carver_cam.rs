@@ -4,12 +4,9 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fmt::Write;
 
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use op_core::math3d;
-use op_core::TriMesh;
-use op_core::Vec3;
+use op_core::{math3d, OpError, OpResult, TriMesh, Vec3};
 
 /// Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +127,46 @@ fn sample_cylindrical_heightmap(
     }
 
     (z_vals, grid)
+}
+
+/// Validated 4-axis rotary foam-carver G-code generator and ball-nose stock-removal verifier.
+pub fn try_generate_4axis_gcode_and_simulate(
+    positive_mesh: &TriMesh,
+    ball_radius_mm: f64,
+    z_step_mm: f64,
+    n_theta: usize,
+) -> OpResult<CarverCamResult> {
+    positive_mesh.validate()?;
+    if !ball_radius_mm.is_finite() || ball_radius_mm <= 0.0 {
+        return Err(OpError::invalid_parameter(
+            "ball_radius_mm",
+            "ball cutter radius must be finite and > 0 mm",
+        ));
+    }
+    if !z_step_mm.is_finite() || z_step_mm <= 0.0 {
+        return Err(OpError::invalid_parameter(
+            "z_step_mm",
+            "axial step size must be finite and > 0 mm",
+        ));
+    }
+    if n_theta < 8 {
+        return Err(OpError::invalid_parameter(
+            "n_theta",
+            "angular sample count n_theta must be >= 8",
+        ));
+    }
+    let (bmin, bmax) = positive_mesh.bounds();
+    if bmax.z - bmin.z <= 2.5 {
+        return Err(OpError::InvalidGeometry(
+            "carver positive mesh axial span must exceed 2.5 mm".to_string(),
+        ));
+    }
+    Ok(generate_4axis_gcode_and_simulate(
+        positive_mesh,
+        ball_radius_mm,
+        z_step_mm,
+        n_theta,
+    ))
 }
 
 /// Generates gouge-free 4-axis rotary foam-carver G-code (`X, Z, A`) and verifies stock removal.

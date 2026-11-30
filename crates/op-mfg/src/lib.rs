@@ -1,0 +1,30 @@
+//! Pure-Rust O&P additive and subtractive manufacturing module.
+//!
+//! Provides:
+//! - [`dfm`]: FFF Design-for-Manufacturing gatekeeper (watertight manifoldness, single connected
+//!   component, overhang limits, minimum strut/wall thickness, open drainage connectivity, and
+//!   ISO 10328 rigid socket distal wall / pyramid mount thickness safeguards).
+//! - [`export_3mf`]: Slicer-ready `.3mf` archive generator (`orcaslicer` / `prusaslicer`) with
+//!   dual-part `patient_liner_tpu.3mf` and `patient_socket_rigid.3mf` profile metadata.
+//! - [`linter`]: Pre-print safety linter and pure-Rust PDF-1.4 / Markdown / JSON fabrication dossier.
+//! - [`carver_cam`]: 4-axis rotary CNC foam-carver G-code generator and stock-removal verifier.
+
+pub mod carver_cam;
+pub mod dfm;
+pub mod export_3mf;
+pub mod linter;
+
+pub use carver_cam::{
+    generate_4axis_gcode_and_simulate, try_generate_4axis_gcode_and_simulate, CarverCamResult,
+};
+pub use dfm::{
+    validate_fff_part, DfmReport, FffDfmConfig, PartRole,
+};
+pub use export_3mf::{
+    export_3mf_bytes, export_dual_part_3mf, export_part_3mf_bytes, DualPart3mfBundle,
+    LinerMaterialProfile, PrintProfileMetadata, SeamPosition, SlicerTarget, SocketMaterialProfile,
+};
+pub use linter::{
+    estimate_min_wall_thickness_mm, export_fabrication_dossier_bundle,
+    export_fabrication_dossier_pdf_bytes, lint_device, LintReport,
+};

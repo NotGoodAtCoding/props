@@ -852,6 +852,7 @@ name = "op-core-wasm"
 version = "0.1.0"
 dependencies = [
  "op-core",
+ "op-mfg",
  "op-rectify",
  "serde",
  "serde_json",
@@ -868,6 +869,19 @@ dependencies = [
  "op-rectify",
  "rayon",
  "serde",
+]
+
+[[package]]
+name = "op-mfg"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "op-core",
+ "op-lattice",
+ "op-rectify",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

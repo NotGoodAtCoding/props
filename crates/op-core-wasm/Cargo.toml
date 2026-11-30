@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 op-core = { path = "../op-core" }
+op-mfg = { path = "../op-mfg", default-features = false }
 op-rectify = { path = "../op-rectify", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

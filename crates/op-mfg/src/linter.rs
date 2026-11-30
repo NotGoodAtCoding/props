@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use op_core::{math3d, TriMesh, Vec3};
 use op_rectify::recipe::OpRecipe;

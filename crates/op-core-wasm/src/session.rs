@@ -11,9 +11,7 @@ use op_rectify::synthetic;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::carver_cam;
-use crate::export_3mf;
-use crate::linter;
+use op_mfg::{carver_cam, export_3mf, linter};
 
 #[derive(Debug, Clone, Serialize)]
 struct MeshBoundsPayload {
