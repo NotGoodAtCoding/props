@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native-tests-and-benchmarks:
+    name: Native Tests & Performance Budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native Linux fontconfig build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify workspace metadata and math crate deduplication
+        run: |
+          cargo metadata --no-deps --format-version 1 > /dev/null
+          python3 - <<'PY'
+          import json, subprocess
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+          for crate in ("nalgebra", "parry3d"):
+              versions = sorted({p["version"] for p in meta["packages"] if p["name"] == crate})
+              assert len(versions) <= 1, f"Duplicate {crate} versions in Cargo.lock: {versions}"
+              print(f"Verified single {crate} version: {versions}")
+          PY
+
+      - name: Run full workspace release test suite (incl. E2E, Macro-FEA <15s, >=20% optimizer, RVE <1us)
+        run: cargo test --workspace --release
+
+      - name: Run full-limb 0.5 mm meshing timing regression benchmark (<30s budget)
+        run: |
+          cargo test -p op-core --test e2e_benchmarks --release -- --ignored --nocapture bench_e2e_full_synthetic_tt_limb_05mm_meshing
+          cargo test -p op-lattice --release -- --ignored --nocapture bench_full_liner
+
+  wasm-dual-target-and-bundles:
+    name: Dual-Target WASM Checks & Bundle Budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install binaryen (wasm-opt) and wasm-bindgen-cli 0.2.130
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+      - name: Check dual-target crates on wasm32-unknown-unknown (--no-default-features)
+        run: |
+          cargo check -p op-core -p op-rectify -p op-lattice -p op-mfg -p op-ui -p op-core-wasm --target wasm32-unknown-unknown --no-default-features
+
+      - name: Check feature-gated WASM crate variants (op-rve, op-rectify sdf, op-ui WebGL2)
+        run: |
+          cargo check -p op-rve --no-default-features --target wasm32-unknown-unknown
+          cargo check -p op-rectify --features sdf --target wasm32-unknown-unknown
+          cargo check -p op-ui --target wasm32-unknown-unknown
+
+      - name: Verify Stage 1 op-core-wasm tests and < 1.2 MB bundle budget
+        run: |
+          cargo test -p op-core-wasm
+          python3 scripts/build_wasm_bundle.py
+          python3 - <<'PY'
+          from pathlib import Path
+          wasm = Path("dist/op-core-wasm-pages/pkg/op_core_wasm_bg.wasm")
+          assert wasm.is_file(), f"Missing {wasm}"
+          size = wasm.stat().st_size
+          budget = 1_200_000
+          print(f"op_core_wasm_bg.wasm size: {size:,} bytes (budget < {budget:,} bytes)")
+          assert size < budget, f"Stage 1 WASM {size} bytes exceeds {budget} bytes"
+          PY
+
+      - name: Verify op-ui WASM bundle (< 2.5 MiB gzipped after wasm-opt -Oz)
+        run: python3 scripts/build_ui_wasm.py --strict-budget

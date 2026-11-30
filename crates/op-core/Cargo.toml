@@ -11,3 +11,11 @@ nalgebra.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+op-fem-core = { path = "../op-fem-core" }
+op-lattice = { path = "../op-lattice" }
+op-macro-fea = { path = "../op-macro-fea" }
+op-mfg = { path = "../op-mfg" }
+op-rectify = { path = "../op-rectify", features = ["sdf"] }
+op-rve = { path = "../op-rve" }

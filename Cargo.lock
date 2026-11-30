@@ -3333,6 +3333,12 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "nalgebra",
+ "op-fem-core",
+ "op-lattice",
+ "op-macro-fea",
+ "op-mfg",
+ "op-rectify",
+ "op-rve",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
