@@ -557,6 +557,14 @@ impl<A, B> IntervalSmoothUnion<A, B> {
     pub const fn k_mm(&self) -> f64 {
         self.k_mm
     }
+
+    pub fn a(&self) -> &A {
+        &self.a
+    }
+
+    pub fn b(&self) -> &B {
+        &self.b
+    }
 }
 
 impl<A: ScalarField, B: ScalarField> ScalarField for IntervalSmoothUnion<A, B> {
@@ -600,6 +608,14 @@ impl<A, B> IntervalSmoothIntersection<A, B> {
 
     pub const fn k_mm(&self) -> f64 {
         self.k_mm
+    }
+
+    pub fn a(&self) -> &A {
+        &self.a
+    }
+
+    pub fn b(&self) -> &B {
+        &self.b
     }
 }
 

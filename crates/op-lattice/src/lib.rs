@@ -7,6 +7,8 @@
 pub mod blend;
 pub mod bridge;
 pub mod heuristic_field;
+pub mod hygiene_skin;
+pub mod mesher;
 pub mod unit_cells;
 
 pub use blend::{
@@ -21,6 +23,14 @@ pub use bridge::{
 pub use heuristic_field::{
     ClampedRbfField, ClinicalDensityField, ClinicalHeuristicField, ClinicalLandmarks,
     ClinicalTopologyWeights, HeuristicFieldConfig,
+};
+pub use hygiene_skin::{
+    verify_open_drainage, DrainagePort, DrainageReport, HygieneSkinConfig, HygieneSkinLiner,
+    HygieneSkinMode,
+};
+pub use mesher::{
+    mesh_field, mesh_interval_field, BatchIntervalField, MesherConfig, MesherJob, MesherPhase,
+    MesherProgress, MesherStep, OwnedBatchAdapter, ScalarBatchAdapter,
 };
 pub use unit_cells::{
     analyze_unit_cell_overhang, build_unit_cell_tree, calibrate_density_param,
