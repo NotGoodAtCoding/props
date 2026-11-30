@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -137,27 +139,60 @@ def build_static_html() -> str:
     return html
 
 
-def main() -> None:
+def resolve_target_dir(offline: bool) -> Path:
+    cmd = [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--no-deps",
+        "--manifest-path",
+        str(CRATE_DIR / "Cargo.toml"),
+    ]
+    if offline:
+        cmd.append("--offline")
+    res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    meta = json.loads(res.stdout)
+    return Path(meta["target_directory"])
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build the op-core-wasm WebAssembly crate and assemble dist/op-core-wasm-pages/."
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Pass --offline to cargo commands (uses only locally cached crates).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+
     wasm_bindgen = shutil.which("wasm-bindgen")
     if not wasm_bindgen:
         raise SystemExit("wasm-bindgen CLI not found on PATH")
 
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--manifest-path",
-            str(CRATE_DIR / "Cargo.toml"),
-            "--offline",
-            "--release",
-            "--target",
-            "wasm32-unknown-unknown",
-        ],
-        check=True,
-    )
+    target_dir = resolve_target_dir(offline=args.offline)
+
+    build_cmd = [
+        "cargo",
+        "build",
+        "--manifest-path",
+        str(CRATE_DIR / "Cargo.toml"),
+        "--release",
+        "--target",
+        "wasm32-unknown-unknown",
+    ]
+    if args.offline:
+        build_cmd.append("--offline")
+
+    subprocess.run(build_cmd, check=True)
 
     wasm_artifact = (
-        CRATE_DIR / "target" / "wasm32-unknown-unknown" / "release" / "op_core_wasm.wasm"
+        target_dir / "wasm32-unknown-unknown" / "release" / "op_core_wasm.wasm"
     )
     if not wasm_artifact.exists():
         raise SystemExit(f"Expected compiled WASM artifact at {wasm_artifact}")
