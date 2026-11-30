@@ -1,0 +1,46 @@
+[package]
+name = "op-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-target eframe/egui + wgpu 3D O&P clinician wizard (native desktop + wasm32-unknown-unknown)."
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu"] }
+egui = "0.37.0"
+nalgebra.workspace = true
+op-core = { path = "../op-core" }
+op-lattice = { path = "../op-lattice", default-features = false }
+op-mfg = { path = "../op-mfg", default-features = false }
+op-rectify = { path = "../op-rectify", features = ["sdf"] }
+serde.workspace = true
+serde_json.workspace = true
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "wgpu", "x11"] }
+op-lattice = { path = "../op-lattice", features = ["native"] }
+op-mfg = { path = "../op-mfg", features = ["parallel"] }
+rfd = "0.17"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+log = "0.4"
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "Document",
+    "Element",
+    "Event",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "Url",
+    "Window",
+] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "webgl", "webgpu", "wgsl"] }
