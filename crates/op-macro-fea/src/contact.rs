@@ -996,6 +996,34 @@ impl NonlinearSystem for LinerContactSystem<'_> {
     }
 }
 
+/// Pre-builds the smooth SDF evaluator (`TricubicSdfGrid` when `smooth_grid_voxel_size_mm` is
+/// `Some`, or central finite-difference wrapper otherwise) for reuse across multiple load cases.
+pub fn build_contact_smooth_sdf(
+    liner: &ExtrudedLinerMesh,
+    socket_inner_sdf: Arc<dyn ScalarField>,
+    config: &ContactConfig,
+) -> OpResult<Arc<dyn SmoothSdfField>> {
+    config.validate()?;
+    match config.smooth_grid_voxel_size_mm {
+        Some(voxel_mm) => {
+            let (bmin, bmax) = liner.fem_mesh.aabb()?;
+            let pad = (liner.thickness_mm + 8.0).max(12.0);
+            let g_min = Point3::new(bmin.x - pad, bmin.y - pad, bmin.z - pad);
+            let g_max = Point3::new(bmax.x + pad, bmax.y + pad, bmax.z + pad);
+            Ok(Arc::new(TricubicSdfGrid::from_field(
+                &*socket_inner_sdf,
+                g_min,
+                g_max,
+                voxel_mm,
+            )?))
+        }
+        None => Ok(Arc::new(FdSmoothSdf {
+            inner: socket_inner_sdf,
+            step_mm: config.grad_fd_step_mm,
+        })),
+    }
+}
+
 /// Solves nonlinear hyperelastic liner equilibrium with Winkler soft-tissue foundation
 /// and unilateral rigid-socket contact (penalty or Augmented Lagrangian).
 pub fn solve_liner_contact(
@@ -1007,26 +1035,35 @@ pub fn solve_liner_contact(
     bcs: &[DirichletBc],
     config: &ContactConfig,
 ) -> OpResult<LinerContactSolution> {
-    config.validate()?;
+    let smooth_sdf = build_contact_smooth_sdf(liner, Arc::clone(&socket_inner_sdf), config)?;
+    solve_liner_contact_with_smooth_sdf(
+        liner,
+        materials,
+        winkler,
+        socket_inner_sdf,
+        smooth_sdf,
+        nodal_forces,
+        bcs,
+        None,
+        config,
+    )
+}
 
-    let smooth_sdf: Arc<dyn SmoothSdfField> = match config.smooth_grid_voxel_size_mm {
-        Some(voxel_mm) => {
-            let (bmin, bmax) = liner.fem_mesh.aabb()?;
-            let pad = (liner.thickness_mm + 8.0).max(12.0);
-            let g_min = Point3::new(bmin.x - pad, bmin.y - pad, bmin.z - pad);
-            let g_max = Point3::new(bmax.x + pad, bmax.y + pad, bmax.z + pad);
-            Arc::new(TricubicSdfGrid::from_field(
-                &*socket_inner_sdf,
-                g_min,
-                g_max,
-                voxel_mm,
-            )?)
-        }
-        None => Arc::new(FdSmoothSdf {
-            inner: Arc::clone(&socket_inner_sdf),
-            step_mm: config.grad_fd_step_mm,
-        }),
-    };
+/// Solves nonlinear hyperelastic liner equilibrium using a prebuilt [`SmoothSdfField`] and
+/// optional warm-start initial displacement vector (`1` load step when provided).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_liner_contact_with_smooth_sdf(
+    liner: &ExtrudedLinerMesh,
+    materials: &[NeoHookeanMaterial],
+    winkler: &WinklerFoundation,
+    socket_inner_sdf: Arc<dyn ScalarField>,
+    smooth_sdf: Arc<dyn SmoothSdfField>,
+    nodal_forces: &[f64],
+    bcs: &[DirichletBc],
+    initial_displacements: Option<&[f64]>,
+    config: &ContactConfig,
+) -> OpResult<LinerContactSolution> {
+    config.validate()?;
 
     let mut system = LinerContactSystem::with_smooth_sdf(
         liner,
@@ -1051,7 +1088,15 @@ pub fn solve_liner_contact(
     for al_iter in 0..max_al {
         al_iters_run = al_iter + 1;
         let sol = if al_iter == 0 {
-            solve_newton_raphson(&mut system, bcs, &config.newton_config)?
+            if let Some(u_init) = initial_displacements {
+                let warm_cfg = NewtonConfig {
+                    num_load_steps: 1,
+                    ..config.newton_config
+                };
+                solve_newton_raphson_from(&mut system, u_init, bcs, &warm_cfg)?
+            } else {
+                solve_newton_raphson(&mut system, bcs, &config.newton_config)?
+            }
         } else {
             let warm_cfg = NewtonConfig {
                 num_load_steps: 1,
