@@ -7,6 +7,8 @@
 pub mod elements;
 pub mod linear_elastic;
 pub mod mesh;
+pub mod neo_hookean;
+pub mod newton;
 pub mod solver;
 
 pub use elements::{
@@ -22,6 +24,16 @@ pub use linear_elastic::{
 pub use mesh::{
     hex8_gauss_points, hex8_jacobian_at, hex8_ref_gradients, tet4_det_jacobian, FemElement,
     FemMesh, HEX8_REF_COORDS,
+};
+pub use neo_hookean::{
+    assemble_neo_hookean, assemble_neo_hookean_per_element, evaluate_neo_hookean_energy_and_forces,
+    evaluate_neo_hookean_energy_and_forces_per_element, recover_neo_hookean_element_states,
+    NeoHookeanAssembly, NeoHookeanElementState, NeoHookeanMaterial, NeoHookeanPointState,
+};
+pub use newton::{
+    check_tangent_stability, solve_neo_hookean, solve_neo_hookean_per_element,
+    solve_newton_raphson, solve_newton_raphson_from, HyperelasticSolution, LoadStepReport,
+    NeoHookeanSystem, NewtonConfig, NonlinearEvaluation, NonlinearSystem,
 };
 pub use solver::{
     condense_dirichlet_system, solve_linear_system_with_bcs, solve_spd_cholesky, CondensedSystem,
@@ -313,5 +325,402 @@ mod tests {
         let ldlt_indef = SparseLdlt::factorize(&indef).unwrap();
         assert!(ldlt_indef.has_negative_pivot());
         assert!((ldlt_indef.min_pivot() + 2.0).abs() < 1e-12);
+    }
+
+    /// Computes exact analytical transverse stretch `lambda_1`, `PK1` stress `P_33`,
+    /// Cauchy stress `sigma_33`, and energy density for uniaxial stretch `lambda_3`.
+    fn analytical_uniaxial_neohookean(
+        mat: &NeoHookeanMaterial,
+        lambda_3: f64,
+    ) -> (f64, f64, f64, f64) {
+        let mu = mat.lame_mu();
+        let lambda = mat.lame_lambda();
+        // Solve mu * (x - 1) + lambda * ln(x * lambda_3) = 0 for x = lambda_1^2 > 0.
+        let mut x = lambda_3.powf(-2.0 * mat.poissons_ratio);
+        for _ in 0..40 {
+            let f = mu * (x - 1.0) + lambda * (x * lambda_3).ln();
+            let df = mu + lambda / x;
+            let step = f / df;
+            x = (x - step).max(1e-8);
+            if step.abs() < 1e-14 {
+                break;
+            }
+        }
+        let lambda_1 = x.sqrt();
+        let j = x * lambda_3;
+        let ln_j = j.ln();
+        let pk1_33 = mu * (lambda_3 - 1.0 / lambda_3) + lambda * ln_j / lambda_3;
+        let cauchy_33 = pk1_33 * lambda_3 / j;
+        let psi = 0.5 * mu * (2.0 * x + lambda_3 * lambda_3 - 3.0) - mu * ln_j
+            + 0.5 * lambda * ln_j * ln_j;
+        (lambda_1, pk1_33, cauchy_33, psi)
+    }
+
+    fn run_neohookean_uniaxial_patch_test(
+        mesh: &FemMesh,
+        youngs_mpa: f64,
+        nu: f64,
+        applied_axial_strain: f64,
+        formulation: ElementFormulation,
+    ) {
+        let mat = NeoHookeanMaterial::new(youngs_mpa, nu).expect("valid material");
+        let lambda_3 = 1.0 + applied_axial_strain;
+        let (lambda_1, expected_pk1_33, expected_cauchy_33, expected_psi) =
+            analytical_uniaxial_neohookean(&mat, lambda_3);
+        let tol = 1e-9;
+
+        let mut bcs = Vec::new();
+        for (nid, p) in mesh.nodes.iter().enumerate() {
+            if p.z.abs() <= tol {
+                bcs.push(DirichletBc::new(nid, 2, 0.0).unwrap());
+                if p.x.abs() <= tol && p.y.abs() <= tol {
+                    bcs.push(DirichletBc::new(nid, 0, 0.0).unwrap());
+                    bcs.push(DirichletBc::new(nid, 1, 0.0).unwrap());
+                } else if (p.x - 1.0).abs() <= tol && p.y.abs() <= tol {
+                    bcs.push(DirichletBc::new(nid, 1, 0.0).unwrap());
+                }
+            }
+            if (p.z - 1.0).abs() <= tol {
+                bcs.push(DirichletBc::new(nid, 2, applied_axial_strain).unwrap());
+            }
+        }
+
+        let forces = vec![0.0_f64; mesh.num_dofs()];
+        let config = NewtonConfig {
+            num_load_steps: 4,
+            ..NewtonConfig::default()
+        };
+        let sol = solve_neo_hookean(mesh, &mat, formulation, &forces, &bcs, &config)
+            .expect("Neo-Hookean patch test must converge");
+
+        assert!(!sol.has_negative_pivot);
+        assert!(sol.min_tangent_pivot > 0.0);
+        assert!(sol.min_jacobian > 0.0);
+
+        let mut max_disp_err = 0.0_f64;
+        for (nid, p) in mesh.nodes.iter().enumerate() {
+            let u = sol.node_displacement(nid).unwrap();
+            let ux_ref = (lambda_1 - 1.0) * p.x;
+            let uy_ref = (lambda_1 - 1.0) * p.y;
+            let uz_ref = (lambda_3 - 1.0) * p.z;
+            let err =
+                ((u.x - ux_ref).powi(2) + (u.y - uy_ref).powi(2) + (u.z - uz_ref).powi(2)).sqrt();
+            max_disp_err = max_disp_err.max(err);
+        }
+        let disp_rel_err = max_disp_err / applied_axial_strain.abs();
+        assert!(
+            disp_rel_err < 1e-3,
+            "hyperelastic displacement relative error {disp_rel_err:.6e} >= 0.1% (nu={nu}, eps={applied_axial_strain})"
+        );
+
+        let states = sol.element_states(mesh, &mat, formulation).unwrap();
+        for (elem_id, st) in states.iter().enumerate() {
+            let s_err =
+                (st.cauchy_voigt[2] - expected_cauchy_33).abs() / expected_cauchy_33.abs();
+            let trans_err = (st.cauchy_voigt[0].abs()
+                + st.cauchy_voigt[1].abs()
+                + st.cauchy_voigt[3].abs()
+                + st.cauchy_voigt[4].abs()
+                + st.cauchy_voigt[5].abs())
+                / expected_cauchy_33.abs();
+            assert!(
+                s_err < 1e-3 && trans_err < 1e-3,
+                "element {elem_id} Cauchy stress error s_err={s_err:.6e}, trans_err={trans_err:.6e} >= 0.1%"
+            );
+            let p_err = (st.pk1_stress[(2, 2)] - expected_pk1_33).abs() / expected_pk1_33.abs();
+            assert!(
+                p_err < 1e-3,
+                "element {elem_id} PK1 stress error {p_err:.6e} >= 0.1%"
+            );
+        }
+
+        let mut top_fz = 0.0;
+        for (nid, p) in mesh.nodes.iter().enumerate() {
+            if (p.z - 1.0).abs() <= tol {
+                top_fz += sol.reactions[3 * nid + 2];
+            }
+        }
+        let force_rel_err = (top_fz - expected_pk1_33).abs() / expected_pk1_33.abs();
+        assert!(
+            force_rel_err < 1e-3,
+            "top reaction force relative error {force_rel_err:.6e} >= 0.1% (nu={nu}, eps={applied_axial_strain})"
+        );
+
+        let energy_rel_err = (sol.potential_energy - expected_psi).abs() / expected_psi.abs();
+        assert!(
+            energy_rel_err < 1e-3,
+            "strain energy relative error {energy_rel_err:.6e} >= 0.1%"
+        );
+    }
+
+    #[test]
+    fn patch_test_neohookean_uniaxial_20_percent_tension_and_compression() {
+        let hex_regular = FemMesh::unit_cube_hex(3, 3, 3).unwrap();
+        let mut hex_distorted = FemMesh::unit_cube_hex(3, 3, 3).unwrap();
+        hex_distorted.perturb_interior_nodes(0.05, 0xF014_0001).unwrap();
+
+        let tet_regular = FemMesh::unit_cube_tet6(3, 3, 3).unwrap();
+        let mut tet_distorted = FemMesh::unit_cube_tet6(3, 3, 3).unwrap();
+        tet_distorted.perturb_interior_nodes(0.04, 0xF014_0002).unwrap();
+
+        for &nu in &[0.30, 0.48] {
+            for &strain in &[0.20, -0.20] {
+                run_neohookean_uniaxial_patch_test(
+                    &hex_regular,
+                    12.0,
+                    nu,
+                    strain,
+                    ElementFormulation::FBarSri,
+                );
+                run_neohookean_uniaxial_patch_test(
+                    &hex_distorted,
+                    12.0,
+                    nu,
+                    strain,
+                    ElementFormulation::FBarSri,
+                );
+                run_neohookean_uniaxial_patch_test(
+                    &tet_regular,
+                    12.0,
+                    nu,
+                    strain,
+                    ElementFormulation::FBarSri,
+                );
+                run_neohookean_uniaxial_patch_test(
+                    &tet_distorted,
+                    12.0,
+                    nu,
+                    strain,
+                    ElementFormulation::FBarSri,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn patch_test_neohookean_consistent_tangent_finite_difference() {
+        let mut rng = op_core::DeterministicRng::new(0xF014_0003);
+        let mat = NeoHookeanMaterial::new(8.5, 0.48).unwrap();
+
+        let mut hex_mesh = FemMesh::unit_cube_hex(2, 2, 2).unwrap();
+        hex_mesh.perturb_interior_nodes(0.04, 0xF014_0004).unwrap();
+        let mut tet_mesh = FemMesh::unit_cube_tet6(2, 2, 2).unwrap();
+        tet_mesh.perturb_interior_nodes(0.03, 0xF014_0005).unwrap();
+
+        for mesh in [&hex_mesh, &tet_mesh] {
+            for &formulation in &[
+                ElementFormulation::FBarSri,
+                ElementFormulation::StandardFullIntegration,
+            ] {
+                let n_dofs = mesh.num_dofs();
+                let mut u = vec![0.0; n_dofs];
+                let mut v = vec![0.0; n_dofs];
+                for i in 0..n_dofs {
+                    u[i] = rng.range_f64(-0.04, 0.04);
+                    v[i] = rng.range_f64(-1.0, 1.0);
+                }
+
+                let asm = assemble_neo_hookean(mesh, &mat, formulation, &u).unwrap();
+                let eps = 1e-6;
+                let mut u_plus = u.clone();
+                let mut u_minus = u.clone();
+                for i in 0..n_dofs {
+                    u_plus[i] += eps * v[i];
+                    u_minus[i] -= eps * v[i];
+                }
+                let (e_plus, f_plus, _) =
+                    evaluate_neo_hookean_energy_and_forces(mesh, &mat, formulation, &u_plus)
+                        .unwrap();
+                let (e_minus, f_minus, _) =
+                    evaluate_neo_hookean_energy_and_forces(mesh, &mat, formulation, &u_minus)
+                        .unwrap();
+
+                // Verify gradient = dPi/du.
+                let fd_de = (e_plus - e_minus) / (2.0 * eps);
+                let analytical_de: f64 = asm
+                    .internal_forces
+                    .iter()
+                    .zip(&v)
+                    .map(|(f, vi)| f * vi)
+                    .sum();
+                let grad_err = (fd_de - analytical_de).abs() / analytical_de.abs().max(1e-9);
+                assert!(
+                    grad_err < 1e-6,
+                    "gradient FD mismatch {grad_err:.3e} for {formulation:?}"
+                );
+
+                // Verify consistent tangent K * v = d(f_int)/du * v.
+                let v_col = faer::Col::from_fn(n_dofs, |i| v[i]);
+                let kv = &asm.tangent * &v_col;
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                for i in 0..n_dofs {
+                    let fd_df = (f_plus[i] - f_minus[i]) / (2.0 * eps);
+                    num += (fd_df - kv[i]).powi(2);
+                    den += kv[i].powi(2);
+                }
+                let tang_rel_err = num.sqrt() / den.sqrt().max(1e-9);
+                assert!(
+                    tang_rel_err < 1e-6,
+                    "tangent FD mismatch {tang_rel_err:.3e} for {formulation:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn patch_test_neohookean_anti_locking_near_incompressible_nu_048() {
+        let mat = NeoHookeanMaterial::new(10.0, 0.48).unwrap();
+        let length = 10.0;
+        let min = Point3::origin();
+        let max = Point3::new(length, 2.0, 2.0);
+        let hex_mesh = FemMesh::box_hex(min, max, 10, 2, 2).unwrap();
+        let tet_mesh = FemMesh::box_tet6(min, max, 10, 2, 2).unwrap();
+
+        let solve_beam = |mesh: &FemMesh, formulation: ElementFormulation| -> f64 {
+            let tol = 1e-9;
+            let mut bcs = Vec::new();
+            let mut forces = vec![0.0; mesh.num_dofs()];
+            let mut tip_nodes = Vec::new();
+            for (nid, p) in mesh.nodes.iter().enumerate() {
+                if p.x.abs() <= tol {
+                    bcs.extend(DirichletBc::fixed_node(nid));
+                }
+                if (p.x - length).abs() <= tol {
+                    tip_nodes.push(nid);
+                }
+            }
+            let f_z = -0.15 / (tip_nodes.len() as f64);
+            for &nid in &tip_nodes {
+                forces[3 * nid + 2] = f_z;
+            }
+            let config = NewtonConfig {
+                num_load_steps: 4,
+                ..NewtonConfig::default()
+            };
+            let sol = solve_neo_hookean(mesh, &mat, formulation, &forces, &bcs, &config).unwrap();
+            tip_nodes
+                .iter()
+                .map(|&nid| sol.node_displacement(nid).unwrap().z)
+                .sum::<f64>()
+                / (tip_nodes.len() as f64)
+        };
+
+        let w_hex_fbar = solve_beam(&hex_mesh, ElementFormulation::FBarSri);
+        let w_hex_full = solve_beam(&hex_mesh, ElementFormulation::StandardFullIntegration);
+        let w_tet_fbar = solve_beam(&tet_mesh, ElementFormulation::FBarSri);
+        let w_tet_full = solve_beam(&tet_mesh, ElementFormulation::StandardFullIntegration);
+
+        assert!(
+            w_tet_fbar.abs() > 2.0 * w_tet_full.abs(),
+            "F-bar Tet4 ({w_tet_fbar}) should relieve >2x locking vs standard Tet4 ({w_tet_full})"
+        );
+        assert!(
+            w_hex_fbar.abs() > 1.2 * w_hex_full.abs(),
+            "F-bar Hex8 ({w_hex_fbar}) should relieve locking vs standard Hex8 ({w_hex_full})"
+        );
+    }
+
+    #[test]
+    fn patch_test_neohookean_error_diagnostics_and_buckling_pivot() {
+        // 1. Inverted element (compressed past zero volume) must return OpError::InvertedElement.
+        let mesh = FemMesh::unit_cube_hex(1, 1, 1).unwrap();
+        let mat = NeoHookeanMaterial::new(10.0, 0.30).unwrap();
+        let mut u_inv = vec![0.0; mesh.num_dofs()];
+        for (nid, p) in mesh.nodes.iter().enumerate() {
+            if (p.z - 1.0).abs() <= 1e-9 {
+                u_inv[3 * nid + 2] = -1.2;
+            }
+        }
+        let inv_res = evaluate_neo_hookean_energy_and_forces(
+            &mesh,
+            &mat,
+            ElementFormulation::FBarSri,
+            &u_inv,
+        );
+        assert!(matches!(inv_res, Err(OpError::InvertedElement { .. })));
+
+        // 2. Solver failure (underconstrained or insufficient iterations) must return SolverDidNotConverge.
+        let mut bcs = Vec::new();
+        for (nid, p) in mesh.nodes.iter().enumerate() {
+            if p.z.abs() <= 1e-9 {
+                bcs.extend(DirichletBc::fixed_node(nid));
+            }
+            if (p.z - 1.0).abs() <= 1e-9 {
+                bcs.push(DirichletBc::new(nid, 2, 0.25).unwrap());
+            }
+        }
+        let forces = vec![0.0; mesh.num_dofs()];
+        let tiny_iter_cfg = NewtonConfig {
+            num_load_steps: 1,
+            max_iterations: 1,
+            relative_tolerance: 1e-14,
+            absolute_tolerance: 1e-14,
+            max_step_bisections: 0,
+            ..NewtonConfig::default()
+        };
+        let fail_res = solve_neo_hookean(
+            &mesh,
+            &mat,
+            ElementFormulation::FBarSri,
+            &forces,
+            &bcs,
+            &tiny_iter_cfg,
+        );
+        assert!(matches!(
+            fail_res,
+            Err(OpError::SolverDidNotConverge { .. })
+        ));
+
+        // 3. Slender column under heavy axial compression exhibits negative LDLT pivot (buckling onset).
+        let column = FemMesh::box_hex(Point3::origin(), Point3::new(1.0, 1.0, 12.0), 1, 1, 12)
+            .unwrap();
+        let mut col_bcs = Vec::new();
+        for (nid, p) in column.nodes.iter().enumerate() {
+            if p.z.abs() <= 1e-9 {
+                col_bcs.extend(DirichletBc::fixed_node(nid));
+            } else if (p.z - 12.0).abs() <= 1e-9 {
+                col_bcs.push(DirichletBc::new(nid, 0, 0.0).unwrap());
+                col_bcs.push(DirichletBc::new(nid, 1, 0.0).unwrap());
+                col_bcs.push(DirichletBc::new(nid, 2, -1.8).unwrap());
+            }
+        }
+        let col_forces = vec![0.0; column.num_dofs()];
+        let col_cfg = NewtonConfig {
+            num_load_steps: 6,
+            ..NewtonConfig::default()
+        };
+        let col_sol = solve_neo_hookean(
+            &column,
+            &mat,
+            ElementFormulation::FBarSri,
+            &col_forces,
+            &col_bcs,
+            &col_cfg,
+        )
+        .unwrap();
+        assert!(
+            col_sol.has_negative_pivot && col_sol.min_tangent_pivot <= 0.0,
+            "expected negative LDLT pivot in post-buckling compressed column, got min_pivot={}",
+            col_sol.min_tangent_pivot
+        );
+
+        let abort_cfg = NewtonConfig {
+            abort_on_negative_pivot: true,
+            max_step_bisections: 0,
+            ..col_cfg
+        };
+        let abort_res = solve_neo_hookean(
+            &column,
+            &mat,
+            ElementFormulation::FBarSri,
+            &col_forces,
+            &col_bcs,
+            &abort_cfg,
+        );
+        assert!(matches!(
+            abort_res,
+            Err(OpError::SolverDidNotConverge { .. })
+        ));
     }
 }
