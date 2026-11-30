@@ -3374,6 +3374,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "op-macro-fea"
+version = "0.1.0"
+dependencies = [
+ "approx",
+ "faer",
+ "nalgebra",
+ "op-core",
+ "op-fem-core",
+ "op-lattice",
+ "op-rectify",
+ "op-rve",
+ "serde",
+]
+
+[[package]]
 name = "op-mfg"
 version = "0.1.0"
 dependencies = [

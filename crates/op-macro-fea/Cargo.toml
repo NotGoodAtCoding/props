@@ -1,0 +1,19 @@
+[package]
+name = "op-macro-fea"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Macroscopic prosthetic liner FEA: radial-extruded tetrahedral meshing, Winkler soft-tissue limb foundation, rigid socket contact, clinical load cases, and field-driven optimizer."
+
+[dependencies]
+faer = "0.24"
+nalgebra.workspace = true
+op-core = { path = "../op-core" }
+op-fem-core = { path = "../op-fem-core" }
+op-lattice = { path = "../op-lattice" }
+op-rectify = { path = "../op-rectify", features = ["sdf"] }
+op-rve = { path = "../op-rve" }
+serde.workspace = true
+
+[dev-dependencies]
+approx = "0.5"
