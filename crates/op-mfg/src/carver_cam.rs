@@ -10,6 +10,7 @@ use op_core::{math3d, OpError, OpResult, TriMesh, Vec3};
 
 /// Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CarverCamResult {
     pub gcode: String,
     pub line_count: usize,

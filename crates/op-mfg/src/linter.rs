@@ -12,6 +12,7 @@ use op_rectify::shell;
 
 /// Pre-print structural and geometric safety check results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LintReport {
     pub passed: bool,
     pub is_watertight_manifold: bool,

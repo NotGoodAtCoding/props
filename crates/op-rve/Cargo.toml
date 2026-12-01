@@ -8,6 +8,7 @@ description = "Periodic voxel RVE meshing, linear/nonlinear PBC homogenization, 
 [features]
 default = ["native"]
 native = ["dep:faer", "dep:op-fem-core", "dep:op-lattice", "dep:rayon"]
+openapi = ["dep:utoipa", "op-core/openapi"]
 
 [dependencies]
 faer = { version = "0.24", optional = true }
@@ -18,6 +19,12 @@ op-lattice = { path = "../op-lattice", optional = true }
 rayon = { version = "1.12", optional = true }
 ron = "0.12"
 serde.workspace = true
+utoipa = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx = "0.5"
+serde_json.workspace = true
+
+[[example]]
+name = "export_openapi"
+required-features = ["openapi"]

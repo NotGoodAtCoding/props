@@ -5,12 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "Shared contracts, physical units, typed errors, spatial fields, and mesh bridges for the O&P CAD/CAM suite."
 
+[features]
+default = []
+openapi = ["dep:utoipa"]
+
 [dependencies]
 bytemuck.workspace = true
 nalgebra.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+utoipa = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 op-fem-core = { path = "../op-fem-core" }

@@ -8,6 +8,7 @@ use crate::error::{OpError, OpResult};
 
 /// Distal anti-rotation keyway geometry (male liner lug / female socket slot with clearance).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KeywaySpec {
     /// Circumferential width of the male keyway lug (`mm`).
     pub width_mm: f64,
@@ -76,6 +77,7 @@ impl KeywaySpec {
 
 /// Proximal circumferential retention brim lip geometry preventing pistoning.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RetentionBrimSpec {
     /// Axial height of the proximal retention lip along `+Z` (`mm`).
     pub lip_height_mm: f64,
@@ -128,6 +130,7 @@ impl RetentionBrimSpec {
 ///
 /// Coordinate frame: right-handed Z-up (`+Z` proximal along limb axis), units strictly `mm`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LinerSocketInterface {
     /// Nominal radial air/sliding clearance between liner outer surface and socket inner wall (`0.3–0.5 mm`).
     pub nominal_radial_clearance_mm: f64,

@@ -9,6 +9,8 @@
 
 #[cfg(feature = "native")]
 pub mod buckling;
+#[cfg(feature = "openapi")]
+pub mod openapi;
 #[cfg(feature = "native")]
 pub mod pbc;
 #[cfg(feature = "native")]

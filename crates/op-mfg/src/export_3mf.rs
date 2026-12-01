@@ -11,6 +11,7 @@ use op_core::{OpError, OpResult, TriMesh};
 
 /// Target desktop FFF slicer schema for `.3mf` metadata generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum SlicerTarget {
     OrcaSlicer,
     PrusaSlicer,
@@ -42,6 +43,7 @@ impl SlicerTarget {
 
 /// Compliant liner TPU filament profile tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum LinerMaterialProfile {
     Tpu85A,
     Tpu95A,
@@ -64,6 +66,7 @@ impl LinerMaterialProfile {
 
 /// Structural rigid outer socket filament profile tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum SocketMaterialProfile {
     Petg,
     PaCf,
@@ -89,6 +92,7 @@ impl SocketMaterialProfile {
 
 /// Slicer Z-seam placement policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum SeamPosition {
     Aligned,
     Back,
@@ -110,6 +114,7 @@ impl SeamPosition {
 
 /// Slicer print profile metadata embedded into exported `.3mf` archives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PrintProfileMetadata {
     /// Logical object/part name inside the `.3mf` assembly.
     pub part_name: String,

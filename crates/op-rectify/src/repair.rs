@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Summary of automated mesh cleanup and topological repairs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RepairReport {
     pub welded_vertices_removed: usize,
     pub degenerate_faces_removed: usize,

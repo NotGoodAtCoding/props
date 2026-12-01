@@ -14,22 +14,27 @@ use serde_json::{Map, Value};
 use op_mfg::{carver_cam, export_3mf, linter};
 
 #[derive(Debug, Clone, Serialize)]
-struct MeshBoundsPayload {
-    min: [f64; 3],
-    max: [f64; 3],
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MeshBoundsPayload {
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<f64>))]
+    pub min: [f64; 3],
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<f64>))]
+    pub max: [f64; 3],
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct MeshPayload {
-    vertices: Vec<f64>,
-    normals: Vec<f64>,
-    indices: Vec<usize>,
-    vertex_count: usize,
-    face_count: usize,
-    center: [f64; 3],
-    bounds: MeshBoundsPayload,
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MeshPayload {
+    pub vertices: Vec<f64>,
+    pub normals: Vec<f64>,
+    pub indices: Vec<usize>,
+    pub vertex_count: usize,
+    pub face_count: usize,
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<f64>))]
+    pub center: [f64; 3],
+    pub bounds: MeshBoundsPayload,
     #[serde(skip_serializing_if = "Option::is_none")]
-    deltas: Option<Vec<f64>>,
+    pub deltas: Option<Vec<f64>>,
 }
 
 fn round3(v: f64) -> f64 {

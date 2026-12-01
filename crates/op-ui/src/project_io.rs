@@ -13,6 +13,7 @@ pub const OPPROJ_SCHEMA_VERSION: &str = "opproj-v1";
 
 /// Portable JSON manifest persisted inside `.opproj/project.json` and WASM snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProjectManifest {
     pub schema_version: String,
     pub project_name: String,
@@ -27,6 +28,7 @@ pub struct ProjectManifest {
 
 /// Self-contained JSON-serializable snapshot used for portable export/import on WASM & tests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProjectSnapshot {
     pub manifest: ProjectManifest,
     pub baseline_recipe: Option<OpRecipe>,

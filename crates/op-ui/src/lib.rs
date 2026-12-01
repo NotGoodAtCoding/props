@@ -6,6 +6,8 @@
 
 pub mod app;
 pub mod jobs;
+#[cfg(feature = "openapi")]
+pub mod openapi;
 pub mod project_io;
 pub mod state;
 pub mod viewport;

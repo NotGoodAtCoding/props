@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 /// Linear 4-step clinical CAD/CAM wizard stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum WizardStep {
     ImportAndAlign,
     Rectify,
@@ -104,6 +105,7 @@ impl WizardStep {
 
 /// Supported prosthetic/orthotic device archetypes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum DeviceKind {
     Transtibial,
     Transfemoral,
@@ -138,6 +140,7 @@ impl DeviceKind {
 
 /// Clinician choice between open outer channels and dual washable hygiene skins with distal drains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum LinerSkinOption {
     WashableOpenCell,
     SoftSkin,
@@ -161,6 +164,7 @@ impl LinerSkinOption {
 
 /// Solver and mesher tolerances tucked inside the collapsible "Advanced" drawer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AdvancedParams {
     /// Native release FFF meshing resolution (`mm`).
     pub native_voxel_mm: f64,
@@ -234,6 +238,7 @@ impl AdvancedParams {
 
 /// Clinician-facing parameters exposed across Steps 2-4.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClinicalParams {
     pub device_kind: DeviceKind,
     /// Relief softness over bony prominences (`0.0..=1.0`).
@@ -346,6 +351,7 @@ impl ClinicalParams {
 
 /// Summary of full 3D biomechanical FEA optimization (`op-macro-fea`) or bundled demo results.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FeaOptimizationSummary {
     pub source_label: String,
     pub baseline_peak_pressure_mpa: f64,

@@ -11,6 +11,7 @@ pub const KERNEL_VERSION: &str = "0.1.0-wasm";
 
 /// Portable, deterministic O&P modification recipe (`.oprecipe.json` v0.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OpRecipe {
     pub device_type: String,
     #[serde(default = "default_side")]
@@ -28,12 +29,16 @@ pub struct OpRecipe {
     #[serde(default)]
     pub liner_thickness_mm: f64,
     #[serde(default = "default_alignment")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub alignment: Map<String, Value>,
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = BTreeMap<String, Object>))]
     pub landmarks: BTreeMap<String, Value>,
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<Object>))]
     pub operations: Vec<Value>,
     #[serde(default = "default_shell")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub shell: Map<String, Value>,
 }
 

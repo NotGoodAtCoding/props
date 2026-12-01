@@ -19,6 +19,7 @@ use rayon::prelude::*;
 
 /// Target O&P part role determining DFM rule thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum PartRole {
     /// Compliant TPU lattice liner (strict open-drainage + thin-strut checks).
     Liner,
@@ -30,6 +31,7 @@ pub enum PartRole {
 
 /// Configuration for [`validate_fff_part`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FffDfmConfig {
     /// Part role (`Liner`, `RigidSocket`, or `Generic`).
     pub role: PartRole,
@@ -185,6 +187,7 @@ impl FffDfmConfig {
 
 /// Complete quantitative DFM inspection report emitted when [`validate_fff_part`] succeeds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DfmReport {
     pub passed: bool,
     pub role: PartRole,

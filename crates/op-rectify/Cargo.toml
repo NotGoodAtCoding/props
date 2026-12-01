@@ -8,6 +8,7 @@ description = "Stage 1 O&P clinical scan QA, mesh repair, non-destructive rectif
 [features]
 default = ["sdf"]
 sdf = ["dep:parry3d"]
+openapi = ["dep:utoipa", "op-core/openapi"]
 
 [dependencies]
 nalgebra.workspace = true
@@ -15,3 +16,4 @@ op-core = { path = "../op-core" }
 parry3d = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+utoipa = { workspace = true, optional = true }

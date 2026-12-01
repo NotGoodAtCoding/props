@@ -8,10 +8,19 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+openapi = ["dep:utoipa", "op-core/openapi", "op-rectify/openapi", "op-mfg/openapi"]
+
 [dependencies]
 op-core = { path = "../op-core" }
 op-mfg = { path = "../op-mfg", default-features = false }
 op-rectify = { path = "../op-rectify", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+utoipa = { workspace = true, optional = true }
 wasm-bindgen.workspace = true
+
+[[example]]
+name = "export_openapi"
+required-features = ["openapi"]

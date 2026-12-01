@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Structured chairside scan quality assurance report and 20 mm girth slices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ScanQaReport {
     pub status: String,
     pub floater_components_removed: usize,

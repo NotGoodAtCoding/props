@@ -21,6 +21,7 @@ from .export_3mf import export_3mf
 from .linter import export_fabrication_dossier, lint_device
 from .math3d import v_dot, v_sub
 from .mesh import TriMesh, read_stl, write_binary_stl
+from .openapi import build_openapi_spec
 from .recipe import OpRecipe, diff_recipes, mesh_sha256
 from .rectify import apply_recipe
 from .scan_qa import ScanQAReport, measure_circumferences, run_scan_qa
@@ -1837,6 +1838,10 @@ def _make_handler(store: SessionStore) -> type[BaseHTTPRequestHandler]:
 
             if parsed.path == "/api/health":
                 self._send_json({"status": "ok", "version": "0.1.0"})
+                return
+
+            if parsed.path == "/api/openapi.json":
+                self._send_json(build_openapi_spec())
                 return
 
             if parsed.path == "/api/sample":

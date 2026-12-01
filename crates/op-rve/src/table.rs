@@ -15,6 +15,7 @@ static EMBEDDED_TABLE: OnceLock<Result<RveTpuTable, String>> = OnceLock::new();
 
 /// Unit cell lattice topologies covered by the pre-baked RVE lookup table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum RveTopology {
     /// Sheet-network Gyroid TPMS.
     Gyroid,
@@ -76,6 +77,7 @@ impl From<RveTopology> for op_lattice::TopologyKind {
 
 /// Supported compliant TPU filament profiles for O&P modular liners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum TpuFilament {
     /// Compliant Shore 85A TPU (`E_base = 12.0 MPa`, `nu = 0.48`).
     Tpu85A,
@@ -133,6 +135,7 @@ impl TpuFilament {
 
 /// Pre-baked homogenized orthotropic mechanical properties for a `(topology, rel_density, filament)` query.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OrthotropicCellProps {
     /// Effective axial (`+Z`) Young's modulus (`MPa`).
     pub e_axial: f64,
@@ -192,6 +195,7 @@ impl OrthotropicCellProps {
 
 /// Single homogenized sample point along a `(filament, topology)` density sweep curve.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RveSweepPoint {
     /// Target nominal relative density passed to `UnitCellSpec` (`0.15..=0.60`).
     pub target_relative_density: f64,
@@ -203,6 +207,7 @@ pub struct RveSweepPoint {
 
 /// Homogenized property curve across sorted relative densities for one `(filament, topology)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RveCurve {
     pub filament: TpuFilament,
     pub topology: RveTopology,
@@ -362,10 +367,13 @@ impl RveCurve {
 
 /// Pre-baked orthotropic TPU RVE lookup table covering `3 topologies x 2 filaments`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RveTpuTable {
     pub version: u32,
     pub seed: u64,
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<usize>))]
     pub linear_grid_dims: [usize; 3],
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<usize>))]
     pub buckling_grid_dims: [usize; 3],
     pub curves: Vec<RveCurve>,
     #[serde(skip)]
