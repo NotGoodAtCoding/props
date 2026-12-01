@@ -4,6 +4,7 @@
 
 # Getting Started with `op-core`
 
+> **Looking for the pure-Rust crates & examples?** See [Getting Started with the Rust Crates](./getting_started_rust.md).
 > **Who this page is for:** Practicing O&P clinicians (CPOs), fabrication technicians, and developers running `op-core` for the first time.  
 > **What you will learn:** How to run the offline demo, inspect a raw `.stl` limb scan with chairside QA, compile a `.oprecipe.json` recipe into printable/carvable files, and compare two check-socket revisions.
 

@@ -13,6 +13,7 @@ Stage 1 clinical O&P geometry kernel providing chairside scan QA, automated mesh
 ## Build & Test
 
 ```bash
+cargo run -p op-rectify --release --example rectify_and_shell
 cargo test -p op-rectify
 cargo check -p op-rectify --target wasm32-unknown-unknown --no-default-features
 cargo check -p op-rectify --features sdf --target wasm32-unknown-unknown
@@ -20,6 +21,7 @@ cargo check -p op-rectify --features sdf --target wasm32-unknown-unknown
 
 ## Documentation
 
+- [Getting Started with Rust Crates](../../docs/getting_started_rust.md)
 - [`.oprecipe.json` v0.1 Schema](../../docs/oprecipe_schema.md)
 - [Workstation & WASM Guide](../../docs/workstation_and_wasm_guide.md)
 - [Auto-Generated API Reference](../../docs/api/README.md)

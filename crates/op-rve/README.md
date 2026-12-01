@@ -12,11 +12,13 @@ Periodic voxel Representative Volume Element (RVE) homogenization engine and pre
 ## Build & Test
 
 ```bash
+cargo run -p op-rve --no-default-features --example tpu_rve_lookup
 cargo test -p op-rve --release
 cargo check -p op-rve --no-default-features --target wasm32-unknown-unknown
 ```
 
 ## Documentation
 
+- [Getting Started with Rust Crates](../../docs/getting_started_rust.md)
 - [Biomechanical FEA & RVE Guide](../../docs/biomechanical_fea_and_rve_guide.md)
 - [Auto-Generated API Reference](../../docs/api/README.md)

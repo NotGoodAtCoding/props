@@ -65,7 +65,7 @@ let cfg = MesherConfig {
     voxel_size_mm: 0.5, // native release production FFF resolution
     ..MesherConfig::default()
 };
-let liner_mesh = mesh_field(&mated_liner_field, aabb_min, aabb_max, &cfg)?;
+let liner_mesh = mesh_field(&mated_liner_field, aabb_min, aabb_max, cfg)?;
 ```
 
 - **WASM Time-Sliced Extraction (`<= 8 ms/frame`)**: Drive `MesherJob` incrementally via `MesherJob::step_budget(max_cells, frame_budget_ms)` from the UI frame loop (`op-ui::jobs::TimeSlicedRunner`) without blocking the browser main thread.

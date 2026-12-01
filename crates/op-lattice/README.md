@@ -13,10 +13,12 @@ Dual-target implicit FFF-printable lattice synthesis engine built on `fidget`, g
 ## Build & Test
 
 ```bash
+cargo run -p op-lattice --release --example lattice_liner_demo
 cargo test -p op-lattice
 cargo check -p op-lattice --target wasm32-unknown-unknown --no-default-features
 ```
 
 ## Documentation
 
+- [Getting Started with Rust Crates](../../docs/getting_started_rust.md)
 - [Lattice & Meshing Guide](../../docs/lattice_and_meshing_guide.md)

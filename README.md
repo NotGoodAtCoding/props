@@ -1,4 +1,4 @@
-**Home (README)** | [Getting Started](./docs/getting_started.md) | [CLI & Tools Reference](./docs/cli_and_tools_reference.md) | [`.oprecipe.json` Schema](./docs/oprecipe_schema.md) | [Action Plan](./o_p_technology_action_plan.md) | [Research](./research/practitioner_software_needs.md) | [Experiments](./experiments/high_value_experiments.md)
+**Home (README)** | [Getting Started (Python)](./docs/getting_started.md) | [Getting Started (Rust)](./docs/getting_started_rust.md) | [CLI & Tools Reference](./docs/cli_and_tools_reference.md) | [`.oprecipe.json` Schema](./docs/oprecipe_schema.md) | [Action Plan](./o_p_technology_action_plan.md) | [Research](./research/practitioner_software_needs.md) | [Experiments](./experiments/high_value_experiments.md)
 
 ---
 
@@ -53,6 +53,17 @@ PYTHONPATH=src python3 -m op_core.cli --help
 
 *(Optional editable install: `pip install -e .` enables `op-core ...` directly on your `PATH`.)*
 
+### Rust Workstation & Examples Quickstart
+
+```bash
+# Launch the native 3D eframe/wgpu clinician workstation
+cargo run -p op-ui --release
+
+# Or run the full deterministic Rust pipeline (Macro-FEA -> 0.5 mm lattice -> DFM -> Dual .3mf & PDF)
+cargo run -p op-core --release --example end_to_end_pipeline -- --out-dir ./demo_rust_e2e
+```
+See [**Getting Started (Rust)**](./docs/getting_started_rust.md) for all 4 runnable Cargo examples (`rectify_and_shell`, `tpu_rve_lookup`, `lattice_liner_demo`, `end_to_end_pipeline`) and WASM build steps.
+
 ---
 
 ## Navigation Map
@@ -60,7 +71,8 @@ PYTHONPATH=src python3 -m op_core.cli --help
 ### User Guides & Specifications
 | Page | What You Will Find |
 | :--- | :--- |
-| [**Getting Started**](./docs/getting_started.md) | Step-by-step walkthroughs for `demo`, `qa`, `build`, `diff`, and inspecting every output file. |
+| [**Getting Started (Python)**](./docs/getting_started.md) | Step-by-step walkthroughs for `demo`, `qa`, `build`, `diff`, and inspecting every output file. |
+| [**Getting Started (Rust)**](./docs/getting_started_rust.md) | Hands-on Rust workspace guide, `op-ui` desktop/WASM launch, and 4 runnable Cargo examples. |
 | [**CLI & Tools Reference**](./docs/cli_and_tools_reference.md) | Complete flags, defaults, and Python module API guide for `op-core` and `scripts/run_experiments.py`. |
 | [**`.oprecipe.json` Schema**](./docs/oprecipe_schema.md) | Canonical coordinate frame (`+Z` proximal, `+Y` anterior) and field-by-field authoring cookbook. |
 | [**Examples (`examples/`)**](./examples/tt_socket.oprecipe.json) | Ready-to-run [`tt_socket.oprecipe.json`](./examples/tt_socket.oprecipe.json), [`tt_socket_v2.oprecipe.json`](./examples/tt_socket_v2.oprecipe.json), [`tf_socket.oprecipe.json`](./examples/tf_socket.oprecipe.json), and [`afo_leaf.oprecipe.json`](./examples/afo_leaf.oprecipe.json). |

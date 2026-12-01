@@ -13,10 +13,11 @@ Shared foundational contracts, physical unit newtypes, typed errors, continuous 
 ## Build & Test
 
 ```bash
+cargo run -p op-core --release --example end_to_end_pipeline
 cargo test -p op-core
 cargo check -p op-core --target wasm32-unknown-unknown --no-default-features
 ```
 
 ## Documentation
 
-Foundational contract crate—see [rustdoc](src/lib.rs) and the [Auto-Generated API Reference](../../docs/api/README.md) for schema definitions (no separate standalone guide required).
+Foundational contract crate—see [Getting Started with Rust Crates](../../docs/getting_started_rust.md), [rustdoc](src/lib.rs), and the [Auto-Generated API Reference](../../docs/api/README.md) for schema definitions (no separate standalone guide required).
