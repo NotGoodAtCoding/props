@@ -43,9 +43,10 @@ pub struct ViewportUniforms {
 #[derive(Debug, Clone)]
 pub struct MeshRenderData {
     pub vertices: Vec<MeshVertex>,
-    pub indices: Vec<u32>,
+    pub indices: Arc<Vec<u32>>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    pub geom_revision: u64,
     pub revision: u64,
 }
 
@@ -53,7 +54,10 @@ struct GpuMeshSlot {
     vertex_buffer: Option<wgpu::Buffer>,
     index_buffer: Option<wgpu::Buffer>,
     index_count: u32,
+    visible: bool,
+    uploaded_geom_revision: Option<u64>,
     uploaded_revision: Option<u64>,
+    uploaded_vertex_count: usize,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -93,7 +97,10 @@ impl GpuMeshSlot {
             vertex_buffer: None,
             index_buffer: None,
             index_count: 0,
+            visible: false,
+            uploaded_geom_revision: None,
             uploaded_revision: None,
+            uploaded_vertex_count: 0,
             uniform_buffer,
             bind_group,
         }
@@ -108,21 +115,17 @@ impl GpuMeshSlot {
         label: &str,
     ) {
         let Some(mesh) = data else {
-            self.index_count = 0;
+            self.visible = false;
             return;
         };
         if mesh.indices.is_empty() || mesh.vertices.is_empty() {
-            self.index_count = 0;
+            self.visible = false;
             return;
         }
-        if self.uploaded_revision != Some(mesh.revision) || self.vertex_buffer.is_none() {
-            self.vertex_buffer = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!("{label}_vertices")),
-                    contents: bytemuck::cast_slice(&mesh.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                },
-            ));
+        self.visible = true;
+        self.index_count = mesh.indices.len() as u32;
+
+        if self.uploaded_geom_revision != Some(mesh.geom_revision) || self.index_buffer.is_none() {
             self.index_buffer = Some(device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor {
                     label: Some(&format!("{label}_indices")),
@@ -130,7 +133,33 @@ impl GpuMeshSlot {
                     usage: wgpu::BufferUsages::INDEX,
                 },
             ));
-            self.index_count = mesh.indices.len() as u32;
+            self.uploaded_geom_revision = Some(mesh.geom_revision);
+        }
+
+        if self.uploaded_revision != Some(mesh.revision) || self.vertex_buffer.is_none() {
+            if let Some(ref vb) = self.vertex_buffer {
+                if self.uploaded_vertex_count == mesh.vertices.len() {
+                    queue.write_buffer(vb, 0, bytemuck::cast_slice(&mesh.vertices));
+                } else {
+                    self.vertex_buffer = Some(device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some(&format!("{label}_vertices")),
+                            contents: bytemuck::cast_slice(&mesh.vertices),
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        },
+                    ));
+                    self.uploaded_vertex_count = mesh.vertices.len();
+                }
+            } else {
+                self.vertex_buffer = Some(device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some(&format!("{label}_vertices")),
+                        contents: bytemuck::cast_slice(&mesh.vertices),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    },
+                ));
+                self.uploaded_vertex_count = mesh.vertices.len();
+            }
             self.uploaded_revision = Some(mesh.revision);
         }
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
@@ -362,7 +391,7 @@ impl CallbackTrait for ViewportCallback {
         render_pass.set_pipeline(&res.pipeline);
 
         for slot in [&res.primary_slot, &res.socket_slot] {
-            if slot.index_count == 0 {
+            if !slot.visible || slot.index_count == 0 {
                 continue;
             }
             if let (Some(vb), Some(ib)) = (&slot.vertex_buffer, &slot.index_buffer) {
@@ -384,6 +413,36 @@ mod tests {
         assert_eq!(std::mem::size_of::<MeshVertex>(), 32);
         assert_eq!(std::mem::size_of::<ViewportUniforms>(), 128);
         assert_eq!(std::mem::size_of::<ViewportUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn mesh_render_data_shares_indices_arc_across_scalar_revisions() {
+        let indices = Arc::new(vec![0_u32, 1, 2]);
+        let v = MeshVertex {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            scalar: 0.5,
+            part_id: 0.0,
+        };
+        let d1 = MeshRenderData {
+            vertices: vec![v; 3],
+            indices: Arc::clone(&indices),
+            bounds_min: [0.0; 3],
+            bounds_max: [1.0; 3],
+            geom_revision: 1,
+            revision: 1,
+        };
+        let d2 = MeshRenderData {
+            vertices: vec![v; 3],
+            indices: Arc::clone(&d1.indices),
+            bounds_min: d1.bounds_min,
+            bounds_max: d1.bounds_max,
+            geom_revision: d1.geom_revision,
+            revision: 2,
+        };
+        assert_eq!(d1.geom_revision, d2.geom_revision);
+        assert_ne!(d1.revision, d2.revision);
+        assert!(Arc::ptr_eq(&d1.indices, &d2.indices));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

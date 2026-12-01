@@ -12,8 +12,9 @@ use egui::{Color32, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use nalgebra::Point3;
 use op_core::{OpResult, ScalarField, TriMesh};
 use op_lattice::ClinicalHeuristicField;
+use op_rectify::SdfGrid;
 
-use crate::state::{ClinicianState, LinerSkinOption};
+use crate::state::ClinicianState;
 use camera::OrbitCamera;
 use pipeline::{
     MeshRenderData, MeshVertex, ViewportCallback, VIEWPORT_DEPTH_FORMAT,
@@ -107,29 +108,164 @@ impl HeatmapMode {
     }
 }
 
+const LARGE_MESH_GRID_THRESHOLD: usize = 20_000;
+const SCALAR_GRID_PITCH_MM: f64 = 3.0;
+const CLEARANCE_GRID_PITCH_MM: f64 = 2.0;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct GeometryFingerprint {
-    primary_tag: u8,
-    primary_verts: usize,
-    primary_faces: usize,
-    primary_sample_hash: u64,
-    socket_verts: usize,
-    socket_faces: usize,
-    socket_sample_hash: u64,
+struct PartFingerprint {
+    tag: u8,
+    verts: usize,
+    faces: usize,
+    sample_hash: u64,
+}
+
+impl PartFingerprint {
+    fn empty() -> Self {
+        Self {
+            tag: 0,
+            verts: 0,
+            faces: 0,
+            sample_hash: 0,
+        }
+    }
+
+    fn from_mesh(tag: u8, mesh: Option<&TriMesh>) -> Self {
+        match mesh {
+            Some(m) => Self {
+                tag,
+                verts: m.vertices.len(),
+                faces: m.faces.len(),
+                sample_hash: mesh_sample_hash(m),
+            },
+            None => Self::empty(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ViewportSyncKey {
-    geom: GeometryFingerprint,
-    has_coupled_sdfs: bool,
+struct ScalarSyncKey {
     heatmap_mode: HeatmapMode,
+    has_coupled_sdfs: bool,
+    coupled_sdf_ptr: usize,
+    coupled_mesh_hash: u64,
+    liner_thickness_bits: u64,
+    fea_revision: u64,
+    has_fea_plan: bool,
     landmarks_hash: u64,
     bony_relief_bits: u64,
     volume_swing_bits: u64,
-    nozzle_bits: u64,
-    skin_mode: LinerSkinOption,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClearanceGridKey {
+    limb_sdf_ptr: usize,
+    limb_mesh_hash: u64,
     liner_thickness_bits: u64,
-    fea_revision: u64,
+    total_offset_bits: u64,
+}
+
+/// Lightweight 3D trilinear scalar lookup table (WASM-safe, no exterior distance extrapolation).
+#[derive(Debug, Clone)]
+struct ScalarGrid3D {
+    origin: Point3<f64>,
+    max_point: Point3<f64>,
+    pitch_mm: f64,
+    dims: [usize; 3],
+    values: Vec<f32>,
+}
+
+impl ScalarGrid3D {
+    fn sample(
+        min: Point3<f64>,
+        max: Point3<f64>,
+        preferred_pitch_mm: f64,
+        eval_fn: impl Fn(Point3<f64>) -> f64,
+    ) -> Self {
+        let lo = Point3::new(min.x.min(max.x) - 1.0, min.y.min(max.y) - 1.0, min.z.min(max.z) - 1.0);
+        let hi = Point3::new(min.x.max(max.x) + 1.0, min.y.max(max.y) + 1.0, min.z.max(max.z) + 1.0);
+        let span = [
+            (hi.x - lo.x).max(1.0),
+            (hi.y - lo.y).max(1.0),
+            (hi.z - lo.z).max(1.0),
+        ];
+
+        let mut pitch = preferred_pitch_mm.max(1.0);
+        loop {
+            let nx = ((span[0] / pitch).ceil() as usize + 1).max(2);
+            let ny = ((span[1] / pitch).ceil() as usize + 1).max(2);
+            let nz = ((span[2] / pitch).ceil() as usize + 1).max(2);
+            if nx.saturating_mul(ny).saturating_mul(nz) <= 262_144 {
+                let dims = [nx, ny, nz];
+                let max_point = Point3::new(
+                    lo.x + (nx - 1) as f64 * pitch,
+                    lo.y + (ny - 1) as f64 * pitch,
+                    lo.z + (nz - 1) as f64 * pitch,
+                );
+                let mut values = Vec::with_capacity(nx * ny * nz);
+                for iz in 0..nz {
+                    let z = lo.z + iz as f64 * pitch;
+                    for iy in 0..ny {
+                        let y = lo.y + iy as f64 * pitch;
+                        for ix in 0..nx {
+                            let x = lo.x + ix as f64 * pitch;
+                            let v = eval_fn(Point3::new(x, y, z));
+                            values.push(if v.is_finite() { v as f32 } else { 0.0 });
+                        }
+                    }
+                }
+                return Self {
+                    origin: lo,
+                    max_point,
+                    pitch_mm: pitch,
+                    dims,
+                    values,
+                };
+            }
+            pitch *= 1.25;
+        }
+    }
+
+    #[inline]
+    fn eval(&self, p: Point3<f64>) -> f32 {
+        let px = p.x.clamp(self.origin.x, self.max_point.x);
+        let py = p.y.clamp(self.origin.y, self.max_point.y);
+        let pz = p.z.clamp(self.origin.z, self.max_point.z);
+
+        let fx = ((px - self.origin.x) / self.pitch_mm).clamp(0.0, (self.dims[0] - 1) as f64);
+        let fy = ((py - self.origin.y) / self.pitch_mm).clamp(0.0, (self.dims[1] - 1) as f64);
+        let fz = ((pz - self.origin.z) / self.pitch_mm).clamp(0.0, (self.dims[2] - 1) as f64);
+
+        let ix = (fx.floor() as usize).min(self.dims[0] - 2);
+        let iy = (fy.floor() as usize).min(self.dims[1] - 2);
+        let iz = (fz.floor() as usize).min(self.dims[2] - 2);
+
+        let tx = (fx - ix as f64) as f32;
+        let ty = (fy - iy as f64) as f32;
+        let tz = (fz - iz as f64) as f32;
+
+        let [nx, ny, _] = self.dims;
+        let stride_z = nx * ny;
+        let base = iz * stride_z + iy * nx + ix;
+
+        let c000 = self.values[base];
+        let c100 = self.values[base + 1];
+        let c010 = self.values[base + nx];
+        let c110 = self.values[base + nx + 1];
+        let c001 = self.values[base + stride_z];
+        let c101 = self.values[base + stride_z + 1];
+        let c011 = self.values[base + stride_z + nx];
+        let c111 = self.values[base + stride_z + nx + 1];
+
+        let c00 = c000 + tx * (c100 - c000);
+        let c10 = c010 + tx * (c110 - c010);
+        let c01 = c001 + tx * (c101 - c001);
+        let c11 = c011 + tx * (c111 - c011);
+
+        let c0 = c00 + ty * (c10 - c00);
+        let c1 = c01 + ty * (c11 - c01);
+        (c0 + tz * (c1 - c0)).clamp(0.0, 1.0)
+    }
 }
 
 fn landmarks_hash(landmarks: &std::collections::BTreeMap<String, op_core::Vec3>) -> u64 {
@@ -171,25 +307,158 @@ fn select_primary_mesh(state: &ClinicianState) -> (u8, Option<&TriMesh>) {
     }
 }
 
-fn compute_geometry_fingerprint(state: &ClinicianState) -> GeometryFingerprint {
-    let (primary_tag, primary) = select_primary_mesh(state);
-    let (primary_verts, primary_faces, primary_sample_hash) = primary
-        .map(|m| (m.vertices.len(), m.faces.len(), mesh_sample_hash(m)))
-        .unwrap_or((0, 0, 0));
-    let (socket_verts, socket_faces, socket_sample_hash) = state
-        .socket_mesh
+fn compute_scalar_sync_key(state: &ClinicianState, mode: HeatmapMode) -> ScalarSyncKey {
+    #[cfg(not(target_arch = "wasm32"))]
+    let has_fea_plan = state.fea_plan.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let has_fea_plan = false;
+
+    let (coupled_sdf_ptr, coupled_mesh_hash) = state
+        .coupled_sdfs
         .as_ref()
-        .map(|m| (m.vertices.len(), m.faces.len(), mesh_sample_hash(m)))
-        .unwrap_or((0, 0, 0));
-    GeometryFingerprint {
-        primary_tag,
-        primary_verts,
-        primary_faces,
-        primary_sample_hash,
-        socket_verts,
-        socket_faces,
-        socket_sample_hash,
+        .map(|c| (Arc::as_ptr(&c.limb_sdf) as usize, mesh_sample_hash(c.limb_sdf.mesh())))
+        .unwrap_or((0, 0));
+
+    let uses_heuristic = mode != HeatmapMode::SocketLinerClearance && !has_fea_plan;
+
+    ScalarSyncKey {
+        heatmap_mode: mode,
+        has_coupled_sdfs: state.coupled_sdfs.is_some(),
+        coupled_sdf_ptr,
+        coupled_mesh_hash,
+        liner_thickness_bits: state.params.liner_thickness_mm.to_bits(),
+        fea_revision: state.fea_revision,
+        has_fea_plan,
+        landmarks_hash: if uses_heuristic {
+            landmarks_hash(&state.landmarks)
+        } else {
+            0
+        },
+        bony_relief_bits: if uses_heuristic {
+            state.params.bony_relief_softness.to_bits()
+        } else {
+            0
+        },
+        volume_swing_bits: if uses_heuristic {
+            state.params.volume_swing_accommodation.to_bits()
+        } else {
+            0
+        },
     }
+}
+
+fn build_clearance_grid(coupled: &op_rectify::CoupledSdfs) -> OpResult<Arc<SdfGrid>> {
+    let (bmin, bmax) = coupled.limb_sdf.bounds();
+    let pad = coupled.total_offset_mm + 16.0;
+    let gmin = Point3::new(bmin.x - pad, bmin.y - pad, bmin.z - pad);
+    let gmax = Point3::new(bmax.x + pad, bmax.y + pad, bmax.z + pad);
+    let span_max = (gmax.x - gmin.x)
+        .max(gmax.y - gmin.y)
+        .max(gmax.z - gmin.z)
+        .max(10.0);
+    let pitch = CLEARANCE_GRID_PITCH_MM.max(span_max / 110.0);
+    Ok(Arc::new(SdfGrid::from_field(
+        &*coupled.limb_sdf,
+        gmin,
+        gmax,
+        pitch,
+    )?))
+}
+
+fn build_scalar_grid_for_bounds(
+    bmin: Point3<f64>,
+    bmax: Point3<f64>,
+    state: &ClinicianState,
+    mode: HeatmapMode,
+) -> OpResult<Option<ScalarGrid3D>> {
+    match mode {
+        HeatmapMode::HeuristicPressure
+        | HeatmapMode::LatticeDensity
+        | HeatmapMode::AirflowPorosity => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref plan) = state.fea_plan {
+                let min_d = plan.config.min_relative_density;
+                let span_d = (plan.config.max_relative_density - min_d).max(1e-6);
+                let p_norm_ref = plan.baseline_peak_pressure_mpa.max(1e-6);
+                let p_field = plan.pressure_field();
+                let d_field = plan.density_field();
+                let grid = ScalarGrid3D::sample(bmin, bmax, SCALAR_GRID_PITCH_MM, |p| match mode {
+                    HeatmapMode::HeuristicPressure => (p_field.eval(p) / p_norm_ref).clamp(0.0, 1.0),
+                    HeatmapMode::LatticeDensity => ((d_field.eval(p) - min_d) / span_d).clamp(0.0, 1.0),
+                    HeatmapMode::AirflowPorosity => {
+                        let norm_d = ((d_field.eval(p) - min_d) / span_d).clamp(0.0, 1.0);
+                        1.0 - norm_d
+                    }
+                    HeatmapMode::SocketLinerClearance => unreachable!(),
+                });
+                return Ok(Some(grid));
+            }
+
+            let (landmarks, _) = state.resolve_clinical_landmarks()?;
+            let cfg = state.params.to_heuristic_config()?;
+            let heuristic = ClinicalHeuristicField::new(landmarks, cfg.clone())?;
+            let min_d = cfg.min_relative_density;
+            let span_d = (cfg.max_relative_density - cfg.min_relative_density).max(1e-6);
+            let grid = ScalarGrid3D::sample(bmin, bmax, SCALAR_GRID_PITCH_MM, |p| match mode {
+                HeatmapMode::HeuristicPressure => heuristic.eval_pressure(p).clamp(0.0, 1.0),
+                HeatmapMode::LatticeDensity => {
+                    ((heuristic.eval_density(p) - min_d) / span_d).clamp(0.0, 1.0)
+                }
+                HeatmapMode::AirflowPorosity => {
+                    let norm_d = ((heuristic.eval_density(p) - min_d) / span_d).clamp(0.0, 1.0);
+                    1.0 - norm_d
+                }
+                HeatmapMode::SocketLinerClearance => unreachable!(),
+            });
+            Ok(Some(grid))
+        }
+        HeatmapMode::SocketLinerClearance => Ok(None),
+    }
+}
+
+fn compute_vertex_scalars_with_caches(
+    mesh: &TriMesh,
+    state: &ClinicianState,
+    part_id: f32,
+    mode: HeatmapMode,
+    scalar_grid: Option<&ScalarGrid3D>,
+    clearance_grid: Option<&SdfGrid>,
+) -> OpResult<Vec<f32>> {
+    if let (
+        HeatmapMode::HeuristicPressure
+        | HeatmapMode::LatticeDensity
+        | HeatmapMode::AirflowPorosity,
+        Some(grid),
+    ) = (mode, scalar_grid)
+    {
+        return Ok(mesh
+            .vertices
+            .iter()
+            .map(|v| grid.eval(Point3::new(v.x, v.y, v.z)))
+            .collect());
+    }
+
+    if mode == HeatmapMode::SocketLinerClearance {
+        if let (Some(ref coupled), Some(grid)) = (&state.coupled_sdfs, clearance_grid) {
+            let nominal = coupled.interface.nominal_radial_clearance_mm.max(0.1);
+            let norm_scale = 3.0 * nominal;
+            return Ok(mesh
+                .vertices
+                .iter()
+                .map(|v| {
+                    let d_limb = grid.eval(Point3::new(v.x, v.y, v.z));
+                    let gap_mm = if part_id < 0.5 {
+                        -(d_limb - coupled.total_offset_mm)
+                    } else {
+                        d_limb - coupled.liner_thickness_mm
+                    };
+                    (gap_mm / norm_scale).clamp(0.0, 1.0) as f32
+                })
+                .collect());
+        }
+    }
+
+    compute_vertex_scalars(mesh, state, part_id, mode)
 }
 
 /// Evaluates per-vertex normalized `[0.0, 1.0]` heatmap scalars for `mesh` under `mode`.
@@ -200,6 +469,43 @@ pub fn compute_vertex_scalars(
     mode: HeatmapMode,
 ) -> OpResult<Vec<f32>> {
     mesh.validate()?;
+
+    if mesh.vertices.len() > LARGE_MESH_GRID_THRESHOLD {
+        match mode {
+            HeatmapMode::HeuristicPressure
+            | HeatmapMode::LatticeDensity
+            | HeatmapMode::AirflowPorosity => {
+                let (bmin, bmax) = mesh.bounds_points()?;
+                if let Some(grid) = build_scalar_grid_for_bounds(bmin, bmax, state, mode)? {
+                    return Ok(mesh
+                        .vertices
+                        .iter()
+                        .map(|v| grid.eval(Point3::new(v.x, v.y, v.z)))
+                        .collect());
+                }
+            }
+            HeatmapMode::SocketLinerClearance => {
+                if let Some(ref coupled) = state.coupled_sdfs {
+                    let grid = build_clearance_grid(coupled)?;
+                    let nominal = coupled.interface.nominal_radial_clearance_mm.max(0.1);
+                    let norm_scale = 3.0 * nominal;
+                    return Ok(mesh
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let d_limb = grid.eval(Point3::new(v.x, v.y, v.z));
+                            let gap_mm = if part_id < 0.5 {
+                                -(d_limb - coupled.total_offset_mm)
+                            } else {
+                                d_limb - coupled.liner_thickness_mm
+                            };
+                            (gap_mm / norm_scale).clamp(0.0, 1.0) as f32
+                        })
+                        .collect());
+                }
+            }
+        }
+    }
 
     match mode {
         HeatmapMode::HeuristicPressure
@@ -305,17 +611,15 @@ pub fn compute_vertex_scalars(
     }
 }
 
-/// Converts a [`TriMesh`] into indexed GPU-ready [`MeshRenderData`] with per-vertex heatmap scalars.
-pub fn build_mesh_render_data(
+fn build_mesh_render_data_with_scalars(
     mesh: &TriMesh,
-    state: &ClinicianState,
     part_id: f32,
-    mode: HeatmapMode,
+    scalars: &[f32],
+    geom_revision: u64,
     revision: u64,
 ) -> OpResult<MeshRenderData> {
     mesh.validate()?;
     let normals = mesh.vertex_normals();
-    let scalars = compute_vertex_scalars(mesh, state, part_id, mode)?;
     let (bmin, bmax) = mesh.bounds();
 
     let vertices = mesh
@@ -340,11 +644,44 @@ pub fn build_mesh_render_data(
 
     Ok(MeshRenderData {
         vertices,
-        indices,
+        indices: Arc::new(indices),
         bounds_min: [bmin.x as f32, bmin.y as f32, bmin.z as f32],
         bounds_max: [bmax.x as f32, bmax.y as f32, bmax.z as f32],
+        geom_revision,
         revision,
     })
+}
+
+fn update_render_data_scalars(
+    existing: &MeshRenderData,
+    scalars: &[f32],
+    revision: u64,
+) -> MeshRenderData {
+    let mut vertices = existing.vertices.clone();
+    for (v, &s) in vertices.iter_mut().zip(scalars.iter()) {
+        v.scalar = s;
+    }
+    MeshRenderData {
+        vertices,
+        indices: Arc::clone(&existing.indices),
+        bounds_min: existing.bounds_min,
+        bounds_max: existing.bounds_max,
+        geom_revision: existing.geom_revision,
+        revision,
+    }
+}
+
+/// Converts a [`TriMesh`] into indexed GPU-ready [`MeshRenderData`] with per-vertex heatmap scalars.
+pub fn build_mesh_render_data(
+    mesh: &TriMesh,
+    state: &ClinicianState,
+    part_id: f32,
+    mode: HeatmapMode,
+    revision: u64,
+) -> OpResult<MeshRenderData> {
+    mesh.validate()?;
+    let scalars = compute_vertex_scalars(mesh, state, part_id, mode)?;
+    build_mesh_render_data_with_scalars(mesh, part_id, &scalars, revision, revision)
 }
 
 /// Stateful 3D viewport controller owning camera, Z-clip plane, heatmap mode, exploded toggle, and GPU cache.
@@ -362,9 +699,12 @@ pub struct ViewportState {
     target_format: Option<wgpu::TextureFormat>,
     primary_data: Option<Arc<MeshRenderData>>,
     socket_data: Option<Arc<MeshRenderData>>,
+    next_geom_revision: u64,
     next_revision: u64,
-    last_geom: Option<GeometryFingerprint>,
-    last_sync_key: Option<ViewportSyncKey>,
+    last_primary_fp: Option<PartFingerprint>,
+    last_socket_fp: Option<PartFingerprint>,
+    last_scalar_key: Option<ScalarSyncKey>,
+    clearance_grid: Option<(ClearanceGridKey, Arc<SdfGrid>)>,
     last_build_error: Option<String>,
 }
 
@@ -390,9 +730,12 @@ impl ViewportState {
             target_format: None,
             primary_data: None,
             socket_data: None,
+            next_geom_revision: 1,
             next_revision: 1,
-            last_geom: None,
-            last_sync_key: None,
+            last_primary_fp: None,
+            last_socket_fp: None,
+            last_scalar_key: None,
+            clearance_grid: None,
             last_build_error: None,
         }
     }
@@ -467,63 +810,202 @@ impl ViewportState {
         ([-half_shift, 0.0, 0.0], [half_shift, 0.0, 0.0])
     }
 
-    /// Rebuilds GPU-ready mesh buffers only when geometry, heatmap mode, or clinical sliders change.
-    pub fn sync_from_state(&mut self, state: &ClinicianState) {
-        let geom = compute_geometry_fingerprint(state);
-        let sync_key = ViewportSyncKey {
-            geom: geom.clone(),
-            has_coupled_sdfs: state.coupled_sdfs.is_some(),
-            heatmap_mode: self.heatmap_mode,
-            landmarks_hash: landmarks_hash(&state.landmarks),
-            bony_relief_bits: state.params.bony_relief_softness.to_bits(),
-            volume_swing_bits: state.params.volume_swing_accommodation.to_bits(),
-            nozzle_bits: state.params.nozzle_mm.to_bits(),
-            skin_mode: state.params.liner_skin_mode,
-            liner_thickness_bits: state.params.liner_thickness_mm.to_bits(),
-            fea_revision: state.fea_revision,
+    fn ensure_clearance_grid(&mut self, state: &ClinicianState) -> OpResult<Option<Arc<SdfGrid>>> {
+        let Some(ref coupled) = state.coupled_sdfs else {
+            self.clearance_grid = None;
+            return Ok(None);
         };
+        let key = ClearanceGridKey {
+            limb_sdf_ptr: Arc::as_ptr(&coupled.limb_sdf) as usize,
+            limb_mesh_hash: mesh_sample_hash(coupled.limb_sdf.mesh()),
+            liner_thickness_bits: coupled.liner_thickness_mm.to_bits(),
+            total_offset_bits: coupled.total_offset_mm.to_bits(),
+        };
+        if let Some((cached_key, ref grid)) = self.clearance_grid {
+            if cached_key == key {
+                return Ok(Some(Arc::clone(grid)));
+            }
+        }
+        let grid = build_clearance_grid(coupled)?;
+        self.clearance_grid = Some((key, Arc::clone(&grid)));
+        Ok(Some(grid))
+    }
 
-        if self.last_sync_key.as_ref() == Some(&sync_key) {
+    /// Rebuilds GPU-ready mesh buffers only when geometry, heatmap mode, or scalar inputs change.
+    ///
+    /// Geometry (`validate`, `vertex_normals`, `indices`) is rebuilt only for parts whose mesh
+    /// fingerprint changed; pure heatmap/scalar updates reuse existing geometry and `Arc<Vec<u32>>`.
+    pub fn sync_from_state(&mut self, state: &ClinicianState) {
+        let (primary_tag, primary_mesh) = select_primary_mesh(state);
+        let primary_fp = PartFingerprint::from_mesh(primary_tag, primary_mesh);
+        let socket_fp = PartFingerprint::from_mesh(1, state.socket_mesh.as_ref());
+        let scalar_key = compute_scalar_sync_key(state, self.heatmap_mode);
+
+        let primary_geom_changed = self.last_primary_fp.as_ref() != Some(&primary_fp);
+        let socket_geom_changed = self.last_socket_fp.as_ref() != Some(&socket_fp);
+        let scalars_changed = self.last_scalar_key.as_ref() != Some(&scalar_key);
+
+        if !primary_geom_changed && !socket_geom_changed && !scalars_changed {
             return;
         }
 
-        let geom_changed = self.last_geom.as_ref() != Some(&geom);
-        let (_tag, primary_mesh) = select_primary_mesh(state);
-
         self.last_build_error = None;
-        self.primary_data = match primary_mesh {
-            Some(mesh) => {
-                let rev = self.next_revision;
-                self.next_revision += 1;
-                match build_mesh_render_data(mesh, state, 0.0, self.heatmap_mode, rev) {
-                    Ok(data) => Some(Arc::new(data)),
-                    Err(err) => {
-                        self.last_build_error = Some(err.to_string());
-                        None
-                    }
+
+        let need_primary = primary_mesh.is_some() && (primary_geom_changed || scalars_changed);
+        let need_socket = state.socket_mesh.is_some() && (socket_geom_changed || scalars_changed);
+
+        let any_large = (need_primary
+            && primary_mesh.is_some_and(|m| m.vertices.len() > LARGE_MESH_GRID_THRESHOLD))
+            || (need_socket
+                && state
+                    .socket_mesh
+                    .as_ref()
+                    .is_some_and(|m| m.vertices.len() > LARGE_MESH_GRID_THRESHOLD));
+
+        let clearance_grid = if self.heatmap_mode == HeatmapMode::SocketLinerClearance && any_large {
+            match self.ensure_clearance_grid(state) {
+                Ok(g) => g,
+                Err(err) => {
+                    self.last_build_error = Some(err.to_string());
+                    None
                 }
             }
-            None => None,
+        } else {
+            None
         };
 
-        self.socket_data = match state.socket_mesh.as_ref() {
-            Some(mesh) => {
-                let rev = self.next_revision;
-                self.next_revision += 1;
-                match build_mesh_render_data(mesh, state, 1.0, self.heatmap_mode, rev) {
-                    Ok(data) => Some(Arc::new(data)),
-                    Err(err) => {
-                        self.last_build_error = Some(err.to_string());
-                        None
+        let shared_scalar_grid =
+            if self.heatmap_mode != HeatmapMode::SocketLinerClearance && any_large {
+                let mut bmin: Option<Point3<f64>> = None;
+                let mut bmax: Option<Point3<f64>> = None;
+                for m in [primary_mesh, state.socket_mesh.as_ref()].into_iter().flatten() {
+                    if let Ok((lo, hi)) = m.bounds_points() {
+                        bmin = Some(match bmin {
+                            Some(cur) => Point3::new(cur.x.min(lo.x), cur.y.min(lo.y), cur.z.min(lo.z)),
+                            None => lo,
+                        });
+                        bmax = Some(match bmax {
+                            Some(cur) => Point3::new(cur.x.max(hi.x), cur.y.max(hi.y), cur.z.max(hi.z)),
+                            None => hi,
+                        });
                     }
                 }
-            }
-            None => None,
-        };
+                match bmin.zip(bmax) {
+                    Some((lo, hi)) => match build_scalar_grid_for_bounds(lo, hi, state, self.heatmap_mode) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            self.last_build_error = Some(err.to_string());
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
 
+        if primary_mesh.is_none() {
+            self.primary_data = None;
+        } else if need_primary {
+            let mesh = primary_mesh.expect("checked is_some");
+            match compute_vertex_scalars_with_caches(
+                mesh,
+                state,
+                0.0,
+                self.heatmap_mode,
+                shared_scalar_grid.as_ref(),
+                clearance_grid.as_deref(),
+            ) {
+                Ok(scalars) => {
+                    let rev = self.next_revision;
+                    self.next_revision += 1;
+                    if !primary_geom_changed {
+                        if let Some(ref existing) = self.primary_data {
+                            self.primary_data =
+                                Some(Arc::new(update_render_data_scalars(existing, &scalars, rev)));
+                        } else {
+                            let grev = self.next_geom_revision;
+                            self.next_geom_revision += 1;
+                            match build_mesh_render_data_with_scalars(mesh, 0.0, &scalars, grev, rev) {
+                                Ok(data) => self.primary_data = Some(Arc::new(data)),
+                                Err(err) => {
+                                    self.last_build_error = Some(err.to_string());
+                                    self.primary_data = None;
+                                }
+                            }
+                        }
+                    } else {
+                        let grev = self.next_geom_revision;
+                        self.next_geom_revision += 1;
+                        match build_mesh_render_data_with_scalars(mesh, 0.0, &scalars, grev, rev) {
+                            Ok(data) => self.primary_data = Some(Arc::new(data)),
+                            Err(err) => {
+                                self.last_build_error = Some(err.to_string());
+                                self.primary_data = None;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.last_build_error = Some(err.to_string());
+                    self.primary_data = None;
+                }
+            }
+        }
+
+        if state.socket_mesh.is_none() {
+            self.socket_data = None;
+        } else if need_socket {
+            let mesh = state.socket_mesh.as_ref().expect("checked is_some");
+            match compute_vertex_scalars_with_caches(
+                mesh,
+                state,
+                1.0,
+                self.heatmap_mode,
+                shared_scalar_grid.as_ref(),
+                clearance_grid.as_deref(),
+            ) {
+                Ok(scalars) => {
+                    let rev = self.next_revision;
+                    self.next_revision += 1;
+                    if !socket_geom_changed {
+                        if let Some(ref existing) = self.socket_data {
+                            self.socket_data =
+                                Some(Arc::new(update_render_data_scalars(existing, &scalars, rev)));
+                        } else {
+                            let grev = self.next_geom_revision;
+                            self.next_geom_revision += 1;
+                            match build_mesh_render_data_with_scalars(mesh, 1.0, &scalars, grev, rev) {
+                                Ok(data) => self.socket_data = Some(Arc::new(data)),
+                                Err(err) => {
+                                    self.last_build_error = Some(err.to_string());
+                                    self.socket_data = None;
+                                }
+                            }
+                        }
+                    } else {
+                        let grev = self.next_geom_revision;
+                        self.next_geom_revision += 1;
+                        match build_mesh_render_data_with_scalars(mesh, 1.0, &scalars, grev, rev) {
+                            Ok(data) => self.socket_data = Some(Arc::new(data)),
+                            Err(err) => {
+                                self.last_build_error = Some(err.to_string());
+                                self.socket_data = None;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.last_build_error = Some(err.to_string());
+                    self.socket_data = None;
+                }
+            }
+        }
+
+        let any_geom_changed = primary_geom_changed || socket_geom_changed;
         if let Some((bmin, bmax)) = self.current_combined_bounds() {
             self.z_bounds_mm = [bmin[2] - 1.0, bmax[2] + 1.0];
-            if geom_changed {
+            if any_geom_changed {
                 self.z_clip_mm = self.z_bounds_mm[1];
                 self.camera.fit_to_bounds(bmin, bmax);
             } else {
@@ -531,60 +1013,94 @@ impl ViewportState {
             }
         }
 
-        self.last_geom = Some(geom);
-        self.last_sync_key = Some(sync_key);
+        self.last_primary_fp = Some(primary_fp);
+        self.last_socket_fp = Some(socket_fp);
+        self.last_scalar_key = Some(scalar_key);
     }
 
     /// Renders the 3D viewport toolbar, GPU/fallback canvas, colorbar legend, and landmarks.
     pub fn show(&mut self, ui: &mut egui::Ui, state: &ClinicianState) {
         self.sync_from_state(state);
+        let prev_mode = self.heatmap_mode;
         self.draw_toolbar(ui, state);
+        if self.heatmap_mode != prev_mode {
+            self.sync_from_state(state);
+        }
         ui.separator();
         self.draw_canvas(ui, state);
     }
 
     fn draw_toolbar(&mut self, ui: &mut egui::Ui, state: &ClinicianState) {
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.heatmap_enabled, "Heatmap");
+            let mut repaint_needed = false;
+            if ui.checkbox(&mut self.heatmap_enabled, "Heatmap").changed() {
+                repaint_needed = true;
+            }
             ui.add_enabled_ui(self.heatmap_enabled, |ui| {
                 for mode in HeatmapMode::all() {
-                    ui.selectable_value(&mut self.heatmap_mode, mode, mode.short_label())
-                        .on_hover_text(mode.label());
+                    if ui
+                        .selectable_value(&mut self.heatmap_mode, mode, mode.short_label())
+                        .on_hover_text(mode.label())
+                        .changed()
+                    {
+                        repaint_needed = true;
+                    }
                 }
             });
 
             ui.separator();
-            ui.checkbox(&mut self.z_clip_enabled, "Z-Slice Clip");
+            if ui.checkbox(&mut self.z_clip_enabled, "Z-Slice Clip").changed() {
+                repaint_needed = true;
+            }
             if self.z_clip_enabled {
                 let z_lo = self.z_bounds_mm[0];
                 let z_hi = self.z_bounds_mm[1].max(z_lo + 1.0);
-                ui.add(
-                    egui::Slider::new(&mut self.z_clip_mm, z_lo..=z_hi)
-                        .suffix(" mm")
-                        .max_decimals(1),
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.z_clip_mm, z_lo..=z_hi)
+                            .suffix(" mm")
+                            .max_decimals(1),
+                    )
+                    .changed()
+                {
+                    repaint_needed = true;
+                }
             }
 
             if state.socket_mesh.is_some() {
                 ui.separator();
                 let prev_exploded = self.exploded_view;
-                ui.toggle_value(&mut self.exploded_view, "Exploded / Side-by-Side");
-                if self.exploded_view != prev_exploded {
+                if ui
+                    .toggle_value(&mut self.exploded_view, "Exploded / Side-by-Side")
+                    .changed()
+                    || self.exploded_view != prev_exploded
+                {
                     if let Some((bmin, bmax)) = self.current_combined_bounds() {
                         self.camera.fit_to_bounds(bmin, bmax);
                     }
+                    repaint_needed = true;
                 }
-                ui.checkbox(&mut self.show_primary, "Liner");
-                ui.checkbox(&mut self.show_socket, "Socket");
+                if ui.checkbox(&mut self.show_primary, "Liner").changed() {
+                    repaint_needed = true;
+                }
+                if ui.checkbox(&mut self.show_socket, "Socket").changed() {
+                    repaint_needed = true;
+                }
             }
 
             ui.separator();
-            ui.checkbox(&mut self.show_landmarks, "Landmarks");
+            if ui.checkbox(&mut self.show_landmarks, "Landmarks").changed() {
+                repaint_needed = true;
+            }
             if ui.button("Fit View").clicked() {
                 self.camera.reset_angles();
                 if let Some((bmin, bmax)) = self.current_combined_bounds() {
                     self.camera.fit_to_bounds(bmin, bmax);
                 }
+                repaint_needed = true;
+            }
+            if repaint_needed {
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -628,10 +1144,15 @@ impl ViewportState {
         };
 
         if primary_slot.is_none() && socket_slot.is_none() {
+            let msg = if self.primary_data.is_some() || self.socket_data.is_some() {
+                "Liner and Socket views are hidden.\nRe-enable Liner or Socket in the viewport toolbar."
+            } else {
+                "No scan loaded.\nUse Step 1 (Import & Align) to load TT / TF / AFO or upload STL."
+            };
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "No scan loaded.\nUse Step 1 (Import & Align) to load TT / TF / AFO or upload STL.",
+                msg,
                 egui::FontId::proportional(16.0),
                 Color32::GRAY,
             );
@@ -836,7 +1357,7 @@ impl ViewportState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::DeviceKind;
+    use crate::state::{DeviceKind, LinerSkinOption};
 
     #[test]
     fn all_four_heatmap_modes_compute_finite_normalized_scalars() {
@@ -924,5 +1445,98 @@ mod tests {
         assert!(p_off[0] < -20.0);
         assert!(s_off[0] > 20.0);
         assert!((p_off[0] + s_off[0]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn toggling_liner_and_socket_visibility_never_rebuilds_geometry_or_loses_data() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        let rect = state.rectification.as_ref().unwrap().rectified_mesh.clone();
+        state.liner_mesh = Some(rect.clone());
+        state.socket_mesh = Some(rect);
+
+        let mut vp = ViewportState::new();
+        vp.sync_from_state(&state);
+        let p0 = Arc::clone(vp.primary_data.as_ref().unwrap());
+        let s0 = Arc::clone(vp.socket_data.as_ref().unwrap());
+
+        // Toggling Liner / Socket / Exploded view must keep cached GPU render data intact.
+        vp.show_primary = false;
+        vp.sync_from_state(&state);
+        vp.show_socket = false;
+        vp.sync_from_state(&state);
+        vp.show_primary = true;
+        vp.show_socket = true;
+        vp.exploded_view = true;
+        vp.sync_from_state(&state);
+
+        let p1 = vp.primary_data.as_ref().unwrap();
+        let s1 = vp.socket_data.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&p0, p1));
+        assert!(Arc::ptr_eq(&s0, s1));
+        assert!(vp.current_combined_bounds().is_some());
+    }
+
+    #[test]
+    fn switching_heatmap_modes_reuses_geometry_and_large_mesh_grid_matches_exact() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        let rect = state.rectification.as_ref().unwrap().rectified_mesh.clone();
+        state.liner_mesh = Some(rect.clone());
+        state.socket_mesh = Some(rect.clone());
+
+        let mut vp = ViewportState::new();
+        vp.sync_from_state(&state);
+        let initial = Arc::clone(vp.primary_data.as_ref().unwrap());
+        let initial_geom_rev = initial.geom_revision;
+
+        // Changing skin_mode or nozzle_mm must NOT trigger scalar/geometry rebuilds.
+        state.params.liner_skin_mode = LinerSkinOption::WashableOpenCell;
+        state.params.nozzle_mm = 0.6;
+        vp.sync_from_state(&state);
+        assert!(Arc::ptr_eq(&initial, vp.primary_data.as_ref().unwrap()));
+
+        // Switching across all 4 heatmap modes must reuse geom_revision & indices Arc.
+        for mode in HeatmapMode::all() {
+            vp.heatmap_mode = mode;
+            vp.sync_from_state(&state);
+            let cur = vp.primary_data.as_ref().unwrap();
+            assert_eq!(cur.geom_revision, initial_geom_rev);
+            assert!(Arc::ptr_eq(&initial.indices, &cur.indices));
+        }
+
+        // Verify ScalarGrid3D and SdfGrid fast paths on > 20k-vertex mesh match exact values.
+        let mut dense_verts = Vec::with_capacity(24_000);
+        while dense_verts.len() < 24_000 {
+            dense_verts.extend_from_slice(&rect.vertices);
+        }
+        dense_verts.truncate(24_000);
+        let dense_mesh = TriMesh::try_new(dense_verts, rect.faces.clone()).unwrap();
+
+        let (bmin, bmax) = dense_mesh.bounds_points().unwrap();
+        let p_grid =
+            build_scalar_grid_for_bounds(bmin, bmax, &state, HeatmapMode::HeuristicPressure)
+                .unwrap()
+                .unwrap();
+        let c_grid = build_clearance_grid(state.coupled_sdfs.as_ref().unwrap()).unwrap();
+        let coupled = state.coupled_sdfs.as_ref().unwrap();
+
+        let exact_p = compute_vertex_scalars(&rect, &state, 0.0, HeatmapMode::HeuristicPressure).unwrap();
+        let exact_c = compute_vertex_scalars(&rect, &state, 0.0, HeatmapMode::SocketLinerClearance).unwrap();
+        let norm_scale = 3.0 * coupled.interface.nominal_radial_clearance_mm.max(0.1);
+
+        let mut max_p_err = 0.0_f32;
+        let mut max_c_err = 0.0_f32;
+        for (i, v) in rect.vertices.iter().enumerate().step_by(7) {
+            let pt = Point3::new(v.x, v.y, v.z);
+            max_p_err = max_p_err.max((p_grid.eval(pt) - exact_p[i]).abs());
+            let d_limb = c_grid.eval(pt);
+            let c_approx = (-(d_limb - coupled.total_offset_mm) / norm_scale).clamp(0.0, 1.0) as f32;
+            max_c_err = max_c_err.max((c_approx - exact_c[i]).abs());
+        }
+        assert!(max_p_err < 0.05, "pressure grid error too high: {max_p_err}");
+        assert!(max_c_err < 0.08, "clearance grid error too high: {max_c_err}");
     }
 }

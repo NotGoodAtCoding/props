@@ -862,6 +862,27 @@ impl ClinicianState {
         if let Some(ref sock) = socket {
             sock.ensure_watertight_manifold()?;
         }
+        self.store_generated_meshes(liner, socket)
+    }
+
+    /// Stores generated meshes whose watertight manifold topology was already verified on a worker thread.
+    pub fn set_verified_generated_meshes(
+        &mut self,
+        liner: TriMesh,
+        socket: Option<TriMesh>,
+    ) -> OpResult<()> {
+        liner.validate()?;
+        if let Some(ref sock) = socket {
+            sock.validate()?;
+        }
+        self.store_generated_meshes(liner, socket)
+    }
+
+    fn store_generated_meshes(
+        &mut self,
+        liner: TriMesh,
+        socket: Option<TriMesh>,
+    ) -> OpResult<()> {
         self.liner_mesh = Some(liner);
         self.socket_mesh = socket;
         self.clear_downstream_from_export();

@@ -110,10 +110,15 @@ impl OpUiApp {
                             .map(|s| format!(", socket {} tris", s.faces.len()))
                             .unwrap_or_default()
                     ));
-                    if let Err(err) = self
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let store_res = self
                         .state
-                        .set_generated_meshes(out.liner_mesh, out.socket_mesh)
-                    {
+                        .set_verified_generated_meshes(out.liner_mesh, out.socket_mesh);
+                    #[cfg(target_arch = "wasm32")]
+                    let store_res = self
+                        .state
+                        .set_generated_meshes(out.liner_mesh, out.socket_mesh);
+                    if let Err(err) = store_res {
                         self.set_error(err);
                     }
                 }
@@ -1015,16 +1020,15 @@ impl OpUiApp {
                 ui.separator();
                 ui.label(format!(
                     "Canonical: {} | Rectified: {} | Liner: {} | Socket: {}",
-                    mesh_stat(&self.state.canonical_mesh),
+                    mesh_stat(self.state.canonical_mesh.as_ref()),
                     mesh_stat(
-                        &self
-                            .state
+                        self.state
                             .rectification
                             .as_ref()
-                            .map(|r| r.rectified_mesh.clone())
+                            .map(|r| &r.rectified_mesh)
                     ),
-                    mesh_stat(&self.state.liner_mesh),
-                    mesh_stat(&self.state.socket_mesh),
+                    mesh_stat(self.state.liner_mesh.as_ref()),
+                    mesh_stat(self.state.socket_mesh.as_ref()),
                 ));
             });
             ui.separator();
@@ -1046,8 +1050,7 @@ impl eframe::App for OpUiApp {
     }
 }
 
-fn mesh_stat(mesh: &Option<TriMesh>) -> String {
-    mesh.as_ref()
-        .map(|m| format!("{} tris", m.faces.len()))
+fn mesh_stat(mesh: Option<&TriMesh>) -> String {
+    mesh.map(|m| format!("{} tris", m.faces.len()))
         .unwrap_or_else(|| "--".to_string())
 }
