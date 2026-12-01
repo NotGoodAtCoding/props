@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
 use nalgebra::{Matrix3, Point3, SVector, Vector3};
 use op_core::{OpError, OpResult};
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,21 @@ fn hex8_ref_spatial_gradients(
 }
 
 #[inline]
+fn add_block_3x3_direct(vals: &mut [f64], base: usize, deg3: usize, block: &Matrix3<f64>) {
+    vals[base] += block[(0, 0)];
+    vals[base + 1] += block[(1, 0)];
+    vals[base + 2] += block[(2, 0)];
+    let c1 = base + deg3;
+    vals[c1] += block[(0, 1)];
+    vals[c1 + 1] += block[(1, 1)];
+    vals[c1 + 2] += block[(2, 1)];
+    let c2 = c1 + deg3;
+    vals[c2] += block[(0, 2)];
+    vals[c2 + 1] += block[(1, 2)];
+    vals[c2 + 2] += block[(2, 2)];
+}
+
+#[inline]
 fn push_block_3x3(
     triplets: &mut Vec<Triplet<usize, usize, f64>>,
     node_a: usize,
@@ -302,6 +317,36 @@ fn push_block_3x3(
 }
 
 #[inline]
+fn iso_point_hessian_block<const N: usize>(
+    kin: &PointKinematics<N>,
+    a: usize,
+    b: usize,
+    factor: f64,
+) -> Matrix3<f64> {
+    let i1 = kin.i1;
+    let ref_dot = kin.ref_grads[a].dot(&kin.ref_grads[b]);
+    (Matrix3::identity() * ref_dot
+        - (kin.f_ref_grads[a] * kin.spatial_grads[b].transpose()
+            + kin.spatial_grads[a] * kin.f_ref_grads[b].transpose())
+            * (2.0 / 3.0)
+        + (kin.spatial_grads[a] * kin.spatial_grads[b].transpose()) * ((2.0 / 9.0) * i1)
+        + (kin.spatial_grads[b] * kin.spatial_grads[a].transpose()) * (i1 / 3.0))
+        * factor
+}
+
+#[inline]
+fn vol_point_hessian_block<const N: usize>(
+    kin: &PointKinematics<N>,
+    a: usize,
+    b: usize,
+    factor: f64,
+) -> Matrix3<f64> {
+    (kin.spatial_grads[a] * kin.spatial_grads[b].transpose()
+        - kin.spatial_grads[b] * kin.spatial_grads[a].transpose())
+        * factor
+}
+
+#[inline]
 fn add_iso_point_hessian<const N: usize>(
     nodes: &[usize; N],
     kin: &PointKinematics<N>,
@@ -309,17 +354,9 @@ fn add_iso_point_hessian<const N: usize>(
     triplets: &mut Vec<Triplet<usize, usize, f64>>,
 ) {
     let factor = 2.0 * scale * kin.j.powf(-2.0 / 3.0);
-    let i1 = kin.i1;
     for (a, &na) in nodes.iter().enumerate() {
         for (b, &nb) in nodes.iter().enumerate() {
-            let ref_dot = kin.ref_grads[a].dot(&kin.ref_grads[b]);
-            let block = (Matrix3::identity() * ref_dot
-                - (kin.f_ref_grads[a] * kin.spatial_grads[b].transpose()
-                    + kin.spatial_grads[a] * kin.f_ref_grads[b].transpose())
-                    * (2.0 / 3.0)
-                + (kin.spatial_grads[a] * kin.spatial_grads[b].transpose()) * ((2.0 / 9.0) * i1)
-                + (kin.spatial_grads[b] * kin.spatial_grads[a].transpose()) * (i1 / 3.0))
-                * factor;
+            let block = iso_point_hessian_block(kin, a, b, factor);
             push_block_3x3(triplets, na, nb, &block);
         }
     }
@@ -338,36 +375,69 @@ fn add_vol_point_hessian<const N: usize>(
             if a == b {
                 continue;
             }
-            let block = (kin.spatial_grads[a] * kin.spatial_grads[b].transpose()
-                - kin.spatial_grads[b] * kin.spatial_grads[a].transpose())
-                * factor;
+            let block = vol_point_hessian_block(kin, a, b, factor);
             push_block_3x3(triplets, na, nb, &block);
         }
     }
 }
 
-fn validate_neo_hookean_inputs(
-    mesh: &FemMesh,
+#[inline]
+fn add_iso_point_hessian_direct<const N: usize>(
+    nodes: &[usize; N],
+    block_base: &[[usize; N]; N],
+    node_col_deg3: &[usize],
+    kin: &PointKinematics<N>,
+    scale: f64,
+    vals: &mut [f64],
+) {
+    let factor = 2.0 * scale * kin.j.powf(-2.0 / 3.0);
+    for (a, _) in nodes.iter().enumerate() {
+        for (b, &nb) in nodes.iter().enumerate() {
+            let block = iso_point_hessian_block(kin, a, b, factor);
+            add_block_3x3_direct(vals, block_base[a][b], node_col_deg3[nb], &block);
+        }
+    }
+}
+
+#[inline]
+fn add_vol_point_hessian_direct<const N: usize>(
+    nodes: &[usize; N],
+    block_base: &[[usize; N]; N],
+    node_col_deg3: &[usize],
+    kin: &PointKinematics<N>,
+    scale: f64,
+    vals: &mut [f64],
+) {
+    let factor = scale * kin.j;
+    for (a, _) in nodes.iter().enumerate() {
+        for (b, &nb) in nodes.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            let block = vol_point_hessian_block(kin, a, b, factor);
+            add_block_3x3_direct(vals, block_base[a][b], node_col_deg3[nb], &block);
+        }
+    }
+}
+
+fn validate_materials_and_displacements(
+    n_elements: usize,
+    n_dofs: usize,
     materials: &[NeoHookeanMaterial],
     displacements: &[f64],
 ) -> OpResult<()> {
-    mesh.validate()?;
-    if materials.len() != mesh.num_elements() {
+    if materials.len() != n_elements {
         return Err(OpError::invalid_parameter(
             "materials",
-            format!(
-                "expected {} element materials, got {}",
-                mesh.num_elements(),
-                materials.len()
-            ),
+            format!("expected {} element materials, got {}", n_elements, materials.len()),
         ));
     }
-    if displacements.len() != mesh.num_dofs() {
+    if displacements.len() != n_dofs {
         return Err(OpError::invalid_parameter(
             "displacements",
             format!(
                 "expected {} displacement DOFs, got {}",
-                mesh.num_dofs(),
+                n_dofs,
                 displacements.len()
             ),
         ));
@@ -379,6 +449,20 @@ fn validate_neo_hookean_inputs(
         ));
     }
     Ok(())
+}
+
+fn validate_neo_hookean_inputs(
+    mesh: &FemMesh,
+    materials: &[NeoHookeanMaterial],
+    displacements: &[f64],
+) -> OpResult<()> {
+    mesh.validate()?;
+    validate_materials_and_displacements(
+        mesh.num_elements(),
+        mesh.num_dofs(),
+        materials,
+        displacements,
+    )
 }
 
 /// Evaluates Neo-Hookean elastic energy and internal forces without assembling the tangent matrix.
@@ -964,4 +1048,761 @@ fn cauchy_matrix_to_voigt(sigma: &Matrix3<f64>) -> SVector<f64, 6> {
         0.5 * (sigma[(1, 2)] + sigma[(2, 1)]),
         0.5 * (sigma[(2, 0)] + sigma[(0, 2)]),
     ])
+}
+
+struct PreparedTetElem {
+    elem_id: usize,
+    nodes: [usize; 4],
+    vol: f64,
+    grads: [Vector3<f64>; 4],
+    block_base: [[usize; 4]; 4],
+    star_slots: [[usize; 4]; 4],
+}
+
+struct PreparedHexElem {
+    elem_id: usize,
+    nodes: [usize; 8],
+    gauss: [(f64, [Vector3<f64>; 8]); 8],
+    block_base: [[usize; 8]; 8],
+}
+
+enum PreparedElem {
+    Tet4(PreparedTetElem),
+    Hex8(PreparedHexElem),
+}
+
+#[derive(Clone)]
+struct PreparedTetCached {
+    nodes: [usize; 4],
+    block_base: [[usize; 4]; 4],
+    kin: PointKinematics<4>,
+    mu: f64,
+}
+
+/// Reusable per-solver scratch buffers for [`PreparedNeoHookeanMesh`].
+pub struct NeoHookeanScratch {
+    tet_vol_ref: Vec<f64>,
+    tet_vol_def: Vec<f64>,
+    tet_mu_vol: Vec<f64>,
+    tet_lambda_vol: Vec<f64>,
+    tet_iso_energy_sum: Vec<f64>,
+    tet_b_weights: Vec<[f64; 3]>,
+    tet_s_weights: Vec<[f64; 3]>,
+    tet_nodal_phi: Vec<f64>,
+    tet_nodal_j_hess_weight: Vec<f64>,
+    tet_cached: Vec<PreparedTetCached>,
+}
+
+/// Precomputed reference element kinematics, node stars, and fixed CSC sparsity structure
+/// for zero-triplet hyperelastic assembly on a fixed [`FemMesh`].
+pub struct PreparedNeoHookeanMesh {
+    n_nodes: usize,
+    n_dofs: usize,
+    n_elements: usize,
+    formulation: ElementFormulation,
+    has_tet_fbar: bool,
+    elems: Vec<PreparedElem>,
+    symbolic: SymbolicSparseColMat<usize>,
+    node_col_deg3: Vec<usize>,
+    diag_block_base: Vec<usize>,
+    node_first_elem: Vec<Option<usize>>,
+    star_offsets: Vec<usize>,
+    star_nodes: Vec<usize>,
+    star_pair_offsets: Vec<usize>,
+    star_pair_base: Vec<usize>,
+}
+
+impl PreparedNeoHookeanMesh {
+    /// Validates `mesh` once and precomputes element geometry and the deterministic CSC pattern.
+    pub fn new(mesh: &FemMesh, formulation: ElementFormulation) -> OpResult<Self> {
+        mesh.validate()?;
+
+        let n_nodes = mesh.num_nodes();
+        let n_dofs = mesh.num_dofs();
+        let n_elements = mesh.num_elements();
+
+        let mut node_cols: Vec<Vec<usize>> = (0..n_nodes).map(|n| vec![n]).collect();
+        let mut node_star_lists: Vec<Vec<usize>> = Vec::new();
+        let mut node_first_elem: Vec<Option<usize>> = Vec::new();
+        let mut has_tet_fbar = false;
+
+        if matches!(formulation, ElementFormulation::FBarSri)
+            && mesh
+                .elements
+                .iter()
+                .any(|e| matches!(e, FemElement::Tet4(_)))
+        {
+            has_tet_fbar = true;
+            node_star_lists = vec![Vec::new(); n_nodes];
+            node_first_elem = vec![None; n_nodes];
+        }
+
+        for (elem_id, elem) in mesh.elements.iter().enumerate() {
+            let nodes = elem.nodes();
+            for &nb in nodes {
+                node_cols[nb].extend_from_slice(nodes);
+            }
+            if has_tet_fbar {
+                if let FemElement::Tet4(n) = elem {
+                    for &owner in n {
+                        node_first_elem[owner].get_or_insert(elem_id);
+                        node_star_lists[owner].extend_from_slice(n);
+                    }
+                }
+            }
+        }
+
+        let mut star_offsets = Vec::new();
+        let mut star_nodes = Vec::new();
+        if has_tet_fbar {
+            star_offsets.reserve(n_nodes + 1);
+            star_offsets.push(0);
+            for list in &mut node_star_lists {
+                list.sort_unstable();
+                list.dedup();
+                for &nj in list.iter() {
+                    node_cols[nj].extend_from_slice(list);
+                }
+                star_nodes.extend_from_slice(list);
+                star_offsets.push(star_nodes.len());
+            }
+        }
+
+        for list in &mut node_cols {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        let mut node_col_deg3 = Vec::with_capacity(n_nodes);
+        let mut total_nnz = 0usize;
+        for list in &node_cols {
+            let deg3 = 3 * list.len();
+            node_col_deg3.push(deg3);
+            total_nnz += 3 * deg3;
+        }
+
+        let mut col_ptr = Vec::with_capacity(n_dofs + 1);
+        let mut row_idx = Vec::with_capacity(total_nnz);
+        col_ptr.push(0);
+        for list in &node_cols {
+            for _comp in 0..3 {
+                for &r in list {
+                    let gr = 3 * r;
+                    row_idx.push(gr);
+                    row_idx.push(gr + 1);
+                    row_idx.push(gr + 2);
+                }
+                col_ptr.push(row_idx.len());
+            }
+        }
+
+        let block_base_of = |row_node: usize, col_node: usize| -> usize {
+            let pos = node_cols[col_node]
+                .binary_search(&row_node)
+                .expect("sparsity pattern includes node pair");
+            col_ptr[3 * col_node] + 3 * pos
+        };
+
+        let diag_block_base: Vec<usize> = (0..n_nodes).map(|n| block_base_of(n, n)).collect();
+
+        let mut star_pair_offsets = Vec::new();
+        let mut star_pair_base = Vec::new();
+        if has_tet_fbar {
+            star_pair_offsets.reserve(n_nodes + 1);
+            star_pair_offsets.push(0);
+            for owner in 0..n_nodes {
+                let s0 = star_offsets[owner];
+                let s1 = star_offsets[owner + 1];
+                let star = &star_nodes[s0..s1];
+                for &nj in star {
+                    for &ni in star {
+                        star_pair_base.push(block_base_of(ni, nj));
+                    }
+                }
+                star_pair_offsets.push(star_pair_base.len());
+            }
+        }
+
+        let mut elems = Vec::with_capacity(n_elements);
+        let gauss_pts = hex8_gauss_points();
+        for (elem_id, elem) in mesh.elements.iter().enumerate() {
+            match elem {
+                FemElement::Tet4(n) => {
+                    let coords = [
+                        mesh.nodes[n[0]],
+                        mesh.nodes[n[1]],
+                        mesh.nodes[n[2]],
+                        mesh.nodes[n[3]],
+                    ];
+                    let (vol, grads) = tet4_volume_and_grads(&coords, elem_id)?;
+                    let mut block_base = [[0usize; 4]; 4];
+                    for a in 0..4 {
+                        for b in 0..4 {
+                            block_base[a][b] = block_base_of(n[a], n[b]);
+                        }
+                    }
+                    let mut star_slots = [[0usize; 4]; 4];
+                    if has_tet_fbar {
+                        for (ol, &owner) in n.iter().enumerate() {
+                            let s0 = star_offsets[owner];
+                            let s1 = star_offsets[owner + 1];
+                            let star = &star_nodes[s0..s1];
+                            for (bl, &nb) in n.iter().enumerate() {
+                                star_slots[ol][bl] = star
+                                    .binary_search(&nb)
+                                    .expect("element node present in owner star");
+                            }
+                        }
+                    }
+                    elems.push(PreparedElem::Tet4(PreparedTetElem {
+                        elem_id,
+                        nodes: *n,
+                        vol,
+                        grads,
+                        block_base,
+                        star_slots,
+                    }));
+                }
+                FemElement::Hex8(n) => {
+                    let coords = [
+                        mesh.nodes[n[0]],
+                        mesh.nodes[n[1]],
+                        mesh.nodes[n[2]],
+                        mesh.nodes[n[3]],
+                        mesh.nodes[n[4]],
+                        mesh.nodes[n[5]],
+                        mesh.nodes[n[6]],
+                        mesh.nodes[n[7]],
+                    ];
+                    let mut gauss = [(0.0, [Vector3::zeros(); 8]); 8];
+                    for (gp_idx, &(xi, eta, zeta)) in gauss_pts.iter().enumerate() {
+                        gauss[gp_idx] =
+                            hex8_ref_spatial_gradients(&coords, xi, eta, zeta, elem_id)?;
+                    }
+                    let mut block_base = [[0usize; 8]; 8];
+                    for a in 0..8 {
+                        for b in 0..8 {
+                            block_base[a][b] = block_base_of(n[a], n[b]);
+                        }
+                    }
+                    elems.push(PreparedElem::Hex8(PreparedHexElem {
+                        elem_id,
+                        nodes: *n,
+                        gauss,
+                        block_base,
+                    }));
+                }
+            }
+        }
+
+        let symbolic =
+            SymbolicSparseColMat::<usize>::new_checked(n_dofs, n_dofs, col_ptr, None, row_idx);
+
+        Ok(Self {
+            n_nodes,
+            n_dofs,
+            n_elements,
+            formulation,
+            has_tet_fbar,
+            elems,
+            symbolic,
+            node_col_deg3,
+            diag_block_base,
+            node_first_elem,
+            star_offsets,
+            star_nodes,
+            star_pair_offsets,
+            star_pair_base,
+        })
+    }
+
+    /// Allocates reusable zeroed scratch buffers sized for this prepared mesh.
+    pub fn new_scratch(&self) -> NeoHookeanScratch {
+        if self.has_tet_fbar {
+            NeoHookeanScratch {
+                tet_vol_ref: vec![0.0; self.n_nodes],
+                tet_vol_def: vec![0.0; self.n_nodes],
+                tet_mu_vol: vec![0.0; self.n_nodes],
+                tet_lambda_vol: vec![0.0; self.n_nodes],
+                tet_iso_energy_sum: vec![0.0; self.n_nodes],
+                tet_b_weights: vec![[0.0; 3]; self.star_nodes.len()],
+                tet_s_weights: vec![[0.0; 3]; self.star_nodes.len()],
+                tet_nodal_phi: vec![1.0; self.n_nodes],
+                tet_nodal_j_hess_weight: vec![0.0; self.n_nodes],
+                tet_cached: Vec::with_capacity(self.n_elements),
+            }
+        } else {
+            NeoHookeanScratch {
+                tet_vol_ref: Vec::new(),
+                tet_vol_def: Vec::new(),
+                tet_mu_vol: Vec::new(),
+                tet_lambda_vol: Vec::new(),
+                tet_iso_energy_sum: Vec::new(),
+                tet_b_weights: Vec::new(),
+                tet_s_weights: Vec::new(),
+                tet_nodal_phi: Vec::new(),
+                tet_nodal_j_hess_weight: Vec::new(),
+                tet_cached: Vec::new(),
+            }
+        }
+    }
+
+    /// Returns the fixed DOF-level CSC symbolic pattern.
+    #[inline]
+    pub fn symbolic(&self) -> &SymbolicSparseColMat<usize> {
+        &self.symbolic
+    }
+
+    /// Number of stored scalar nonzeros in the CSC tangent value array.
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.symbolic.row_idx().len()
+    }
+
+    /// Number of mesh nodes.
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.n_nodes
+    }
+
+    /// Number of displacement DOFs (`3 * num_nodes`).
+    #[inline]
+    pub fn num_dofs(&self) -> usize {
+        self.n_dofs
+    }
+
+    /// Number of finite elements.
+    #[inline]
+    pub fn num_elements(&self) -> usize {
+        self.n_elements
+    }
+
+    /// Adds a 3x3 diagonal stiffness contribution for `node` directly into the CSC value buffer.
+    #[inline]
+    pub fn add_diag_block_3x3(&self, vals: &mut [f64], node: usize, block: &Matrix3<f64>) {
+        add_block_3x3_direct(
+            vals,
+            self.diag_block_base[node],
+            self.node_col_deg3[node],
+            block,
+        );
+    }
+
+    /// Wraps a populated CSC value buffer into a zero-copy [`SparseColMat`].
+    #[inline]
+    pub fn build_tangent_mat(&self, vals: Vec<f64>) -> SparseColMat<usize, f64> {
+        SparseColMat::new(self.symbolic.clone(), vals)
+    }
+
+    /// Evaluates elastic energy, internal forces, and minimum Jacobian without tangent assembly.
+    pub fn evaluate_energy_and_forces(
+        &self,
+        materials: &[NeoHookeanMaterial],
+        displacements: &[f64],
+        scratch: &mut NeoHookeanScratch,
+    ) -> OpResult<(f64, Vec<f64>, f64)> {
+        let (energy, forces, min_j, _) =
+            self.assemble_core(materials, displacements, scratch, false)?;
+        Ok((energy, forces, min_j))
+    }
+
+    /// Evaluates elastic energy, internal forces, minimum Jacobian, and flat CSC tangent values.
+    pub fn assemble_values(
+        &self,
+        materials: &[NeoHookeanMaterial],
+        displacements: &[f64],
+        scratch: &mut NeoHookeanScratch,
+    ) -> OpResult<(f64, Vec<f64>, f64, Vec<f64>)> {
+        let (energy, forces, min_j, vals) =
+            self.assemble_core(materials, displacements, scratch, true)?;
+        Ok((energy, forces, min_j, vals.expect("tangent values built")))
+    }
+
+    fn assemble_core(
+        &self,
+        materials: &[NeoHookeanMaterial],
+        displacements: &[f64],
+        scratch: &mut NeoHookeanScratch,
+        need_tangent: bool,
+    ) -> OpResult<(f64, Vec<f64>, f64, Option<Vec<f64>>)> {
+        validate_materials_and_displacements(
+            self.n_elements,
+            self.n_dofs,
+            materials,
+            displacements,
+        )?;
+
+        let mut total_energy = 0.0_f64;
+        let mut forces = vec![0.0_f64; self.n_dofs];
+        let mut vals = need_tangent.then(|| vec![0.0_f64; self.nnz()]);
+        let mut min_jacobian = f64::INFINITY;
+
+        if self.has_tet_fbar {
+            scratch.tet_vol_ref.fill(0.0);
+            scratch.tet_vol_def.fill(0.0);
+            scratch.tet_mu_vol.fill(0.0);
+            scratch.tet_lambda_vol.fill(0.0);
+            scratch.tet_iso_energy_sum.fill(0.0);
+            scratch.tet_b_weights.fill([0.0; 3]);
+            scratch.tet_s_weights.fill([0.0; 3]);
+            scratch.tet_nodal_phi.fill(1.0);
+            scratch.tet_nodal_j_hess_weight.fill(0.0);
+            scratch.tet_cached.clear();
+        }
+
+        for (elem_idx, elem) in self.elems.iter().enumerate() {
+            let mat = &materials[elem_idx];
+            let mu = mat.lame_mu();
+            let lambda = mat.lame_lambda();
+
+            match elem {
+                PreparedElem::Tet4(t) => {
+                    let kin = eval_point_kinematics(
+                        &t.nodes,
+                        t.grads,
+                        t.vol,
+                        displacements,
+                        t.elem_id,
+                    )?;
+                    min_jacobian = min_jacobian.min(kin.j);
+
+                    match self.formulation {
+                        ElementFormulation::StandardFullIntegration => {
+                            let st = mat.evaluate(&kin.f, t.elem_id)?;
+                            total_energy += kin.weight * st.energy_density;
+                            for (a, &nid) in t.nodes.iter().enumerate() {
+                                let f_a = (st.pk1_stress * kin.ref_grads[a]) * kin.weight;
+                                let base = 3 * nid;
+                                forces[base] += f_a.x;
+                                forces[base + 1] += f_a.y;
+                                forces[base + 2] += f_a.z;
+                            }
+                            if let Some(ref mut v) = vals {
+                                for a in 0..4 {
+                                    for (b, &nb) in t.nodes.iter().enumerate() {
+                                        let block = mat.tangent_block(
+                                            kin.j,
+                                            &kin.ref_grads[a],
+                                            &kin.ref_grads[b],
+                                            &kin.spatial_grads[a],
+                                            &kin.spatial_grads[b],
+                                        ) * kin.weight;
+                                        add_block_3x3_direct(
+                                            v,
+                                            t.block_base[a][b],
+                                            self.node_col_deg3[nb],
+                                            &block,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ElementFormulation::FBarSri => {
+                            let qv = 0.25 * t.vol;
+                            let factor_s = 2.0 * (0.5 * mu * qv) * kin.j.powf(-2.0 / 3.0);
+                            let third_i1 = kin.i1 / 3.0;
+
+                            for (ol, &owner) in t.nodes.iter().enumerate() {
+                                scratch.tet_vol_ref[owner] += qv;
+                                scratch.tet_vol_def[owner] += qv * kin.j;
+                                scratch.tet_mu_vol[owner] += qv * mu;
+                                scratch.tet_lambda_vol[owner] += qv * lambda;
+                                scratch.tet_iso_energy_sum[owner] += 0.5 * mu * qv * kin.i1_iso;
+
+                                let star_start = self.star_offsets[owner];
+                                for b in 0..4 {
+                                    let slot = star_start + t.star_slots[ol][b];
+                                    let bw = qv * kin.j * kin.spatial_grads[b];
+                                    scratch.tet_b_weights[slot][0] += bw.x;
+                                    scratch.tet_b_weights[slot][1] += bw.y;
+                                    scratch.tet_b_weights[slot][2] += bw.z;
+
+                                    let sw = (kin.f_ref_grads[b]
+                                        - kin.spatial_grads[b] * third_i1)
+                                        * factor_s;
+                                    scratch.tet_s_weights[slot][0] += sw.x;
+                                    scratch.tet_s_weights[slot][1] += sw.y;
+                                    scratch.tet_s_weights[slot][2] += sw.z;
+                                }
+                            }
+
+                            if need_tangent {
+                                scratch.tet_cached.push(PreparedTetCached {
+                                    nodes: t.nodes,
+                                    block_base: t.block_base,
+                                    kin,
+                                    mu,
+                                });
+                            }
+                        }
+                    }
+                }
+                PreparedElem::Hex8(h) => {
+                    let mut q_kins = Vec::with_capacity(8);
+                    for &(det_j0, grads) in &h.gauss {
+                        let kin =
+                            eval_point_kinematics(&h.nodes, grads, det_j0, displacements, h.elem_id)?;
+                        min_jacobian = min_jacobian.min(kin.j);
+                        q_kins.push(kin);
+                    }
+
+                    match self.formulation {
+                        ElementFormulation::StandardFullIntegration => {
+                            for kin in &q_kins {
+                                let st = mat.evaluate(&kin.f, h.elem_id)?;
+                                total_energy += kin.weight * st.energy_density;
+                                for (a, &nid) in h.nodes.iter().enumerate() {
+                                    let f_a = (st.pk1_stress * kin.ref_grads[a]) * kin.weight;
+                                    let base = 3 * nid;
+                                    forces[base] += f_a.x;
+                                    forces[base + 1] += f_a.y;
+                                    forces[base + 2] += f_a.z;
+                                }
+                                if let Some(ref mut v) = vals {
+                                    for a in 0..8 {
+                                        for (b, &nb) in h.nodes.iter().enumerate() {
+                                            let block = mat.tangent_block(
+                                                kin.j,
+                                                &kin.ref_grads[a],
+                                                &kin.ref_grads[b],
+                                                &kin.spatial_grads[a],
+                                                &kin.spatial_grads[b],
+                                            ) * kin.weight;
+                                            add_block_3x3_direct(
+                                                v,
+                                                h.block_base[a][b],
+                                                self.node_col_deg3[nb],
+                                                &block,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ElementFormulation::FBarSri => {
+                            let mut vol_ref = 0.0;
+                            let mut vol_def = 0.0;
+                            let mut s_iso = 0.0;
+                            let mut b_vec = SVector::<f64, 24>::zeros();
+                            let mut s_vec = SVector::<f64, 24>::zeros();
+
+                            for kin in &q_kins {
+                                vol_ref += kin.weight;
+                                vol_def += kin.weight * kin.j;
+                                s_iso += 0.5 * mu * kin.weight * kin.i1_iso;
+
+                                let factor_s =
+                                    2.0 * (0.5 * mu * kin.weight) * kin.j.powf(-2.0 / 3.0);
+                                let third_i1 = kin.i1 / 3.0;
+                                for a in 0..8 {
+                                    let c = 3 * a;
+                                    let bw = kin.spatial_grads[a] * (kin.weight * kin.j);
+                                    b_vec[c] += bw.x;
+                                    b_vec[c + 1] += bw.y;
+                                    b_vec[c + 2] += bw.z;
+
+                                    let sw = (kin.f_ref_grads[a]
+                                        - kin.spatial_grads[a] * third_i1)
+                                        * factor_s;
+                                    s_vec[c] += sw.x;
+                                    s_vec[c + 1] += sw.y;
+                                    s_vec[c + 2] += sw.z;
+                                }
+                            }
+
+                            if !vol_ref.is_finite()
+                                || vol_ref <= 0.0
+                                || !vol_def.is_finite()
+                                || vol_def <= 0.0
+                            {
+                                return Err(OpError::InvertedElement {
+                                    element_id: h.elem_id,
+                                    jacobian: vol_def / vol_ref.max(1e-30),
+                                });
+                            }
+
+                            let j_bar = vol_def / vol_ref;
+                            b_vec /= vol_ref;
+                            let ln_j_bar = j_bar.ln();
+                            let phi = j_bar.powf(2.0 / 3.0);
+                            let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
+                            let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+
+                            let u_val =
+                                -1.5 * mu - mu * ln_j_bar + 0.5 * lambda * ln_j_bar * ln_j_bar;
+                            let u_p = (-mu + lambda * ln_j_bar) / j_bar;
+                            let u_pp = (lambda + mu - lambda * ln_j_bar) / (j_bar * j_bar);
+
+                            total_energy += phi * s_iso + vol_ref * u_val;
+
+                            let b_scale = phi_p * s_iso + vol_ref * u_p;
+                            for (a, &nid) in h.nodes.iter().enumerate() {
+                                let c = 3 * a;
+                                let base = 3 * nid;
+                                forces[base] += b_scale * b_vec[c] + phi * s_vec[c];
+                                forces[base + 1] += b_scale * b_vec[c + 1] + phi * s_vec[c + 1];
+                                forces[base + 2] += b_scale * b_vec[c + 2] + phi * s_vec[c + 2];
+                            }
+
+                            if let Some(ref mut v) = vals {
+                                let bb_coeff = phi_pp * s_iso + vol_ref * u_pp;
+                                for a in 0..8 {
+                                    let ca = 3 * a;
+                                    for (b, &nb) in h.nodes.iter().enumerate() {
+                                        let cb = 3 * b;
+                                        let base = h.block_base[a][b];
+                                        let deg3 = self.node_col_deg3[nb];
+                                        for c in 0..3 {
+                                            let col_base = base + c * deg3;
+                                            let b_c = b_vec[cb + c];
+                                            let s_c = s_vec[cb + c];
+                                            for r in 0..3 {
+                                                let val = bb_coeff * b_vec[ca + r] * b_c
+                                                    + phi_p
+                                                        * (b_vec[ca + r] * s_c
+                                                            + s_vec[ca + r] * b_c);
+                                                v[col_base + r] += val;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let j_hess_scale = (phi_p * s_iso) / vol_ref + u_p;
+                                for kin in &q_kins {
+                                    add_iso_point_hessian_direct(
+                                        &h.nodes,
+                                        &h.block_base,
+                                        &self.node_col_deg3,
+                                        kin,
+                                        0.5 * mu * kin.weight * phi,
+                                        v,
+                                    );
+                                    add_vol_point_hessian_direct(
+                                        &h.nodes,
+                                        &h.block_base,
+                                        &self.node_col_deg3,
+                                        kin,
+                                        j_hess_scale * kin.weight,
+                                        v,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.has_tet_fbar {
+            for node_idx in 0..self.n_nodes {
+                let vol_ref = scratch.tet_vol_ref[node_idx];
+                if vol_ref <= 0.0 {
+                    continue;
+                }
+                let vol_def = scratch.tet_vol_def[node_idx];
+                let j_bar = vol_def / vol_ref;
+                if !j_bar.is_finite() || j_bar <= 0.0 {
+                    return Err(OpError::InvertedElement {
+                        element_id: self.node_first_elem[node_idx].unwrap_or(0),
+                        jacobian: j_bar,
+                    });
+                }
+                let mu_vol = scratch.tet_mu_vol[node_idx];
+                let lambda_vol = scratch.tet_lambda_vol[node_idx];
+                let iso_sum = scratch.tet_iso_energy_sum[node_idx];
+
+                let ln_j_bar = j_bar.ln();
+                let phi = j_bar.powf(2.0 / 3.0);
+                let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
+                let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+
+                let u_vol_val =
+                    -1.5 * mu_vol - mu_vol * ln_j_bar + 0.5 * lambda_vol * ln_j_bar * ln_j_bar;
+                let u_vol_p = (-mu_vol + lambda_vol * ln_j_bar) / j_bar;
+                let u_vol_pp = (lambda_vol + mu_vol - lambda_vol * ln_j_bar) / (j_bar * j_bar);
+
+                total_energy += phi * iso_sum + u_vol_val;
+                scratch.tet_nodal_phi[node_idx] = phi;
+
+                let inv_v = 1.0 / vol_ref;
+                let b_scale = (phi_p * iso_sum + u_vol_p) * inv_v;
+                scratch.tet_nodal_j_hess_weight[node_idx] = b_scale;
+
+                let s0 = self.star_offsets[node_idx];
+                let s1 = self.star_offsets[node_idx + 1];
+                for k in s0..s1 {
+                    let nid = self.star_nodes[k];
+                    let [bx, by, bz] = scratch.tet_b_weights[k];
+                    let [sx, sy, sz] = scratch.tet_s_weights[k];
+                    let base = 3 * nid;
+                    forces[base] += b_scale * bx + phi * sx;
+                    forces[base + 1] += b_scale * by + phi * sy;
+                    forces[base + 2] += b_scale * bz + phi * sz;
+                }
+
+                if let Some(ref mut v) = vals {
+                    let bb_coeff = (phi_pp * iso_sum + u_vol_pp) * (inv_v * inv_v);
+                    let bs_coeff = phi_p * inv_v;
+                    let m = s1 - s0;
+                    let pair_start = self.star_pair_offsets[node_idx];
+                    for j in 0..m {
+                        let nj = self.star_nodes[s0 + j];
+                        let deg3 = self.node_col_deg3[nj];
+                        let bj = scratch.tet_b_weights[s0 + j];
+                        let sj = scratch.tet_s_weights[s0 + j];
+                        let col_pairs = pair_start + j * m;
+                        for i in 0..m {
+                            let bi = scratch.tet_b_weights[s0 + i];
+                            let si = scratch.tet_s_weights[s0 + i];
+                            let base = self.star_pair_base[col_pairs + i];
+                            for c in 0..3 {
+                                let col_base = base + c * deg3;
+                                let bjc = bj[c];
+                                let sjc = sj[c];
+                                for r in 0..3 {
+                                    v[col_base + r] += bb_coeff * bi[r] * bjc
+                                        + bs_coeff * (bi[r] * sjc + si[r] * bjc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref mut v) = vals {
+                for elem in &scratch.tet_cached {
+                    let qv = 0.25 * elem.kin.weight;
+                    let phi_avg = 0.25
+                        * (scratch.tet_nodal_phi[elem.nodes[0]]
+                            + scratch.tet_nodal_phi[elem.nodes[1]]
+                            + scratch.tet_nodal_phi[elem.nodes[2]]
+                            + scratch.tet_nodal_phi[elem.nodes[3]]);
+                    let j_hess_avg = qv
+                        * (scratch.tet_nodal_j_hess_weight[elem.nodes[0]]
+                            + scratch.tet_nodal_j_hess_weight[elem.nodes[1]]
+                            + scratch.tet_nodal_j_hess_weight[elem.nodes[2]]
+                            + scratch.tet_nodal_j_hess_weight[elem.nodes[3]]);
+
+                    add_iso_point_hessian_direct(
+                        &elem.nodes,
+                        &elem.block_base,
+                        &self.node_col_deg3,
+                        &elem.kin,
+                        0.5 * elem.mu * elem.kin.weight * phi_avg,
+                        v,
+                    );
+                    add_vol_point_hessian_direct(
+                        &elem.nodes,
+                        &elem.block_base,
+                        &self.node_col_deg3,
+                        &elem.kin,
+                        j_hess_avg,
+                        v,
+                    );
+                }
+            }
+        }
+
+        Ok((total_energy, forces, min_jacobian, vals))
+    }
 }

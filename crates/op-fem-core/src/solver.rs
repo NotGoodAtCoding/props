@@ -287,6 +287,10 @@ pub struct SparseLdlt {
     symbolic: SymbolicCholesky<usize>,
     l_values: Vec<f64>,
     pivots: Vec<f64>,
+    pattern_col_ptr: Vec<usize>,
+    pattern_row_idx: Vec<usize>,
+    factor_mem: MemBuffer,
+    solve_mem: MemBuffer,
 }
 
 impl SparseLdlt {
@@ -299,8 +303,9 @@ impl SparseLdlt {
                 "matrix must be square for LDLT factorization",
             ));
         }
+        let mat_sym = mat.symbolic();
         let symbolic = factorize_symbolic_cholesky(
-            mat.symbolic(),
+            mat_sym,
             Side::Lower,
             Default::default(),
             Default::default(),
@@ -314,14 +319,29 @@ impl SparseLdlt {
             )
         })?;
 
+        let (pattern_col_ptr, pattern_row_idx) = if mat_sym.col_nnz().is_none() {
+            (mat_sym.col_ptr().to_vec(), mat_sym.row_idx().to_vec())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let mut l_values = vec![0.0_f64; symbolic.len_val()];
-        let scratch_req = symbolic.factorize_numeric_ldlt_scratch::<f64>(Par::Seq, Default::default());
-        let mut mem = MemBuffer::try_new(scratch_req).map_err(|_| {
+        let factor_req = symbolic.factorize_numeric_ldlt_scratch::<f64>(Par::Seq, Default::default());
+        let mut factor_mem = MemBuffer::try_new(factor_req).map_err(|_| {
             OpError::solver_did_not_converge(
                 "faer_sparse_ldlt",
                 1,
                 f64::NAN,
                 "failed to allocate LDLT factorization scratch buffer",
+            )
+        })?;
+        let solve_req = symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
+        let solve_mem = MemBuffer::try_new(solve_req).map_err(|_| {
+            OpError::solver_did_not_converge(
+                "faer_sparse_ldlt",
+                1,
+                f64::NAN,
+                "failed to allocate LDLT solve scratch buffer",
             )
         })?;
 
@@ -332,7 +352,7 @@ impl SparseLdlt {
                 Side::Lower,
                 LdltRegularization::default(),
                 Par::Seq,
-                MemStack::new(&mut mem),
+                MemStack::new(&mut factor_mem),
                 Default::default(),
             )
             .map_err(|err| {
@@ -344,12 +364,62 @@ impl SparseLdlt {
                 )
             })?;
 
-        let pivots = extract_ldlt_pivots(&symbolic, &l_values);
+        let mut pivots = Vec::with_capacity(n);
+        extract_ldlt_pivots_into(&symbolic, &l_values, &mut pivots);
         Ok(Self {
             symbolic,
             l_values,
             pivots,
+            pattern_col_ptr,
+            pattern_row_idx,
+            factor_mem,
+            solve_mem,
         })
+    }
+
+    /// Re-factorizes symmetric matrix `mat` in place, reusing the cached symbolic Cholesky
+    /// structure and scratch buffers whenever the CSC sparsity pattern matches.
+    pub fn refactorize(&mut self, mat: &SparseColMat<usize, f64>) -> OpResult<()> {
+        let n = mat.nrows();
+        if mat.ncols() != n {
+            return Err(OpError::invalid_parameter(
+                "mat",
+                "matrix must be square for LDLT factorization",
+            ));
+        }
+        let mat_sym = mat.symbolic();
+        let same_pattern = !self.pattern_col_ptr.is_empty()
+            && mat_sym.col_nnz().is_none()
+            && mat_sym.nrows() == self.symbolic.nrows()
+            && mat_sym.col_ptr() == self.pattern_col_ptr.as_slice()
+            && mat_sym.row_idx() == self.pattern_row_idx.as_slice();
+
+        if !same_pattern {
+            *self = Self::factorize(mat)?;
+            return Ok(());
+        }
+
+        self.symbolic
+            .factorize_numeric_ldlt(
+                &mut self.l_values,
+                mat.rb(),
+                Side::Lower,
+                LdltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut self.factor_mem),
+                Default::default(),
+            )
+            .map_err(|err| {
+                OpError::solver_did_not_converge(
+                    "faer_sparse_ldlt",
+                    1,
+                    f64::NAN,
+                    format!("numeric LDLT factorization failed: {err:?}"),
+                )
+            })?;
+
+        extract_ldlt_pivots_into(&self.symbolic, &self.l_values, &mut self.pivots);
+        Ok(())
     }
 
     /// Returns `true` if any diagonal pivot in `D` is `<= 0.0` (bifurcation / instability).
@@ -360,6 +430,37 @@ impl SparseLdlt {
     /// Returns the minimum diagonal pivot `min_i D_ii` (`+INFINITY` if `n == 0`).
     pub fn min_pivot(&self) -> f64 {
         self.pivots.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
+    fn solve_in_scratch(
+        symbolic: &SymbolicCholesky<usize>,
+        l_values: &[f64],
+        rhs: &[f64],
+        mem: &mut MemBuffer,
+    ) -> OpResult<Vec<f64>> {
+        let n = symbolic.nrows();
+        if rhs.len() != n {
+            return Err(OpError::invalid_parameter(
+                "rhs",
+                format!("RHS length {} does not match matrix dimension {n}", rhs.len()),
+            ));
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut x = rhs.to_vec();
+        let x_mat = faer::MatMut::from_column_major_slice_mut(&mut x, n, 1);
+        let ldlt = LdltRef::new(symbolic, l_values);
+        ldlt.solve_in_place_with_conj(Conj::No, x_mat, Par::Seq, MemStack::new(mem));
+        if let Some((i, _)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(OpError::solver_did_not_converge(
+                "faer_sparse_ldlt",
+                1,
+                f64::NAN,
+                format!("non-finite solution entry at DOF {i}"),
+            ));
+        }
+        Ok(x)
     }
 
     /// Solves `A x = rhs` using the cached `LDL^T` factors.
@@ -374,8 +475,6 @@ impl SparseLdlt {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let mut x = rhs.to_vec();
-        let x_mat = faer::MatMut::from_column_major_slice_mut(&mut x, n, 1);
         let scratch_req = self.symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
         let mut mem = MemBuffer::try_new(scratch_req).map_err(|_| {
             OpError::solver_did_not_converge(
@@ -385,23 +484,25 @@ impl SparseLdlt {
                 "failed to allocate LDLT solve scratch buffer",
             )
         })?;
-        let ldlt = LdltRef::new(&self.symbolic, &self.l_values);
-        ldlt.solve_in_place_with_conj(Conj::No, x_mat, Par::Seq, MemStack::new(&mut mem));
-        if let Some((i, _)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(OpError::solver_did_not_converge(
-                "faer_sparse_ldlt",
-                1,
-                f64::NAN,
-                format!("non-finite solution entry at DOF {i}"),
-            ));
-        }
-        Ok(x)
+        Self::solve_in_scratch(&self.symbolic, &self.l_values, rhs, &mut mem)
+    }
+
+    /// Solves `A x = rhs` reusing the internal scratch buffer without per-solve heap allocation.
+    pub fn solve_with_scratch(&mut self, rhs: &[f64]) -> OpResult<Vec<f64>> {
+        Self::solve_in_scratch(&self.symbolic, &self.l_values, rhs, &mut self.solve_mem)
     }
 }
 
-fn extract_ldlt_pivots(symbolic: &SymbolicCholesky<usize>, l_values: &[f64]) -> Vec<f64> {
+fn extract_ldlt_pivots_into(
+    symbolic: &SymbolicCholesky<usize>,
+    l_values: &[f64],
+    pivots: &mut Vec<f64>,
+) {
     let n = symbolic.nrows();
-    let mut pivots = Vec::with_capacity(n);
+    pivots.clear();
+    if pivots.capacity() < n {
+        pivots.reserve(n - pivots.capacity());
+    }
     match symbolic.raw() {
         SymbolicCholeskyRaw::Simplicial(sim) => {
             let col_ptr = sim.col_ptr();
@@ -420,7 +521,6 @@ fn extract_ldlt_pivots(symbolic: &SymbolicCholesky<usize>, l_values: &[f64]) -> 
             }
         }
     }
-    pivots
 }
 
 /// Solves `K u = f` subject to Dirichlet BCs using `faer` sparse Cholesky (`LL^T`) and checks residual.

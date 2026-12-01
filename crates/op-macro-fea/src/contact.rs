@@ -15,14 +15,13 @@
 
 use std::sync::Arc;
 
-use faer::sparse::{SparseColMat, Triplet};
 use nalgebra::{Matrix3, Point3, Vector3};
 use op_core::{math3d, validate_aabb, OpError, OpResult, ScalarField};
 use op_fem_core::{
-    assemble_neo_hookean_per_element, evaluate_neo_hookean_energy_and_forces_per_element,
-    recover_neo_hookean_element_states, solve_newton_raphson, solve_newton_raphson_from,
-    DirichletBc, ElementFormulation, HyperelasticSolution, NeoHookeanElementState,
-    NeoHookeanMaterial, NewtonConfig, NonlinearEvaluation, NonlinearSystem,
+    recover_neo_hookean_element_states, solve_newton_raphson_with_cache, DirichletBc,
+    ElementFormulation, HyperelasticSolution, NeoHookeanElementState, NeoHookeanMaterial,
+    NeoHookeanScratch, NewtonConfig, NonlinearEvaluation, NonlinearSystem,
+    PreparedNeoHookeanMesh, SparseLdlt,
 };
 use op_rve::{query_tpu_rve, RveTopology, TpuFilament};
 use serde::{Deserialize, Serialize};
@@ -695,8 +694,9 @@ pub fn rve_cell_to_neo_hookean(
 /// and Rockafellar-Wets Augmented-Lagrangian unilateral contact against a rigid socket SDF.
 pub struct LinerContactSystem<'a> {
     liner: &'a ExtrudedLinerMesh,
+    prepared: Arc<PreparedNeoHookeanMesh>,
+    scratch: NeoHookeanScratch,
     materials: Vec<NeoHookeanMaterial>,
-    formulation: ElementFormulation,
     winkler: &'a WinklerFoundation,
     socket_sdf: Arc<dyn SmoothSdfField>,
     nodal_forces: &'a [f64],
@@ -717,23 +717,44 @@ impl<'a> LinerContactSystem<'a> {
         nodal_forces: &'a [f64],
         penalty_stiffness: f64,
     ) -> OpResult<Self> {
-        liner.fem_mesh.validate()?;
-        if materials.len() != liner.fem_mesh.num_elements() {
+        let prepared = Arc::new(PreparedNeoHookeanMesh::new(&liner.fem_mesh, formulation)?);
+        Self::with_smooth_sdf_and_prepared(
+            liner,
+            prepared,
+            materials,
+            winkler,
+            socket_sdf,
+            nodal_forces,
+            penalty_stiffness,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_smooth_sdf_and_prepared(
+        liner: &'a ExtrudedLinerMesh,
+        prepared: Arc<PreparedNeoHookeanMesh>,
+        materials: Vec<NeoHookeanMaterial>,
+        winkler: &'a WinklerFoundation,
+        socket_sdf: Arc<dyn SmoothSdfField>,
+        nodal_forces: &'a [f64],
+        penalty_stiffness: f64,
+    ) -> OpResult<Self> {
+        if materials.len() != prepared.num_elements() {
             return Err(OpError::invalid_parameter(
                 "materials",
                 format!(
                     "expected {} element materials, got {}",
-                    liner.fem_mesh.num_elements(),
+                    prepared.num_elements(),
                     materials.len()
                 ),
             ));
         }
-        if nodal_forces.len() != liner.fem_mesh.num_dofs() {
+        if nodal_forces.len() != prepared.num_dofs() {
             return Err(OpError::invalid_parameter(
                 "nodal_forces",
                 format!(
                     "expected {} nodal force entries, got {}",
-                    liner.fem_mesh.num_dofs(),
+                    prepared.num_dofs(),
                     nodal_forces.len()
                 ),
             ));
@@ -751,10 +772,12 @@ impl<'a> LinerContactSystem<'a> {
             ));
         }
         let n_outer = liner.outer_nodes.len();
+        let scratch = prepared.new_scratch();
         Ok(Self {
             liner,
+            prepared,
+            scratch,
             materials,
-            formulation,
             winkler,
             socket_sdf,
             nodal_forces,
@@ -797,12 +820,12 @@ impl<'a> LinerContactSystem<'a> {
         )
     }
 
-    fn accumulate_contact(
+    fn accumulate_contact<F: FnMut(usize, &Matrix3<f64>)>(
         &self,
         displacements: &[f64],
         energy: &mut f64,
         internal_forces: &mut [f64],
-        mut triplets: Option<&mut Vec<Triplet<usize, usize, f64>>>,
+        mut block_fn: Option<F>,
     ) -> OpResult<()> {
         let k_p = self.penalty_stiffness;
         let inv_2kp = 0.5 / k_p;
@@ -832,7 +855,7 @@ impl<'a> LinerContactSystem<'a> {
                 continue;
             }
 
-            let (g, grad, hess) = if triplets.is_some() {
+            let (g, grad, hess) = if block_fn.is_some() {
                 self.socket_sdf.eval_value_grad_hess(x_def)?
             } else {
                 let (v, g_vec) = self.socket_sdf.eval_value_and_grad(x_def)?;
@@ -867,18 +890,11 @@ impl<'a> LinerContactSystem<'a> {
                 internal_forces[base + 1] += f_c.y;
                 internal_forces[base + 2] += f_c.z;
 
-                if let Some(ref mut tris) = triplets {
+                if let Some(ref mut emit) = block_fn {
                     let hess_psd = project_3x3_psd(&hess);
                     let k_block = (grad * grad.transpose()) * (area * k_p * psi_pp)
                         + hess_psd * (area * p_eff);
-                    for r in 0..3 {
-                        for c in 0..3 {
-                            let val = k_block[(r, c)];
-                            if val != 0.0 {
-                                tris.push(Triplet::new(base + r, base + c, val));
-                            }
-                        }
-                    }
+                    emit(node, &k_block);
                 }
             } else {
                 *energy -= area * inv_2kp * lam * lam;
@@ -890,7 +906,7 @@ impl<'a> LinerContactSystem<'a> {
 
 impl NonlinearSystem for LinerContactSystem<'_> {
     fn num_dofs(&self) -> usize {
-        self.liner.fem_mesh.num_dofs()
+        self.prepared.num_dofs()
     }
 
     fn evaluate(
@@ -902,56 +918,60 @@ impl NonlinearSystem for LinerContactSystem<'_> {
         let mut energy = 0.0_f64;
         let mut internal_forces;
         let min_jacobian;
-        let mut triplets: Option<Vec<Triplet<usize, usize, f64>>> = None;
+        let mut vals_opt: Option<Vec<f64>> = None;
 
         if need_tangent {
-            let asm = assemble_neo_hookean_per_element(
-                &self.liner.fem_mesh,
-                &self.materials,
-                self.formulation,
-                displacements,
-            )?;
-            energy += asm.strain_energy;
-            internal_forces = asm.internal_forces;
-            min_jacobian = asm.min_jacobian;
-
-            let n_dofs = self.liner.fem_mesh.num_dofs();
-            let sym = asm.tangent.symbolic();
-            let mut tris = Vec::with_capacity(asm.tangent.compute_nnz() + 9 * self.liner.inner_nodes.len() + 9 * self.liner.outer_nodes.len());
-            for col in 0..n_dofs {
-                let rows = sym.row_idx_of_col(col);
-                let vals = asm.tangent.val_of_col(col);
-                for (row, &val) in rows.zip(vals.iter()) {
-                    tris.push(Triplet::new(row, col, val));
-                }
-            }
-            triplets = Some(tris);
+            let (e, f, mj, vals) =
+                self.prepared
+                    .assemble_values(&self.materials, displacements, &mut self.scratch)?;
+            energy += e;
+            internal_forces = f;
+            min_jacobian = mj;
+            vals_opt = Some(vals);
         } else {
-            let (e, f, mj) = evaluate_neo_hookean_energy_and_forces_per_element(
-                &self.liner.fem_mesh,
+            let (e, f, mj) = self.prepared.evaluate_energy_and_forces(
                 &self.materials,
-                self.formulation,
                 displacements,
+                &mut self.scratch,
             )?;
             energy += e;
             internal_forces = f;
             min_jacobian = mj;
         }
 
-        self.winkler.accumulate(
-            displacements,
-            load_factor,
-            &mut energy,
-            &mut internal_forces,
-            triplets.as_mut(),
-        )?;
-
-        self.accumulate_contact(
-            displacements,
-            &mut energy,
-            &mut internal_forces,
-            triplets.as_mut(),
-        )?;
+        if let Some(ref mut vals) = vals_opt {
+            self.winkler.accumulate_with_block_fn(
+                displacements,
+                load_factor,
+                &mut energy,
+                &mut internal_forces,
+                Some(|node, block: &Matrix3<f64>| {
+                    self.prepared.add_diag_block_3x3(vals, node, block);
+                }),
+            )?;
+            self.accumulate_contact(
+                displacements,
+                &mut energy,
+                &mut internal_forces,
+                Some(|node, block: &Matrix3<f64>| {
+                    self.prepared.add_diag_block_3x3(vals, node, block);
+                }),
+            )?;
+        } else {
+            self.winkler.accumulate_with_block_fn(
+                displacements,
+                load_factor,
+                &mut energy,
+                &mut internal_forces,
+                None::<fn(usize, &Matrix3<f64>)>,
+            )?;
+            self.accumulate_contact(
+                displacements,
+                &mut energy,
+                &mut internal_forces,
+                None::<fn(usize, &Matrix3<f64>)>,
+            )?;
+        }
 
         let mut ext_work = 0.0_f64;
         for (i, &f_ext) in self.nodal_forces.iter().enumerate() {
@@ -960,21 +980,7 @@ impl NonlinearSystem for LinerContactSystem<'_> {
             ext_work += scaled * displacements[i];
         }
 
-        let tangent = if let Some(tris) = triplets {
-            let n_dofs = self.liner.fem_mesh.num_dofs();
-            Some(
-                SparseColMat::<usize, f64>::try_new_from_triplets(n_dofs, n_dofs, &tris).map_err(
-                    |err| {
-                        OpError::invalid_parameter(
-                            "contact_tangent",
-                            format!("failed to assemble contact tangent sparse matrix: {err:?}"),
-                        )
-                    },
-                )?,
-            )
-        } else {
-            None
-        };
+        let tangent = vals_opt.map(|vals| self.prepared.build_tangent_mat(vals));
 
         Ok(NonlinearEvaluation {
             potential_energy: Some(energy - ext_work),
@@ -1064,11 +1070,48 @@ pub fn solve_liner_contact_with_smooth_sdf(
     config: &ContactConfig,
 ) -> OpResult<LinerContactSolution> {
     config.validate()?;
-
-    let mut system = LinerContactSystem::with_smooth_sdf(
-        liner,
-        materials.to_vec(),
+    let prepared = Arc::new(PreparedNeoHookeanMesh::new(
+        &liner.fem_mesh,
         config.formulation,
+    )?);
+    let mut ldlt_cache = None;
+    solve_liner_contact_with_prepared_mesh(
+        liner,
+        prepared,
+        &mut ldlt_cache,
+        materials,
+        winkler,
+        socket_inner_sdf,
+        smooth_sdf,
+        nodal_forces,
+        bcs,
+        initial_displacements,
+        config,
+    )
+}
+
+/// Solves nonlinear hyperelastic liner equilibrium reusing a precomputed [`PreparedNeoHookeanMesh`]
+/// and cached [`SparseLdlt`] symbolic Cholesky factorization across AL iterations and outer loops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_liner_contact_with_prepared_mesh(
+    liner: &ExtrudedLinerMesh,
+    prepared: Arc<PreparedNeoHookeanMesh>,
+    ldlt_cache: &mut Option<SparseLdlt>,
+    materials: &[NeoHookeanMaterial],
+    winkler: &WinklerFoundation,
+    socket_inner_sdf: Arc<dyn ScalarField>,
+    smooth_sdf: Arc<dyn SmoothSdfField>,
+    nodal_forces: &[f64],
+    bcs: &[DirichletBc],
+    initial_displacements: Option<&[f64]>,
+    config: &ContactConfig,
+) -> OpResult<LinerContactSolution> {
+    config.validate()?;
+
+    let mut system = LinerContactSystem::with_smooth_sdf_and_prepared(
+        liner,
+        prepared,
+        materials.to_vec(),
         winkler,
         Arc::clone(&smooth_sdf),
         nodal_forces,
@@ -1084,6 +1127,11 @@ pub fn solve_liner_contact_with_smooth_sdf(
     let mut total_newton_iters = 0usize;
     let mut final_sol: Option<(HyperelasticSolution, Vec<f64>, Vec<f64>)> = None;
     let mut al_iters_run = 0usize;
+    let zero_u = if initial_displacements.is_none() {
+        vec![0.0_f64; system.num_dofs()]
+    } else {
+        Vec::new()
+    };
 
     for al_iter in 0..max_al {
         al_iters_run = al_iter + 1;
@@ -1093,9 +1141,15 @@ pub fn solve_liner_contact_with_smooth_sdf(
                     num_load_steps: 1,
                     ..config.newton_config
                 };
-                solve_newton_raphson_from(&mut system, u_init, bcs, &warm_cfg)?
+                solve_newton_raphson_with_cache(&mut system, u_init, bcs, &warm_cfg, ldlt_cache)?
             } else {
-                solve_newton_raphson(&mut system, bcs, &config.newton_config)?
+                solve_newton_raphson_with_cache(
+                    &mut system,
+                    &zero_u,
+                    bcs,
+                    &config.newton_config,
+                    ldlt_cache,
+                )?
             }
         } else {
             let warm_cfg = NewtonConfig {
@@ -1107,7 +1161,7 @@ pub fn solve_liner_contact_with_smooth_sdf(
                 .expect("al_iter > 0 has previous solution")
                 .0
                 .displacements;
-            solve_newton_raphson_from(&mut system, prev_u, bcs, &warm_cfg)?
+            solve_newton_raphson_with_cache(&mut system, prev_u, bcs, &warm_cfg, ldlt_cache)?
         };
 
         for r in &sol.step_reports {

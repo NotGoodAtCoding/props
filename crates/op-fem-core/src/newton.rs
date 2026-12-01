@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::elements::ElementFormulation;
 use crate::mesh::FemMesh;
 use crate::neo_hookean::{
-    assemble_neo_hookean_per_element, evaluate_neo_hookean_energy_and_forces_per_element,
     recover_neo_hookean_element_states, NeoHookeanElementState, NeoHookeanMaterial,
+    NeoHookeanScratch, PreparedNeoHookeanMesh,
 };
 use crate::solver::{map_creation_error, validate_and_collect_bcs, DirichletBc, SparseLdlt};
 
@@ -132,9 +132,9 @@ pub trait NonlinearSystem {
 
 /// Standard Neo-Hookean boundary-value problem on a [`FemMesh`] with fixed nodal external loads.
 pub struct NeoHookeanSystem<'a> {
-    mesh: &'a FemMesh,
+    prepared: PreparedNeoHookeanMesh,
+    scratch: NeoHookeanScratch,
     materials: Vec<NeoHookeanMaterial>,
-    formulation: ElementFormulation,
     nodal_forces: &'a [f64],
 }
 
@@ -157,23 +157,23 @@ impl<'a> NeoHookeanSystem<'a> {
         formulation: ElementFormulation,
         nodal_forces: &'a [f64],
     ) -> OpResult<Self> {
-        mesh.validate()?;
-        if materials.len() != mesh.num_elements() {
+        let prepared = PreparedNeoHookeanMesh::new(mesh, formulation)?;
+        if materials.len() != prepared.num_elements() {
             return Err(OpError::invalid_parameter(
                 "materials",
                 format!(
                     "expected {} element materials, got {}",
-                    mesh.num_elements(),
+                    prepared.num_elements(),
                     materials.len()
                 ),
             ));
         }
-        if nodal_forces.len() != mesh.num_dofs() {
+        if nodal_forces.len() != prepared.num_dofs() {
             return Err(OpError::invalid_parameter(
                 "nodal_forces",
                 format!(
                     "expected {} nodal forces, got {}",
-                    mesh.num_dofs(),
+                    prepared.num_dofs(),
                     nodal_forces.len()
                 ),
             ));
@@ -184,10 +184,11 @@ impl<'a> NeoHookeanSystem<'a> {
                 format!("non-finite external force at DOF {i}"),
             ));
         }
+        let scratch = prepared.new_scratch();
         Ok(Self {
-            mesh,
+            prepared,
+            scratch,
             materials,
-            formulation,
             nodal_forces,
         })
     }
@@ -220,7 +221,7 @@ impl NeoHookeanSystem<'_> {
 
 impl NonlinearSystem for NeoHookeanSystem<'_> {
     fn num_dofs(&self) -> usize {
-        self.mesh.num_dofs()
+        self.prepared.num_dofs()
     }
 
     fn evaluate(
@@ -230,28 +231,22 @@ impl NonlinearSystem for NeoHookeanSystem<'_> {
         need_tangent: bool,
     ) -> OpResult<NonlinearEvaluation> {
         if need_tangent {
-            let asm = assemble_neo_hookean_per_element(
-                self.mesh,
-                &self.materials,
-                self.formulation,
-                displacements,
-            )?;
+            let (strain_energy, internal_forces, min_jacobian, vals) = self
+                .prepared
+                .assemble_values(&self.materials, displacements, &mut self.scratch)?;
+            let tangent = self.prepared.build_tangent_mat(vals);
             Ok(self.apply_external_loads(
                 displacements,
                 load_factor,
-                asm.strain_energy,
-                asm.internal_forces,
-                Some(asm.tangent),
-                asm.min_jacobian,
+                strain_energy,
+                internal_forces,
+                Some(tangent),
+                min_jacobian,
             ))
         } else {
-            let (strain_energy, internal_forces, min_jacobian) =
-                evaluate_neo_hookean_energy_and_forces_per_element(
-                    self.mesh,
-                    &self.materials,
-                    self.formulation,
-                    displacements,
-                )?;
+            let (strain_energy, internal_forces, min_jacobian) = self
+                .prepared
+                .evaluate_energy_and_forces(&self.materials, displacements, &mut self.scratch)?;
             Ok(self.apply_external_loads(
                 displacements,
                 load_factor,
@@ -375,6 +370,7 @@ pub fn check_tangent_stability(
 }
 
 struct FreeDofMap {
+    is_identity: bool,
     free_to_global: Vec<usize>,
     global_to_free: Vec<Option<usize>>,
     target_prescribed: Vec<(usize, f64)>,
@@ -383,6 +379,14 @@ struct FreeDofMap {
 impl FreeDofMap {
     fn from_bcs(total_dofs: usize, bcs: &[DirichletBc]) -> OpResult<Self> {
         let bc_map = validate_and_collect_bcs(total_dofs, bcs)?;
+        if bc_map.is_empty() {
+            return Ok(Self {
+                is_identity: true,
+                free_to_global: (0..total_dofs).collect(),
+                global_to_free: (0..total_dofs).map(Some).collect(),
+                target_prescribed: Vec::new(),
+            });
+        }
         let mut global_to_free = vec![None; total_dofs];
         let mut free_to_global = Vec::with_capacity(total_dofs.saturating_sub(bc_map.len()));
         for (dof, slot) in global_to_free.iter_mut().enumerate() {
@@ -393,6 +397,7 @@ impl FreeDofMap {
         }
         let target_prescribed = bc_map.into_iter().collect();
         Ok(Self {
+            is_identity: false,
             free_to_global,
             global_to_free,
             target_prescribed,
@@ -406,16 +411,20 @@ impl FreeDofMap {
     }
 
     fn free_norm(&self, v: &[f64]) -> f64 {
-        let sum_sq: f64 = self
-            .free_to_global
-            .iter()
-            .map(|&g| v[g] * v[g])
-            .sum();
+        let sum_sq: f64 = if self.is_identity {
+            v.iter().map(|&x| x * x).sum()
+        } else {
+            self.free_to_global.iter().map(|&g| v[g] * v[g]).sum()
+        };
         sum_sq.sqrt()
     }
 
     fn extract_free_vec(&self, v: &[f64]) -> Vec<f64> {
-        self.free_to_global.iter().map(|&g| v[g]).collect()
+        if self.is_identity {
+            v.to_vec()
+        } else {
+            self.free_to_global.iter().map(|&g| v[g]).collect()
+        }
     }
 }
 
@@ -486,6 +495,19 @@ pub fn solve_newton_raphson_from(
     bcs: &[DirichletBc],
     config: &NewtonConfig,
 ) -> OpResult<HyperelasticSolution> {
+    let mut ldlt_cache = None;
+    solve_newton_raphson_with_cache(system, initial_displacements, bcs, config, &mut ldlt_cache)
+}
+
+/// Solves a [`NonlinearSystem`] from `initial_displacements` while reusing `ldlt_cache`
+/// across load steps and outer solver invocations with matching tangent sparsity.
+pub fn solve_newton_raphson_with_cache(
+    system: &mut dyn NonlinearSystem,
+    initial_displacements: &[f64],
+    bcs: &[DirichletBc],
+    config: &NewtonConfig,
+    ldlt_cache: &mut Option<SparseLdlt>,
+) -> OpResult<HyperelasticSolution> {
     config.validate()?;
     let n_dofs = system.num_dofs();
     if initial_displacements.len() != n_dofs {
@@ -540,8 +562,14 @@ pub fn solve_newton_raphson_from(
         if let Some(ref du_prev) = prev_delta_u {
             if prev_dt > 0.0 {
                 let scale = dt / prev_dt;
-                for &g in &dof_map.free_to_global {
-                    u_init[g] += scale * du_prev[g];
+                if dof_map.is_identity {
+                    for (dst, &du) in u_init.iter_mut().zip(du_prev) {
+                        *dst += scale * du;
+                    }
+                } else {
+                    for &g in &dof_map.free_to_global {
+                        u_init[g] += scale * du_prev[g];
+                    }
                 }
             }
         }
@@ -553,7 +581,7 @@ pub fn solve_newton_raphson_from(
             dof_map.apply_scaled_bcs(&mut u_init, t_next);
         }
 
-        match solve_single_load_step(system, &dof_map, &u_init, t_next, config) {
+        match solve_single_load_step(system, &dof_map, &u_init, t_next, config, ldlt_cache) {
             Ok((u_conv, reactions, report)) => {
                 let mut delta_u = vec![0.0_f64; n_dofs];
                 for i in 0..n_dofs {
@@ -604,6 +632,7 @@ fn solve_single_load_step(
     u_start: &[f64],
     load_factor: f64,
     config: &NewtonConfig,
+    ldlt_cache: &mut Option<SparseLdlt>,
 ) -> OpResult<(Vec<f64>, Vec<f64>, LoadStepReport)> {
     let n_free = dof_map.free_to_global.len();
     let mut u = u_start.to_vec();
@@ -622,8 +651,8 @@ fn solve_single_load_step(
             0.0
         };
 
-        let (min_pivot, has_negative_pivot, ldlt_opt) = if n_free == 0 {
-            (f64::INFINITY, false, None)
+        let (min_pivot, has_negative_pivot) = if n_free == 0 {
+            (f64::INFINITY, false)
         } else {
             let k_global = eval.tangent.as_ref().ok_or_else(|| {
                 OpError::solver_did_not_converge(
@@ -633,9 +662,19 @@ fn solve_single_load_step(
                     "nonlinear system did not return tangent matrix",
                 )
             })?;
-            let k_ff = extract_free_submatrix(k_global, &dof_map.global_to_free, n_free)?;
-            let ldlt = SparseLdlt::factorize(&k_ff)?;
-            (ldlt.min_pivot(), ldlt.has_negative_pivot(), Some(ldlt))
+            let k_ff_owned;
+            let k_ff: &SparseColMat<usize, f64> = if dof_map.is_identity {
+                k_global
+            } else {
+                k_ff_owned = extract_free_submatrix(k_global, &dof_map.global_to_free, n_free)?;
+                &k_ff_owned
+            };
+            match ldlt_cache {
+                Some(cached) => cached.refactorize(k_ff)?,
+                None => *ldlt_cache = Some(SparseLdlt::factorize(k_ff)?),
+            }
+            let ldlt = ldlt_cache.as_ref().expect("ldlt cache populated");
+            (ldlt.min_pivot(), ldlt.has_negative_pivot())
         };
 
         let converged = r_free_norm <= config.absolute_tolerance
@@ -677,10 +716,10 @@ fn solve_single_load_step(
             ));
         }
 
-        let ldlt = ldlt_opt.expect("n_free > 0 has LDLT factorization");
+        let ldlt = ldlt_cache.as_mut().expect("n_free > 0 has LDLT factorization");
         let r_free = dof_map.extract_free_vec(&eval.residual);
         let neg_r_free: Vec<f64> = r_free.iter().map(|&v| -v).collect();
-        let du_free = ldlt.solve(&neg_r_free)?;
+        let du_free = ldlt.solve_with_scratch(&neg_r_free)?;
 
         let slope_pi: f64 = r_free.iter().zip(&du_free).map(|(r, d)| r * d).sum();
         let can_use_energy_armijo =
@@ -693,8 +732,14 @@ fn solve_single_load_step(
 
         for _ls in 0..=config.max_line_search_steps {
             let mut u_trial = u.clone();
-            for (f_idx, &g_dof) in dof_map.free_to_global.iter().enumerate() {
-                u_trial[g_dof] += alpha * du_free[f_idx];
+            if dof_map.is_identity {
+                for (dst, &du) in u_trial.iter_mut().zip(&du_free) {
+                    *dst += alpha * du;
+                }
+            } else {
+                for (f_idx, &g_dof) in dof_map.free_to_global.iter().enumerate() {
+                    u_trial[g_dof] += alpha * du_free[f_idx];
+                }
             }
 
             match system.evaluate(&u_trial, load_factor, false) {
