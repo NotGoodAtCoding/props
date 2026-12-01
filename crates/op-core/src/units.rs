@@ -20,6 +20,7 @@ pub const PROXIMAL_AXIS: Vector3<f64> = Vector3::new(0.0, 0.0, 1.0);
 
 /// Physical length in millimeters (`mm`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[repr(transparent)]
 pub struct Millimeters(pub f64);
 
@@ -55,6 +56,7 @@ impl Millimeters {
 
 /// Physical force in Newtons (`N`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[repr(transparent)]
 pub struct Newtons(pub f64);
 
@@ -79,6 +81,7 @@ impl Newtons {
 
 /// Physical stress or elastic modulus in Megapascals (`MPa` = `N/mm^2`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[repr(transparent)]
 pub struct Megapascals(pub f64);
 
@@ -150,6 +153,7 @@ impl DeterministicRng {
 
 /// 3D Cartesian point or vector in millimeters (`mm`, right-handed Z-up).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[repr(C)]
 pub struct Vec3 {
     pub x: f64,

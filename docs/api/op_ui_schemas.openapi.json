@@ -1,0 +1,1134 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "op-ui Clinician Workstation & Manufacturing Schema Registry",
+    "description": "Auto-generated OpenAPI 3.1 component schemas for .opproj manifests, clinician wizard parameters, liner/socket interface specs, FFF DFM validation reports, and dual-part .3mf print profiles (units: mm, N, MPa; right-handed +Z proximal).",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "AdvancedParams": {
+        "type": "object",
+        "description": "Solver and mesher tolerances tucked inside the collapsible \"Advanced\" drawer.",
+        "required": [
+          "native_voxel_mm",
+          "wasm_preview_voxel_mm",
+          "gyroid_cell_mm",
+          "diamond_cell_mm",
+          "auxetic_cell_mm",
+          "sdf_grid_pitch_mm",
+          "frame_budget_ms",
+          "wasm_cells_per_slice",
+          "seed"
+        ],
+        "properties": {
+          "auxetic_cell_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Re-Entrant Auxetic unit cell pitch (`mm`)."
+          },
+          "diamond_cell_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Offset Diamond unit cell pitch (`mm`)."
+          },
+          "frame_budget_ms": {
+            "type": "number",
+            "format": "double",
+            "description": "Maximum per-frame WASM meshing time budget (`<= 8.0 ms`)."
+          },
+          "gyroid_cell_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Gyroid unit cell pitch (`mm`)."
+          },
+          "native_voxel_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Native release FFF meshing resolution (`mm`)."
+          },
+          "sdf_grid_pitch_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Pre-sampled trilinear `SdfGrid` pitch (`mm`)."
+          },
+          "seed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Explicit deterministic seed for procedural cases and pipeline operations.",
+            "minimum": 0
+          },
+          "wasm_cells_per_slice": {
+            "type": "integer",
+            "description": "Work units per `MesherJob::step_budget` slice in WASM time-sliced mode.",
+            "minimum": 0
+          },
+          "wasm_preview_voxel_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Browser WASM preview meshing resolution (`mm`)."
+          }
+        }
+      },
+      "CarverCamResult": {
+        "type": "object",
+        "description": "Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.",
+        "required": [
+          "gcode",
+          "line_count",
+          "rms_error_mm",
+          "max_gouge_mm",
+          "max_excess_mm",
+          "mandrel_collisions",
+          "stock_radius_mm",
+          "ball_radius_mm",
+          "warnings"
+        ],
+        "properties": {
+          "ball_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "gcode": {
+            "type": "string"
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mandrel_collisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_excess_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "max_gouge_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "rms_error_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "stock_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ClinicalParams": {
+        "type": "object",
+        "description": "Clinician-facing parameters exposed across Steps 2-4.",
+        "required": [
+          "device_kind",
+          "bony_relief_softness",
+          "volume_swing_accommodation",
+          "liner_skin_mode",
+          "nozzle_mm",
+          "liner_thickness_mm",
+          "socket_wall_mm",
+          "include_rigid_socket",
+          "liner_material",
+          "socket_material",
+          "slicer_target",
+          "advanced"
+        ],
+        "properties": {
+          "advanced": {
+            "$ref": "#/components/schemas/AdvancedParams",
+            "description": "Collapsible advanced tolerances."
+          },
+          "bony_relief_softness": {
+            "type": "number",
+            "format": "double",
+            "description": "Relief softness over bony prominences (`0.0..=1.0`)."
+          },
+          "device_kind": {
+            "$ref": "#/components/schemas/DeviceKind"
+          },
+          "include_rigid_socket": {
+            "type": "boolean",
+            "description": "Whether to synthesize the coupled rigid outer socket alongside the TPU liner."
+          },
+          "liner_material": {
+            "$ref": "#/components/schemas/LinerMaterialProfile",
+            "description": "TPU filament profile for the liner."
+          },
+          "liner_skin_mode": {
+            "$ref": "#/components/schemas/LinerSkinOption",
+            "description": "Open-cell washable channels vs. dual soft-skin membrane with distal drainage."
+          },
+          "liner_thickness_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Compliant liner radial wall thickness (`mm`)."
+          },
+          "nozzle_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Desktop FFF extruder nozzle diameter (`mm`)."
+          },
+          "slicer_target": {
+            "$ref": "#/components/schemas/SlicerTarget",
+            "description": "Target desktop slicer schema (`OrcaSlicer` or `PrusaSlicer`)."
+          },
+          "socket_material": {
+            "$ref": "#/components/schemas/SocketMaterialProfile",
+            "description": "Structural filament profile for the rigid outer socket."
+          },
+          "socket_wall_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Structural rigid outer socket wall thickness (`mm`)."
+          },
+          "volume_swing_accommodation": {
+            "type": "number",
+            "format": "double",
+            "description": "Posterior calf volume-swing accommodation (`0.0..=1.0`)."
+          }
+        }
+      },
+      "DeviceKind": {
+        "type": "string",
+        "description": "Supported prosthetic/orthotic device archetypes.",
+        "enum": [
+          "Transtibial",
+          "Transfemoral",
+          "Afo"
+        ]
+      },
+      "DfmReport": {
+        "type": "object",
+        "description": "Complete quantitative DFM inspection report emitted when [`validate_fff_part`] succeeds.",
+        "required": [
+          "passed",
+          "role",
+          "is_watertight_manifold",
+          "signed_volume_mm3",
+          "surface_area_mm2",
+          "connected_components",
+          "overhang_triangle_count",
+          "total_non_bed_triangles",
+          "overhang_area_fraction",
+          "overhang_triangle_fraction",
+          "max_overhang_deg",
+          "min_wall_thickness_mm",
+          "thin_wall_area_fraction",
+          "trapped_void_voxels",
+          "trapped_cavity_components",
+          "warnings"
+        ],
+        "properties": {
+          "connected_components": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "is_watertight_manifold": {
+            "type": "boolean"
+          },
+          "max_overhang_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "min_distal_wall_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_wall_thickness_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "overhang_area_fraction": {
+            "type": "number",
+            "format": "double"
+          },
+          "overhang_triangle_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "overhang_triangle_fraction": {
+            "type": "number",
+            "format": "double"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "role": {
+            "$ref": "#/components/schemas/PartRole"
+          },
+          "signed_volume_mm3": {
+            "type": "number",
+            "format": "double"
+          },
+          "surface_area_mm2": {
+            "type": "number",
+            "format": "double"
+          },
+          "thin_wall_area_fraction": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_non_bed_triangles": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "trapped_cavity_components": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "trapped_void_voxels": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "EdgeTopology": {
+        "type": "object",
+        "description": "Edge topology summary for manifoldness and watertightness verification.",
+        "required": [
+          "boundary_edges",
+          "non_manifold_edges",
+          "winding_mismatches",
+          "degenerate_faces"
+        ],
+        "properties": {
+          "boundary_edges": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "degenerate_faces": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "non_manifold_edges": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "winding_mismatches": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "FeaOptimizationSummary": {
+        "type": "object",
+        "description": "Summary of full 3D biomechanical FEA optimization (`op-macro-fea`) or bundled demo results.",
+        "required": [
+          "source_label",
+          "baseline_peak_pressure_mpa",
+          "optimized_peak_pressure_mpa",
+          "baseline_crest_pressure_mpa",
+          "optimized_crest_pressure_mpa",
+          "baseline_gain_fibular_pressure_mpa",
+          "optimized_gain_fibular_pressure_mpa",
+          "peak_pressure_reduction_pct",
+          "crest_pressure_reduction_pct",
+          "solve_time_secs",
+          "node_count",
+          "element_count",
+          "is_precomputed_demo"
+        ],
+        "properties": {
+          "baseline_crest_pressure_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "baseline_gain_fibular_pressure_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "baseline_peak_pressure_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "crest_pressure_reduction_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "element_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "is_precomputed_demo": {
+            "type": "boolean"
+          },
+          "node_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "optimized_crest_pressure_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "optimized_gain_fibular_pressure_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "optimized_peak_pressure_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "peak_pressure_reduction_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "solve_time_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "source_label": {
+            "type": "string"
+          }
+        }
+      },
+      "FffDfmConfig": {
+        "type": "object",
+        "description": "Configuration for [`validate_fff_part`].",
+        "required": [
+          "role",
+          "nozzle_mm",
+          "min_wall_mm",
+          "max_thin_area_fraction",
+          "max_overhang_deg",
+          "max_overhang_fraction",
+          "bed_contact_tol_mm",
+          "check_open_drainage",
+          "drainage_voxel_mm",
+          "distal_zone_height_mm"
+        ],
+        "properties": {
+          "bed_contact_tol_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Vertical tolerance above `z_min` (`mm`) for faces resting flat on the build plate."
+          },
+          "check_open_drainage": {
+            "type": "boolean",
+            "description": "Whether to run 3D void-connectivity open-drainage verification (`true` by default)."
+          },
+          "distal_zone_height_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Axial height above `z_min` (`mm`) defining the distal socket mount zone."
+          },
+          "drainage_voxel_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Voxel pitch (`mm`) for open-drainage flood-fill (<= `min_wall_mm` prevents diagonal tunneling)."
+          },
+          "max_overhang_deg": {
+            "type": "number",
+            "format": "double",
+            "description": "Maximum self-supporting overhang angle from vertical `+Z` (`deg`, e.g. `50.0 deg`)."
+          },
+          "max_overhang_fraction": {
+            "type": "number",
+            "format": "double",
+            "description": "Maximum allowed non-bed surface-area fraction exceeding `max_overhang_deg` (`[0.0, 1.0]`)."
+          },
+          "max_thin_area_fraction": {
+            "type": "number",
+            "format": "double",
+            "description": "Maximum allowed surface-area fraction below `min_wall_mm` (`[0.0, 1.0]`)."
+          },
+          "min_distal_wall_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional minimum solid distal wall / pyramid-mount ligament thickness (`mm`, ISO 10328)."
+          },
+          "min_wall_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum required wall/strut thickness (`mm`; must be `>= 2.0 * nozzle_mm`)."
+          },
+          "nozzle_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Extruder nozzle diameter (`mm`, e.g. `0.4 mm`)."
+          },
+          "role": {
+            "$ref": "#/components/schemas/PartRole",
+            "description": "Part role (`Liner`, `RigidSocket`, or `Generic`)."
+          }
+        }
+      },
+      "KeywaySpec": {
+        "type": "object",
+        "description": "Distal anti-rotation keyway geometry (male liner lug / female socket slot with clearance).",
+        "required": [
+          "width_mm",
+          "depth_mm",
+          "length_mm",
+          "radial_clearance_mm",
+          "azimuth_deg",
+          "count"
+        ],
+        "properties": {
+          "azimuth_deg": {
+            "type": "number",
+            "format": "double",
+            "description": "Angular orientation of the primary keyway around `+Z` (`deg`, 0 = `+X` lateral/medial per limb frame)."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of evenly spaced keyway lobes around the distal circumference (`1` or `2` typical).",
+            "minimum": 0
+          },
+          "depth_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Radial engagement depth of the keyway (`mm`)."
+          },
+          "length_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Axial length along `+Z` from the distal apex (`mm`)."
+          },
+          "radial_clearance_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Positive radial/lateral mating clearance between male liner lug and female socket slot (`mm`)."
+          },
+          "width_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Circumferential width of the male keyway lug (`mm`)."
+          }
+        }
+      },
+      "LinerMaterialProfile": {
+        "type": "string",
+        "description": "Compliant liner TPU filament profile tag.",
+        "enum": [
+          "Tpu85A",
+          "Tpu95A"
+        ]
+      },
+      "LinerSkinOption": {
+        "type": "string",
+        "description": "Clinician choice between open outer channels and dual washable hygiene skins with distal drains.",
+        "enum": [
+          "WashableOpenCell",
+          "SoftSkin"
+        ]
+      },
+      "LinerSocketInterface": {
+        "type": "object",
+        "description": "Shared coupling specification between the compliant TPU liner and rigid outer socket.\n\nCoordinate frame: right-handed Z-up (`+Z` proximal along limb axis), units strictly `mm`.",
+        "required": [
+          "nominal_radial_clearance_mm",
+          "keyway",
+          "retention_brim"
+        ],
+        "properties": {
+          "keyway": {
+            "$ref": "#/components/schemas/KeywaySpec",
+            "description": "Distal anti-rotation keyway feature dimensions."
+          },
+          "nominal_radial_clearance_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Nominal radial air/sliding clearance between liner outer surface and socket inner wall (`0.3\u20130.5 mm`)."
+          },
+          "retention_brim": {
+            "$ref": "#/components/schemas/RetentionBrimSpec",
+            "description": "Proximal retention brim lip feature dimensions."
+          }
+        }
+      },
+      "LintReport": {
+        "type": "object",
+        "description": "Pre-print structural and geometric safety check results.",
+        "required": [
+          "passed",
+          "is_watertight_manifold",
+          "min_estimated_wall_mm",
+          "trimline_min_radius_mm",
+          "load_to_print_z_angle_deg",
+          "failures",
+          "warnings"
+        ],
+        "properties": {
+          "failures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "is_watertight_manifold": {
+            "type": "boolean"
+          },
+          "load_to_print_z_angle_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "min_estimated_wall_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "trimline_min_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Megapascals": {
+        "type": "number",
+        "format": "double",
+        "description": "Physical stress or elastic modulus in Megapascals (`MPa` = `N/mm^2`)."
+      },
+      "Millimeters": {
+        "type": "number",
+        "format": "double",
+        "description": "Physical length in millimeters (`mm`)."
+      },
+      "Newtons": {
+        "type": "number",
+        "format": "double",
+        "description": "Physical force in Newtons (`N`)."
+      },
+      "OpRecipe": {
+        "type": "object",
+        "description": "Portable, deterministic O&P modification recipe (`.oprecipe.json` v0.1).",
+        "required": [
+          "device_type"
+        ],
+        "properties": {
+          "alignment": {
+            "type": "object"
+          },
+          "device_type": {
+            "type": "string"
+          },
+          "kernel_version": {
+            "type": "string"
+          },
+          "landmarks": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "liner_thickness_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "scale_factor": {
+            "type": "number",
+            "format": "double"
+          },
+          "scan_sha256": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "shell": {
+            "type": "object"
+          },
+          "side": {
+            "type": "string"
+          },
+          "units": {
+            "type": "string"
+          }
+        }
+      },
+      "PartRole": {
+        "type": "string",
+        "description": "Target O&P part role determining DFM rule thresholds.",
+        "enum": [
+          "Liner",
+          "RigidSocket",
+          "Generic"
+        ]
+      },
+      "PrintProfileMetadata": {
+        "type": "object",
+        "description": "Slicer print profile metadata embedded into exported `.3mf` archives.",
+        "required": [
+          "part_name",
+          "material_tag",
+          "nozzle_mm",
+          "perimeters",
+          "infill_pct",
+          "seam_position",
+          "layer_height_mm",
+          "support_enabled"
+        ],
+        "properties": {
+          "infill_pct": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sparse infill percentage (`0..=100`).",
+            "minimum": 0
+          },
+          "layer_height_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Recommended layer height (`mm`)."
+          },
+          "material_tag": {
+            "type": "string",
+            "description": "Material profile tag (`\"TPU 85A\"`, `\"TPU 95A\"`, `\"PETG\"`, `\"PA-CF\"`)."
+          },
+          "nozzle_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Recommended nozzle diameter (`mm`)."
+          },
+          "part_name": {
+            "type": "string",
+            "description": "Logical object/part name inside the `.3mf` assembly."
+          },
+          "perimeters": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Wall perimeters / loops count.",
+            "minimum": 0
+          },
+          "seam_position": {
+            "$ref": "#/components/schemas/SeamPosition",
+            "description": "Z-seam placement policy."
+          },
+          "support_enabled": {
+            "type": "boolean",
+            "description": "Whether slicer auto-supports are enabled (default `false` for self-supporting FFF)."
+          }
+        }
+      },
+      "ProjectManifest": {
+        "type": "object",
+        "description": "Portable JSON manifest persisted inside `.opproj/project.json` and WASM snapshots.",
+        "required": [
+          "schema_version",
+          "project_name",
+          "step",
+          "params",
+          "landmarks",
+          "status_message"
+        ],
+        "properties": {
+          "fea_summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeaOptimizationSummary"
+              }
+            ]
+          },
+          "landmarks": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Vec3"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "params": {
+            "$ref": "#/components/schemas/ClinicalParams"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "qa_report": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ScanQaReport"
+              }
+            ]
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "status_message": {
+            "type": "string"
+          },
+          "step": {
+            "$ref": "#/components/schemas/WizardStep"
+          }
+        }
+      },
+      "ProjectSnapshot": {
+        "type": "object",
+        "description": "Self-contained JSON-serializable snapshot used for portable export/import on WASM & tests.",
+        "required": [
+          "manifest"
+        ],
+        "properties": {
+          "baseline_recipe": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpRecipe"
+              }
+            ]
+          },
+          "canonical_stl_b64_or_bytes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "liner_stl_bytes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/ProjectManifest"
+          },
+          "recipe": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpRecipe"
+              }
+            ]
+          },
+          "rectified_stl_bytes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "socket_stl_bytes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "RepairReport": {
+        "type": "object",
+        "description": "Summary of automated mesh cleanup and topological repairs.",
+        "required": [
+          "welded_vertices_removed",
+          "degenerate_faces_removed",
+          "flipped_faces",
+          "holes_filled",
+          "clipped_proximal_cuff",
+          "warnings"
+        ],
+        "properties": {
+          "clipped_proximal_cuff": {
+            "type": "boolean"
+          },
+          "degenerate_faces_removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "flipped_faces": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "holes_filled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "welded_vertices_removed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "RetentionBrimSpec": {
+        "type": "object",
+        "description": "Proximal circumferential retention brim lip geometry preventing pistoning.",
+        "required": [
+          "lip_height_mm",
+          "lip_protrusion_mm",
+          "axial_clearance_mm",
+          "fillet_radius_mm"
+        ],
+        "properties": {
+          "axial_clearance_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Axial/radial snap clearance between liner lip and socket undercut (`mm`)."
+          },
+          "fillet_radius_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Smooth transition fillet radius (`mm`)."
+          },
+          "lip_height_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Axial height of the proximal retention lip along `+Z` (`mm`)."
+          },
+          "lip_protrusion_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Radial outward engagement protrusion of the retention lip (`mm`)."
+          }
+        }
+      },
+      "ScanQaReport": {
+        "type": "object",
+        "description": "Structured chairside scan quality assurance report and 20 mm girth slices.",
+        "required": [
+          "status",
+          "floater_components_removed",
+          "proximal_cuff_loops",
+          "internal_tear_loops",
+          "double_wall_vertices",
+          "seam_step_score_mm",
+          "warnings",
+          "errors",
+          "slices"
+        ],
+        "properties": {
+          "detected_scale_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "double_wall_vertices": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "floater_components_removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "internal_tear_loops": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "proximal_cuff_loops": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "seam_step_score_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "slices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SliceSummary"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SeamPosition": {
+        "type": "string",
+        "description": "Slicer Z-seam placement policy.",
+        "enum": [
+          "Aligned",
+          "Back",
+          "Nearest",
+          "Random"
+        ]
+      },
+      "SliceSummary": {
+        "type": "object",
+        "description": "Cross-sectional Z-slice taut-tape measurement.",
+        "required": [
+          "z_mm",
+          "taut_circumference_mm",
+          "hull_area_mm2",
+          "points",
+          "depth_from_anchor_mm"
+        ],
+        "properties": {
+          "depth_from_anchor_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "hull_area_mm2": {
+            "type": "number",
+            "format": "double"
+          },
+          "points": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "taut_circumference_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "z_mm": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "SlicerTarget": {
+        "type": "string",
+        "description": "Target desktop FFF slicer schema for `.3mf` metadata generation.",
+        "enum": [
+          "OrcaSlicer",
+          "PrusaSlicer"
+        ]
+      },
+      "SocketMaterialProfile": {
+        "type": "string",
+        "description": "Structural rigid outer socket filament profile tag.",
+        "enum": [
+          "Petg",
+          "PaCf"
+        ]
+      },
+      "TriMesh": {
+        "type": "object",
+        "description": "Lightweight indexed triangle mesh (`mm`, right-handed Z-up) with geometric, topological, and `nalgebra` helpers.",
+        "required": [
+          "vertices",
+          "faces"
+        ],
+        "properties": {
+          "faces": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "vertices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Vec3"
+            }
+          }
+        }
+      },
+      "Vec3": {
+        "type": "object",
+        "description": "3D Cartesian point or vector in millimeters (`mm`, right-handed Z-up).",
+        "required": [
+          "x",
+          "y",
+          "z"
+        ],
+        "properties": {
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          },
+          "z": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "WizardStep": {
+        "type": "string",
+        "description": "Linear 4-step clinical CAD/CAM wizard stages.",
+        "enum": [
+          "ImportAndAlign",
+          "Rectify",
+          "LinerAndLattice",
+          "ExportToSlicer"
+        ]
+      }
+    }
+  }
+}

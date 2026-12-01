@@ -1,0 +1,922 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "op-core-wasm Stage 1 Clinical O&P Kernel API",
+    "description": "Auto-generated OpenAPI 3.1 schema for the OpCoreWasm JavaScript/WASM facade and shared Stage 1 clinical CAD/CAM contracts (units: mm, N, MPa; right-handed +Z proximal).",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/build": {
+      "post": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Compile watertight shell, slicer `.3mf`, carver CAM, safety lint, and PDF dossier (`OpCoreWasm::build`).",
+        "operationId": "build",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Watertight shell, slicer .3mf, carver CAM, safety lint, and PDF dossier (mirrors OpCoreWasm::build).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid recipe or build failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diff": {
+      "post": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Diff current recipe against intake baseline (`OpCoreWasm::diff_recipe`).",
+        "operationId": "diff_recipe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Structured revision diff vs. baseline recipe (mirrors OpCoreWasm::diff_recipe).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid recipe diff request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/download/{session_id}/{filename}": {
+      "get": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Fetch generated session artifact bytes (`OpCoreWasm::get_artifact_bytes`).",
+        "operationId": "download_artifact",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "description": "Active session identifier.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "description": "Generated artifact filename, e.g. 'device_shell.stl', 'device_orcaslicer.3mf', 'device_dossier.pdf', 'carver_4axis.gcode' (mirrors OpCoreWasm::get_artifact_bytes).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw binary or text artifact bytes.",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "404": {
+            "description": "Unknown session or artifact not yet built.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Service health check and kernel version (`OpCoreWasm::version`).",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Kernel version and health status (mirrors OpCoreWasm::version).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/rectify": {
+      "post": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Evaluate `.oprecipe.json` non-destructively against M_0 (`OpCoreWasm::rectify`).",
+        "operationId": "rectify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RectifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Non-destructive M_0 rectification mesh and radial delta heatmap (mirrors OpCoreWasm::rectify).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RectifyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid recipe or rectification failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sample": {
+      "get": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Load procedural TT, TF, or AFO sample scan (`OpCoreWasm::load_sample`).",
+        "operationId": "load_sample",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "description": "Procedural sample archetype: 'tt' (transtibial), 'tf' (transfemoral), or 'afo'. Mirrors OpCoreWasm::load_sample(device).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aligned sample mesh, Scan QA report, and default .oprecipe.json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid device or geometry error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/upload": {
+      "post": {
+        "tags": [
+          "Stage 1 Workstation"
+        ],
+        "summary": "Upload STL scan and run chairside Scan QA (`OpCoreWasm::upload_stl`).",
+        "operationId": "upload_stl",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadStlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Uploaded STL parsed, repaired/aligned, and evaluated for Scan QA (mirrors OpCoreWasm::upload_stl).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid STL bytes or Scan QA failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "BuildRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/build` and `OpCoreWasm::build`.",
+        "required": [
+          "recipe"
+        ],
+        "properties": {
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target slicer schema (`\"orcaslicer\"` or `\"prusaslicer\"`)."
+          }
+        }
+      },
+      "BuildResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /api/build` and `OpCoreWasm::build`.",
+        "required": [
+          "rectified",
+          "shell",
+          "lint",
+          "hardware_metrics",
+          "downloads"
+        ],
+        "properties": {
+          "downloads": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "hardware_metrics": {
+            "type": "object"
+          },
+          "lint": {
+            "$ref": "#/components/schemas/LintReport"
+          },
+          "rectified": {
+            "$ref": "#/components/schemas/MeshPayload"
+          },
+          "shell": {
+            "$ref": "#/components/schemas/MeshPayload"
+          }
+        }
+      },
+      "CarverCamResult": {
+        "type": "object",
+        "description": "Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.",
+        "required": [
+          "gcode",
+          "line_count",
+          "rms_error_mm",
+          "max_gouge_mm",
+          "max_excess_mm",
+          "mandrel_collisions",
+          "stock_radius_mm",
+          "ball_radius_mm",
+          "warnings"
+        ],
+        "properties": {
+          "ball_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "gcode": {
+            "type": "string"
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mandrel_collisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_excess_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "max_gouge_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "rms_error_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "stock_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DiffRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/diff` and `OpCoreWasm::diff_recipe`.",
+        "required": [
+          "recipe"
+        ],
+        "properties": {
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        }
+      },
+      "DiffResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /api/diff` and `OpCoreWasm::diff_recipe`.",
+        "required": [
+          "diff"
+        ],
+        "properties": {
+          "diff": {
+            "type": "object"
+          }
+        }
+      },
+      "EdgeTopology": {
+        "type": "object",
+        "description": "Edge topology summary for manifoldness and watertightness verification.",
+        "required": [
+          "boundary_edges",
+          "non_manifold_edges",
+          "winding_mismatches",
+          "degenerate_faces"
+        ],
+        "properties": {
+          "boundary_edges": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "degenerate_faces": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "non_manifold_edges": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "winding_mismatches": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "description": "Structured error response emitted on invalid parameters, geometry, or recipes.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "description": "Service health check payload (`GET /api/health`, `OpCoreWasm::version`).",
+        "required": [
+          "status",
+          "version"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "LintReport": {
+        "type": "object",
+        "description": "Pre-print structural and geometric safety check results.",
+        "required": [
+          "passed",
+          "is_watertight_manifold",
+          "min_estimated_wall_mm",
+          "trimline_min_radius_mm",
+          "load_to_print_z_angle_deg",
+          "failures",
+          "warnings"
+        ],
+        "properties": {
+          "failures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "is_watertight_manifold": {
+            "type": "boolean"
+          },
+          "load_to_print_z_angle_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "min_estimated_wall_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "trimline_min_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "MeshBoundsPayload": {
+        "type": "object",
+        "required": [
+          "min",
+          "max"
+        ],
+        "properties": {
+          "max": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "min": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        }
+      },
+      "MeshPayload": {
+        "type": "object",
+        "required": [
+          "vertices",
+          "normals",
+          "indices",
+          "vertex_count",
+          "face_count",
+          "center",
+          "bounds"
+        ],
+        "properties": {
+          "bounds": {
+            "$ref": "#/components/schemas/MeshBoundsPayload"
+          },
+          "center": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "deltas": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "face_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "normals": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "vertex_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "vertices": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        }
+      },
+      "OpRecipe": {
+        "type": "object",
+        "description": "Portable, deterministic O&P modification recipe (`.oprecipe.json` v0.1).",
+        "required": [
+          "device_type"
+        ],
+        "properties": {
+          "alignment": {
+            "type": "object"
+          },
+          "device_type": {
+            "type": "string"
+          },
+          "kernel_version": {
+            "type": "string"
+          },
+          "landmarks": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "liner_thickness_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "scale_factor": {
+            "type": "number",
+            "format": "double"
+          },
+          "scan_sha256": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "shell": {
+            "type": "object"
+          },
+          "side": {
+            "type": "string"
+          },
+          "units": {
+            "type": "string"
+          }
+        }
+      },
+      "RectifyRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/rectify` and `OpCoreWasm::rectify`.",
+        "required": [
+          "recipe"
+        ],
+        "properties": {
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        }
+      },
+      "RectifyResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /api/rectify` and `OpCoreWasm::rectify`.",
+        "required": [
+          "rectified"
+        ],
+        "properties": {
+          "rectified": {
+            "$ref": "#/components/schemas/MeshPayload"
+          }
+        }
+      },
+      "RepairReport": {
+        "type": "object",
+        "description": "Summary of automated mesh cleanup and topological repairs.",
+        "required": [
+          "welded_vertices_removed",
+          "degenerate_faces_removed",
+          "flipped_faces",
+          "holes_filled",
+          "clipped_proximal_cuff",
+          "warnings"
+        ],
+        "properties": {
+          "clipped_proximal_cuff": {
+            "type": "boolean"
+          },
+          "degenerate_faces_removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "flipped_faces": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "holes_filled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "welded_vertices_removed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ScanQaReport": {
+        "type": "object",
+        "description": "Structured chairside scan quality assurance report and 20 mm girth slices.",
+        "required": [
+          "status",
+          "floater_components_removed",
+          "proximal_cuff_loops",
+          "internal_tear_loops",
+          "double_wall_vertices",
+          "seam_step_score_mm",
+          "warnings",
+          "errors",
+          "slices"
+        ],
+        "properties": {
+          "detected_scale_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "double_wall_vertices": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "floater_components_removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "internal_tear_loops": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "proximal_cuff_loops": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "seam_step_score_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "slices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SliceSummary"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SessionInitResponse": {
+        "type": "object",
+        "description": "Session initialization payload returned by `OpCoreWasm::load_sample`, `OpCoreWasm::upload_stl`,\n`GET /api/sample`, and `POST /api/upload`.",
+        "required": [
+          "session_id",
+          "mesh",
+          "qa",
+          "recipe"
+        ],
+        "properties": {
+          "mesh": {
+            "$ref": "#/components/schemas/MeshPayload"
+          },
+          "qa": {
+            "$ref": "#/components/schemas/ScanQaReport"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SliceSummary": {
+        "type": "object",
+        "description": "Cross-sectional Z-slice taut-tape measurement.",
+        "required": [
+          "z_mm",
+          "taut_circumference_mm",
+          "hull_area_mm2",
+          "points",
+          "depth_from_anchor_mm"
+        ],
+        "properties": {
+          "depth_from_anchor_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "hull_area_mm2": {
+            "type": "number",
+            "format": "double"
+          },
+          "points": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "taut_circumference_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "z_mm": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "TriMesh": {
+        "type": "object",
+        "description": "Lightweight indexed triangle mesh (`mm`, right-handed Z-up) with geometric, topological, and `nalgebra` helpers.",
+        "required": [
+          "vertices",
+          "faces"
+        ],
+        "properties": {
+          "faces": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "vertices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Vec3"
+            }
+          }
+        }
+      },
+      "UploadStlRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/upload` (in `OpCoreWasm::upload_stl`, raw STL bytes are passed directly).",
+        "required": [
+          "stl_base64"
+        ],
+        "properties": {
+          "stl_base64": {
+            "type": "string",
+            "description": "Base64-encoded binary or ASCII STL file bytes."
+          }
+        }
+      },
+      "Vec3": {
+        "type": "object",
+        "description": "3D Cartesian point or vector in millimeters (`mm`, right-handed Z-up).",
+        "required": [
+          "x",
+          "y",
+          "z"
+        ],
+        "properties": {
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          },
+          "z": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      }
+    }
+  }
+}

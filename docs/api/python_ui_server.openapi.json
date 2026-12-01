@@ -1,0 +1,1181 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "op-core Python Clinical O&P Workstation API",
+    "version": "0.1.0",
+    "description": "Auto-generated zero-dependency OpenAPI 3.1 specification reflected from op_core.ui_server routes and op_core / op_fea dataclass schemas (units: mm, N, MPa; right-handed +Z proximal)."
+  },
+  "paths": {
+    "/api/health": {
+      "get": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Service health check",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Server health status and version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "OpenAPI 3.1 specification document",
+        "operationId": "getOpenApiSpec",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON specification.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sample": {
+      "get": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Load procedural TT, TF, or AFO sample scan",
+        "operationId": "loadSample",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "description": "Procedural archetype: 'tt', 'tf', or 'afo'.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "tt",
+                "tf",
+                "afo"
+              ],
+              "default": "tt"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aligned sample mesh, Scan QA report, and default .oprecipe.json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInitResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/upload": {
+      "post": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Upload base64 STL scan and run chairside Scan QA",
+        "operationId": "uploadStl",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadStlRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Aligned scan mesh, Scan QA report, and default .oprecipe.json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid STL payload or Scan QA error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/rectify": {
+      "post": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Evaluate .oprecipe.json non-destructively against M_0",
+        "operationId": "rectify",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RectifyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rectified mesh with per-vertex radial delta heatmap (mm).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RectifyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid recipe or rectification failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown session_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diff": {
+      "post": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Diff current recipe against intake baseline",
+        "operationId": "diffRecipe",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiffRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Structured JSON diff.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid recipe payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown session_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/build": {
+      "post": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Compile watertight shell, slicer .3mf, carver G-code, lint, and dossier",
+        "operationId": "build",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Compiled shell mesh, safety lint report, hardware metrics, and download URLs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid recipe or build failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown session_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/download/{session_id}/{filename}": {
+      "get": {
+        "tags": [
+          "Workstation"
+        ],
+        "summary": "Download compiled session artifact",
+        "operationId": "downloadArtifact",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Active session identifier.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "description": "Artifact filename (e.g. device_shell.stl, device_orcaslicer.3mf, device_dossier.pdf).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw artifact file bytes.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unsafe filename.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown session or missing artifact.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "BackendStatus": {
+        "type": "object",
+        "properties": {
+          "python_packages": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "boolean"
+            }
+          },
+          "external_binaries": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "core_ready": {
+            "type": "boolean"
+          }
+        },
+        "description": "Availability report for optional Python accelerators and external subprocess binaries.",
+        "required": [
+          "python_packages",
+          "external_binaries"
+        ]
+      },
+      "BuildRequest": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "description": "Request payload for `POST /api/build`.",
+        "required": [
+          "session_id",
+          "recipe"
+        ]
+      },
+      "BuildResponse": {
+        "type": "object",
+        "properties": {
+          "rectified": {
+            "$ref": "#/components/schemas/MeshPayload"
+          },
+          "shell": {
+            "$ref": "#/components/schemas/MeshPayload"
+          },
+          "lint": {
+            "$ref": "#/components/schemas/LintReport"
+          },
+          "hardware_metrics": {
+            "type": "object"
+          },
+          "downloads": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Response payload for `POST /api/build`.",
+        "required": [
+          "rectified",
+          "shell",
+          "lint",
+          "hardware_metrics",
+          "downloads"
+        ]
+      },
+      "CarverCamResult": {
+        "type": "object",
+        "properties": {
+          "gcode": {
+            "type": "string"
+          },
+          "line_count": {
+            "type": "integer"
+          },
+          "rms_error_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "max_gouge_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "max_excess_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "mandrel_collisions": {
+            "type": "integer"
+          },
+          "stock_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "ball_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.",
+        "required": [
+          "gcode",
+          "line_count",
+          "rms_error_mm",
+          "max_gouge_mm",
+          "max_excess_mm",
+          "mandrel_collisions",
+          "stock_radius_mm",
+          "ball_radius_mm"
+        ]
+      },
+      "DiffRequest": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          }
+        },
+        "description": "Request payload for `POST /api/diff`.",
+        "required": [
+          "session_id",
+          "recipe"
+        ]
+      },
+      "DiffResponse": {
+        "type": "object",
+        "properties": {
+          "diff": {
+            "type": "object"
+          }
+        },
+        "description": "Response payload for `POST /api/diff`.",
+        "required": [
+          "diff"
+        ]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "description": "Structured error response emitted by `ui_server.py`.",
+        "required": [
+          "error"
+        ]
+      },
+      "FeaCheckResult": {
+        "type": "object",
+        "properties": {
+          "executed": {
+            "type": "boolean"
+          },
+          "inp_path": {
+            "type": "string"
+          },
+          "peak_von_mises_mpa": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "peak_z_peel_mpa": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "safety_factor_z": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "passed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Result of generating/running a CalculiX ISO 10328 pre-check.",
+        "required": [
+          "executed",
+          "inp_path",
+          "peak_von_mises_mpa",
+          "peak_z_peel_mpa",
+          "safety_factor_z",
+          "passed"
+        ]
+      },
+      "GaitClinicalSummary": {
+        "type": "object",
+        "properties": {
+          "affected_side": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number",
+            "format": "double"
+          },
+          "sample_count": {
+            "type": "integer"
+          },
+          "peak_knee_flexion_affected_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "peak_knee_flexion_contralateral_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "knee_flexion_asymmetry_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "min_ankle_angle_affected_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "peak_ankle_dorsiflexion_affected_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "peak_vertical_grf_bw": {
+            "type": "number",
+            "format": "double"
+          },
+          "recommended_iso10328_force_n": {
+            "type": "number",
+            "format": "double"
+          },
+          "recommendations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Actionable O&P gait symmetry, foot-drop, and ISO 10328 load-sizing metrics.",
+        "required": [
+          "affected_side",
+          "duration_s",
+          "sample_count",
+          "peak_knee_flexion_affected_deg",
+          "peak_knee_flexion_contralateral_deg",
+          "knee_flexion_asymmetry_pct",
+          "min_ankle_angle_affected_deg",
+          "peak_ankle_dorsiflexion_affected_deg",
+          "peak_vertical_grf_bw",
+          "recommended_iso10328_force_n"
+        ]
+      },
+      "GaitTable": {
+        "type": "object",
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              }
+            }
+          },
+          "in_degrees": {
+            "type": "boolean"
+          }
+        },
+        "description": "Parsed OpenSim `.mot` or `.sto` time-series table.",
+        "required": [
+          "columns",
+          "rows"
+        ]
+      },
+      "HealthResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "description": "Response payload for `GET /api/health`.",
+        "required": [
+          "status",
+          "version"
+        ]
+      },
+      "LandmarkRef": {
+        "type": "object",
+        "properties": {
+          "vertex_idx": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "face_idx": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bary": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "xyz": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          }
+        },
+        "description": "Mesh-anchored or canonical landmark specification."
+      },
+      "LintReport": {
+        "type": "object",
+        "properties": {
+          "passed": {
+            "type": "boolean"
+          },
+          "is_watertight_manifold": {
+            "type": "boolean"
+          },
+          "min_estimated_wall_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "trimline_min_radius_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "load_to_print_z_angle_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Pre-print structural and geometric safety check results.",
+        "required": [
+          "passed",
+          "is_watertight_manifold",
+          "min_estimated_wall_mm",
+          "trimline_min_radius_mm",
+          "load_to_print_z_angle_deg"
+        ]
+      },
+      "MeshBoundsPayload": {
+        "type": "object",
+        "properties": {
+          "min": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "max": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        "description": "Axis-aligned 3D mesh bounding box in millimeters (`mm`).",
+        "required": [
+          "min",
+          "max"
+        ]
+      },
+      "MeshPayload": {
+        "type": "object",
+        "properties": {
+          "vertices": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "normals": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "indices": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "vertex_count": {
+            "type": "integer"
+          },
+          "face_count": {
+            "type": "integer"
+          },
+          "center": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "bounds": {
+            "$ref": "#/components/schemas/MeshBoundsPayload"
+          },
+          "deltas": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        "description": "WebGL-ready flat vertex/normal/triangle mesh payload returned by `ui_server.py`.",
+        "required": [
+          "vertices",
+          "normals",
+          "indices",
+          "vertex_count",
+          "face_count",
+          "center",
+          "bounds"
+        ]
+      },
+      "OpRecipe": {
+        "type": "object",
+        "properties": {
+          "device_type": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string"
+          },
+          "units": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "kernel_version": {
+            "type": "string"
+          },
+          "scan_sha256": {
+            "type": "string"
+          },
+          "scale_factor": {
+            "type": "number",
+            "format": "double"
+          },
+          "liner_thickness_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "alignment": {
+            "type": "object"
+          },
+          "landmarks": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            }
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "shell": {
+            "type": "object"
+          }
+        },
+        "description": "Portable, deterministic O&P modification recipe (.oprecipe.json v0.1).",
+        "required": [
+          "device_type"
+        ]
+      },
+      "OrthotropicPrintMaterial": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "e_xy_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "e_z_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "nu_xy": {
+            "type": "number",
+            "format": "double"
+          },
+          "nu_xz": {
+            "type": "number",
+            "format": "double"
+          },
+          "g_xz_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "z_peel_allowable_mpa": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "description": "Anisotropic FFF polymer material constants accounting for weaker Z-axis inter-layer bonding."
+      },
+      "RectifyRequest": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          }
+        },
+        "description": "Request payload for `POST /api/rectify`.",
+        "required": [
+          "session_id",
+          "recipe"
+        ]
+      },
+      "RectifyResponse": {
+        "type": "object",
+        "properties": {
+          "rectified": {
+            "$ref": "#/components/schemas/MeshPayload"
+          }
+        },
+        "description": "Response payload for `POST /api/rectify`.",
+        "required": [
+          "rectified"
+        ]
+      },
+      "RepairReport": {
+        "type": "object",
+        "properties": {
+          "welded_vertices_removed": {
+            "type": "integer"
+          },
+          "degenerate_faces_removed": {
+            "type": "integer"
+          },
+          "flipped_faces": {
+            "type": "integer"
+          },
+          "holes_filled": {
+            "type": "integer"
+          },
+          "clipped_proximal_cuff": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Summary of automated mesh cleanup and topological repairs.",
+        "required": [
+          "welded_vertices_removed",
+          "degenerate_faces_removed",
+          "flipped_faces",
+          "holes_filled",
+          "clipped_proximal_cuff"
+        ]
+      },
+      "ScanComparisonResult": {
+        "type": "object",
+        "properties": {
+          "aligned_followup": {
+            "$ref": "#/components/schemas/TriMesh"
+          },
+          "rmse_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "mean_signed_dev_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "max_abs_dev_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "baseline_volume_ml": {
+            "type": "number",
+            "format": "double"
+          },
+          "followup_volume_ml": {
+            "type": "number",
+            "format": "double"
+          },
+          "volume_change_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "per_vertex_dev_mm": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "icp_iterations": {
+            "type": "integer"
+          }
+        },
+        "description": "Quantitative comparison between a baseline scan and an aligned follow-up/rectified scan.",
+        "required": [
+          "aligned_followup",
+          "rmse_mm",
+          "mean_signed_dev_mm",
+          "max_abs_dev_mm",
+          "baseline_volume_ml",
+          "followup_volume_ml",
+          "volume_change_pct"
+        ]
+      },
+      "ScanQAReport": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "floater_components_removed": {
+            "type": "integer"
+          },
+          "proximal_cuff_loops": {
+            "type": "integer"
+          },
+          "internal_tear_loops": {
+            "type": "integer"
+          },
+          "double_wall_vertices": {
+            "type": "integer"
+          },
+          "seam_step_score_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "detected_scale_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "slices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "format": "double"
+              }
+            }
+          }
+        },
+        "description": "Structured chairside scan quality assurance report and 20 mm girth slices.",
+        "required": [
+          "status",
+          "floater_components_removed",
+          "proximal_cuff_loops",
+          "internal_tear_loops",
+          "double_wall_vertices",
+          "seam_step_score_mm",
+          "detected_scale_ratio"
+        ]
+      },
+      "SessionInitResponse": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "mesh": {
+            "$ref": "#/components/schemas/MeshPayload"
+          },
+          "qa": {
+            "$ref": "#/components/schemas/ScanQAReport"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/OpRecipe"
+          }
+        },
+        "description": "Response payload for `GET /api/sample` and `POST /api/upload`.",
+        "required": [
+          "session_id",
+          "mesh",
+          "qa",
+          "recipe"
+        ]
+      },
+      "TriMesh": {
+        "type": "object",
+        "properties": {
+          "vertices": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          },
+          "faces": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        },
+        "description": "Lightweight triangle mesh container with pure-Python geometric queries.",
+        "required": [
+          "vertices",
+          "faces"
+        ]
+      },
+      "UploadStlRequest": {
+        "type": "object",
+        "properties": {
+          "stl_base64": {
+            "type": "string"
+          }
+        },
+        "description": "Request payload for `POST /api/upload`.",
+        "required": [
+          "stl_base64"
+        ]
+      }
+    }
+  }
+}

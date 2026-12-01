@@ -1,4 +1,4 @@
-**Home (README)** | [Getting Started](./docs/getting_started.md) | [CLI & Tools Reference](./docs/cli_and_tools_reference.md) | [`.oprecipe.json` Schema](./docs/oprecipe_schema.md) | [Action Plan](./o_p_technology_action_plan.md) | [Research](./research/practitioner_software_needs.md) | [Experiments](./experiments/high_value_experiments.md)
+**Home (README)** | [Getting Started (Python)](./docs/getting_started.md) | [Getting Started (Rust)](./docs/getting_started_rust.md) | [CLI & Tools Reference](./docs/cli_and_tools_reference.md) | [`.oprecipe.json` Schema](./docs/oprecipe_schema.md) | [Action Plan](./o_p_technology_action_plan.md) | [Research](./research/practitioner_software_needs.md) | [Experiments](./experiments/high_value_experiments.md)
 
 ---
 
@@ -53,6 +53,17 @@ PYTHONPATH=src python3 -m op_core.cli --help
 
 *(Optional editable install: `pip install -e .` enables `op-core ...` directly on your `PATH`.)*
 
+### Rust Workstation & Examples Quickstart
+
+```bash
+# Launch the native 3D eframe/wgpu clinician workstation
+cargo run -p op-ui --release
+
+# Or run the full deterministic Rust pipeline (Macro-FEA -> 0.5 mm lattice -> DFM -> Dual .3mf & PDF)
+cargo run -p op-core --release --example end_to_end_pipeline -- --out-dir ./demo_rust_e2e
+```
+See [**Getting Started (Rust)**](./docs/getting_started_rust.md) for all 4 runnable Cargo examples (`rectify_and_shell`, `tpu_rve_lookup`, `lattice_liner_demo`, `end_to_end_pipeline`) and WASM build steps.
+
 ---
 
 ## Navigation Map
@@ -60,7 +71,8 @@ PYTHONPATH=src python3 -m op_core.cli --help
 ### User Guides & Specifications
 | Page | What You Will Find |
 | :--- | :--- |
-| [**Getting Started**](./docs/getting_started.md) | Step-by-step walkthroughs for `demo`, `qa`, `build`, `diff`, and inspecting every output file. |
+| [**Getting Started (Python)**](./docs/getting_started.md) | Step-by-step walkthroughs for `demo`, `qa`, `build`, `diff`, and inspecting every output file. |
+| [**Getting Started (Rust)**](./docs/getting_started_rust.md) | Hands-on Rust workspace guide, `op-ui` desktop/WASM launch, and 4 runnable Cargo examples. |
 | [**CLI & Tools Reference**](./docs/cli_and_tools_reference.md) | Complete flags, defaults, and Python module API guide for `op-core` and `scripts/run_experiments.py`. |
 | [**`.oprecipe.json` Schema**](./docs/oprecipe_schema.md) | Canonical coordinate frame (`+Z` proximal, `+Y` anterior) and field-by-field authoring cookbook. |
 | [**Examples (`examples/`)**](./examples/tt_socket.oprecipe.json) | Ready-to-run [`tt_socket.oprecipe.json`](./examples/tt_socket.oprecipe.json), [`tt_socket_v2.oprecipe.json`](./examples/tt_socket_v2.oprecipe.json), [`tf_socket.oprecipe.json`](./examples/tf_socket.oprecipe.json), and [`afo_leaf.oprecipe.json`](./examples/afo_leaf.oprecipe.json). |
@@ -71,6 +83,17 @@ PYTHONPATH=src python3 -m op_core.cli --help
 | [**Practitioner Needs Research**](./research/practitioner_software_needs.md) | Clinical & technician pain points, audit of `ufit-blender`, `orthopen`, `ampscan`, and `Meshmixer`, plus priority rankings. |
 | [**Action Plan (v2.1)**](./o_p_technology_action_plan.md) | Architecture blueprint (`op-core` MIT kernel + thin UI adapters), hardware specs, licensing boundaries, and 16-week roadmap. |
 | [**Validation Experiments**](./experiments/high_value_experiments.md) | Hypotheses, datasets, protocols, and quantitative pass/fail gates for `EXP-1` through `EXP-6`. |
+
+### Rust Workspace Crates, Deep Guides & Auto-Generated API Docs
+| Crate / Guide | Scope |
+| :--- | :--- |
+| [`op-core`](./crates/op-core/README.md) | Physical units (`mm`, `N`, `MPa`), `OpError`, `ScalarField`/`IntervalField`, `LinerSocketInterface`, `TriMesh`. |
+| [`op-rectify`](./crates/op-rectify/README.md) | Stage 1 Scan QA, mesh repair, `.oprecipe.json` rectification, synthetic limbs, shelling, optional `parry3d` `sdf`. |
+| [`op-lattice`](./crates/op-lattice/README.md) · [Guide](./docs/lattice_and_meshing_guide.md) | `fidget` implicit unit cells, multi-topology blending, hygiene skins, mating, and dual-target octree mesher. |
+| [`op-fem-core`](./crates/op-fem-core/README.md) · [`op-rve`](./crates/op-rve/README.md) · [`op-macro-fea`](./crates/op-macro-fea/README.md) · [FEA & RVE Guide](./docs/biomechanical_fea_and_rve_guide.md) | `F-bar`/`Q1 SRI` Neo-Hookean FEM, periodic voxel RVE + pre-baked TPU table, Winkler limb & field-driven liner optimizer. |
+| [`op-mfg`](./crates/op-mfg/README.md) · [MFG & DFM Guide](./docs/manufacturing_and_dfm_guide.md) | FFF DFM gatekeeper, open-drainage & ISO 10328 checks, dual-part `.3mf`, PDF dossiers, 4-axis carver CAM. |
+| [`op-ui`](./crates/op-ui/README.md) · [`op-core-wasm`](./crates/op-core-wasm/README.md) · [Workstation & WASM Guide](./docs/workstation_and_wasm_guide.md) | Dual-target `eframe`/`wgpu` 4-step clinician wizard + preserved `< 1.2 MB` Stage 1 WASM kernel. |
+| [**Auto-Generated API Reference (`docs/api/`)**](./docs/api/README.md) | `utoipa` OpenAPI 3.1 schemas for public Rust crates + zero-dependency OpenAPI 3.1 & module reference for Python. |
 
 ### Code & Verification
 * **Core Package:** [`src/op_core/`](./src/op_core/__init__.py) (`ui_server`, `cli`, `scan_qa`, `repair`, `metrology`, `recipe`, `rectify`, `shell`, `carver_cam`, `export_3mf`, `linter`, `gait_bridge`, `accel`, `mesh`, `math3d`, `synthetic`).

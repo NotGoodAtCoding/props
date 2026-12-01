@@ -65,6 +65,22 @@ class TestUIServer(unittest.TestCase):
             health = json.loads(opener.open(f"{base}/api/health").read().decode("utf-8"))
             self.assertEqual(health["status"], "ok")
 
+            spec = json.loads(opener.open(f"{base}/api/openapi.json").read().decode("utf-8"))
+            self.assertEqual(spec["openapi"], "3.1.0")
+            for route in (
+                "/api/health",
+                "/api/openapi.json",
+                "/api/sample",
+                "/api/upload",
+                "/api/rectify",
+                "/api/diff",
+                "/api/build",
+                "/api/download/{session_id}/{filename}",
+            ):
+                self.assertIn(route, spec["paths"])
+            for schema_name in ("OpRecipe", "ScanQAReport", "LintReport", "MeshPayload", "SessionInitResponse"):
+                self.assertIn(schema_name, spec["components"]["schemas"])
+
             # 2. Sample TT session (full limb) -> Custom Mods -> Rectify -> Diff -> Build -> Download
             sample = json.loads(opener.open(f"{base}/api/sample?device=tt").read().decode("utf-8"))
             sid = sample["session_id"]

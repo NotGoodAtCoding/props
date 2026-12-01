@@ -16,6 +16,7 @@ pub type Tri = [usize; 3];
 
 /// Edge topology summary for manifoldness and watertightness verification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EdgeTopology {
     pub boundary_edges: usize,
     pub non_manifold_edges: usize,
@@ -25,6 +26,7 @@ pub struct EdgeTopology {
 
 /// Cross-sectional Z-slice taut-tape measurement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SliceSummary {
     pub z_mm: f64,
     pub taut_circumference_mm: f64,
@@ -35,8 +37,10 @@ pub struct SliceSummary {
 
 /// Lightweight indexed triangle mesh (`mm`, right-handed Z-up) with geometric, topological, and `nalgebra` helpers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TriMesh {
     pub vertices: Vec<Vec3>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<Vec<usize>>))]
     pub faces: Vec<Tri>,
 }
 

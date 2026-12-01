@@ -29,42 +29,42 @@ impl OpCoreWasm {
 
     /// Returns the compiled kernel version string.
     pub fn version(&self) -> String {
-        crate::recipe::KERNEL_VERSION.to_string()
+        op_rectify::recipe::KERNEL_VERSION.to_string()
     }
 
     /// Loads a procedural clinical limb/foot sample (`"tt"`, `"tf"`, or `"afo"`).
     pub fn load_sample(&mut self, device: &str) -> Result<String, JsValue> {
         self.inner
             .load_sample(device)
-            .map_err(|e| JsValue::from_str(&e))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Loads uploaded binary or ASCII STL bytes and runs chairside Scan QA.
     pub fn upload_stl(&mut self, stl_bytes: &[u8]) -> Result<String, JsValue> {
         self.inner
             .upload_stl_bytes(stl_bytes)
-            .map_err(|e| JsValue::from_str(&e))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Evaluates an `.oprecipe.json` string and returns rectified mesh + radial deltas JSON.
     pub fn rectify(&mut self, recipe_json: &str) -> Result<String, JsValue> {
         self.inner
             .rectify(recipe_json)
-            .map_err(|e| JsValue::from_str(&e))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Computes structured revision diff JSON vs intake baseline.
     pub fn diff_recipe(&self, recipe_json: &str) -> Result<String, JsValue> {
         self.inner
             .diff_recipe(recipe_json)
-            .map_err(|e| JsValue::from_str(&e))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Compiles watertight shell, `.3mf`, CNC carver mold/G-code, safety lint, and PDF dossier.
     pub fn build(&mut self, recipe_json: &str, target: &str) -> Result<String, JsValue> {
         self.inner
             .build(recipe_json, target)
-            .map_err(|e| JsValue::from_str(&e))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Fetches a generated export artifact (`device_shell.stl`, `device_orcaslicer.3mf`, etc.).

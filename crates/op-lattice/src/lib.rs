@@ -1,0 +1,51 @@
+//! Dual-target implicit FFF-printable lattice engine for O&P modular liners and sockets.
+//!
+//! Coordinates are strictly in millimeters (`mm`, right-handed Z-up with `+Z` proximal/build axis).
+//! Native builds enable `fidget::jit` and `rayon` via the `native` feature; `--no-default-features`
+//! compiles cleanly for `wasm32-unknown-unknown` using `fidget::vm` single-threaded.
+
+pub mod blend;
+pub mod bridge;
+pub mod heuristic_field;
+pub mod hygiene_skin;
+pub mod mating;
+pub mod mesher;
+pub mod socket;
+pub mod unit_cells;
+
+pub use blend::{
+    invert_blended_stiffness_to_density, invert_target_stiffness_to_density, BlendLatticeSpec,
+    BlendedLatticeField, ConstantWeights, NormalizedWeightField, OrthotropicCellEstimate,
+    OrthotropicStiffnessLookup, SoftmaxWeightField, StiffnessTargetAxis, TabulatedStiffnessLookup,
+    TargetStiffnessDensityField, TopologyWeightField,
+};
+pub use bridge::{
+    classify_interval, smooth_max, smooth_min, AxialZSlab, CellClass, FidgetIntervalField,
+    IntervalDifference, IntervalIntersection, IntervalSmoothIntersection, IntervalSmoothUnion,
+    IntervalUnion, LatticeBridge, ShellRegion, UniformShellRegion,
+};
+pub use heuristic_field::{
+    ClampedRbfField, ClinicalDensityField, ClinicalHeuristicField, ClinicalLandmarks,
+    ClinicalTopologyWeights, HeuristicFieldConfig,
+};
+pub use hygiene_skin::{
+    verify_open_drainage, DrainagePort, DrainageReport, HygieneSkinConfig, HygieneSkinLiner,
+    HygieneSkinMode,
+};
+pub use mating::{
+    verify_liner_socket_clearance, ClearanceReport, DistalKeywayField, MatedEnvelope,
+    MatedLinerField, MatingFeatureConfig, RetentionBrimField,
+};
+pub use mesher::{
+    mesh_field, mesh_interval_field, BatchIntervalField, MesherConfig, MesherJob, MesherPhase,
+    MesherProgress, MesherStep, OwnedBatchAdapter, ScalarBatchAdapter,
+};
+pub use socket::{
+    generate_gyroid_aligned_vents, PyramidMountSpec, RigidSocketConfig, RigidSocketField, VentPort,
+    VentilationConfig,
+};
+pub use unit_cells::{
+    analyze_unit_cell_overhang, build_unit_cell_tree, calibrate_density_param,
+    eval_tree_grad_batch, eval_tree_interval, eval_tree_points, gyroid_tree, offset_diamond_tree,
+    re_entrant_auxetic_tree, OverhangReport, TopologyKind, UnitCellSpec, AUXETIC_Z_RATIO,
+};

@@ -1,0 +1,167 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "op-rve Orthotropic TPU Lookup Schema Registry",
+    "description": "Auto-generated OpenAPI 3.1 component schemas for pre-baked orthotropic TPU RVE homogenization curves and buckling-onset lookup tables (units: mm, MPa).",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "OrthotropicCellProps": {
+        "type": "object",
+        "description": "Pre-baked homogenized orthotropic mechanical properties for a `(topology, rel_density, filament)` query.",
+        "required": [
+          "e_axial",
+          "e_radial",
+          "nu_axial_radial",
+          "buckling_onset_strain"
+        ],
+        "properties": {
+          "buckling_onset_strain": {
+            "type": "number",
+            "format": "double",
+            "description": "First compressive buckling onset strain (or `max_strain` if stable up to `max_strain`)."
+          },
+          "e_axial": {
+            "type": "number",
+            "format": "double",
+            "description": "Effective axial (`+Z`) Young's modulus (`MPa`)."
+          },
+          "e_radial": {
+            "type": "number",
+            "format": "double",
+            "description": "Effective radial/transverse (`X/Y`) Young's modulus (`MPa`)."
+          },
+          "nu_axial_radial": {
+            "type": "number",
+            "format": "double",
+            "description": "Effective axial-to-radial Poisson's ratio (`nu_zx / nu_zy`, negative for Re-Entrant Auxetic)."
+          }
+        }
+      },
+      "RveCurve": {
+        "type": "object",
+        "description": "Homogenized property curve across sorted relative densities for one `(filament, topology)`.",
+        "required": [
+          "filament",
+          "topology",
+          "base_youngs_modulus_mpa",
+          "base_poissons_ratio",
+          "points"
+        ],
+        "properties": {
+          "base_poissons_ratio": {
+            "type": "number",
+            "format": "double"
+          },
+          "base_youngs_modulus_mpa": {
+            "type": "number",
+            "format": "double"
+          },
+          "filament": {
+            "$ref": "#/components/schemas/TpuFilament"
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RveSweepPoint"
+            }
+          },
+          "topology": {
+            "$ref": "#/components/schemas/RveTopology"
+          }
+        }
+      },
+      "RveSweepPoint": {
+        "type": "object",
+        "description": "Single homogenized sample point along a `(filament, topology)` density sweep curve.",
+        "required": [
+          "target_relative_density",
+          "measured_relative_density",
+          "props"
+        ],
+        "properties": {
+          "measured_relative_density": {
+            "type": "number",
+            "format": "double",
+            "description": "Actual active voxel volume fraction measured on the periodic RVE mesh."
+          },
+          "props": {
+            "$ref": "#/components/schemas/OrthotropicCellProps",
+            "description": "Homogenized orthotropic properties at this density."
+          },
+          "target_relative_density": {
+            "type": "number",
+            "format": "double",
+            "description": "Target nominal relative density passed to `UnitCellSpec` (`0.15..=0.60`)."
+          }
+        }
+      },
+      "RveTopology": {
+        "type": "string",
+        "description": "Unit cell lattice topologies covered by the pre-baked RVE lookup table.",
+        "enum": [
+          "Gyroid",
+          "OffsetDiamond",
+          "ReEntrantAuxetic"
+        ]
+      },
+      "RveTpuTable": {
+        "type": "object",
+        "description": "Pre-baked orthotropic TPU RVE lookup table covering `3 topologies x 2 filaments`.",
+        "required": [
+          "version",
+          "seed",
+          "linear_grid_dims",
+          "buckling_grid_dims",
+          "curves"
+        ],
+        "properties": {
+          "buckling_grid_dims": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "curves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RveCurve"
+            }
+          },
+          "linear_grid_dims": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "seed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "TpuFilament": {
+        "type": "string",
+        "description": "Supported compliant TPU filament profiles for O&P modular liners.",
+        "enum": [
+          "Tpu85A",
+          "Tpu95A"
+        ]
+      }
+    }
+  }
+}
