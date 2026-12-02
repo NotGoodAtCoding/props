@@ -22,11 +22,11 @@ use std::time::Instant;
 
 use nalgebra::{Matrix3, Point3, Vector3};
 use op_core::{validate_aabb, IntervalField, OpError, OpResult, RbfKernel, ScalarField};
-use op_fem_core::NeoHookeanMaterial;
+use op_fem_core::{NeoHookeanMaterial, PreparedNeoHookeanMesh, SparseLdlt};
 use serde::{Deserialize, Serialize};
 
 use crate::contact::{
-    build_contact_smooth_sdf, solve_liner_contact_with_smooth_sdf, ContactConfig,
+    build_contact_smooth_sdf, solve_liner_contact_with_prepared_mesh, ContactConfig,
     LinerContactSolution, SmoothSdfField,
 };
 use crate::extruded_mesh::ExtrudedLinerMesh;
@@ -649,45 +649,80 @@ pub fn solve_clinical_load_cases(
         Arc::clone(&socket_inner_sdf),
         &config.contact,
     )?;
+    let prepared = Arc::new(PreparedNeoHookeanMesh::new(
+        &liner.fem_mesh,
+        config.contact.formulation,
+    )?);
 
-    let stance = solve_stance_load_case_with_smooth_sdf(
-        liner,
-        materials,
-        winkler_base,
-        Arc::clone(&socket_inner_sdf),
-        Arc::clone(&smooth_sdf),
-        &config.stance,
-        &config.contact,
-        config.interpolation_radius_mm,
-    )?;
+    let (stance, volume_loss, volume_gain) = std::thread::scope(|scope| {
+        let loss_handle = scope.spawn(|| {
+            solve_volume_swing_load_case_with_smooth_sdf(
+                liner,
+                materials,
+                winkler_base,
+                Arc::clone(&socket_inner_sdf),
+                Arc::clone(&smooth_sdf),
+                Arc::clone(&prepared),
+                ClinicalLoadCaseKind::VolumeLossMinus5Pct,
+                config.volume_swing.shrinkage_fraction,
+                config.volume_swing.tension_ratio,
+                config.stance.pivot_z_mm,
+                &config.contact,
+                config.interpolation_radius_mm,
+            )
+        });
 
-    let volume_loss = solve_volume_swing_load_case_with_smooth_sdf(
-        liner,
-        materials,
-        winkler_base,
-        Arc::clone(&socket_inner_sdf),
-        Arc::clone(&smooth_sdf),
-        ClinicalLoadCaseKind::VolumeLossMinus5Pct,
-        config.volume_swing.shrinkage_fraction,
-        config.volume_swing.tension_ratio,
-        config.stance.pivot_z_mm,
-        &config.contact,
-        config.interpolation_radius_mm,
-    )?;
+        let gain_handle = scope.spawn(|| {
+            solve_volume_swing_load_case_with_smooth_sdf(
+                liner,
+                materials,
+                winkler_base,
+                Arc::clone(&socket_inner_sdf),
+                Arc::clone(&smooth_sdf),
+                Arc::clone(&prepared),
+                ClinicalLoadCaseKind::VolumeGainPlus5Pct,
+                config.volume_swing.swelling_fraction,
+                config.volume_swing.tension_ratio,
+                config.stance.pivot_z_mm,
+                &config.contact,
+                config.interpolation_radius_mm,
+            )
+        });
 
-    let volume_gain = solve_volume_swing_load_case_with_smooth_sdf(
-        liner,
-        materials,
-        winkler_base,
-        socket_inner_sdf,
-        smooth_sdf,
-        ClinicalLoadCaseKind::VolumeGainPlus5Pct,
-        config.volume_swing.swelling_fraction,
-        config.volume_swing.tension_ratio,
-        config.stance.pivot_z_mm,
-        &config.contact,
-        config.interpolation_radius_mm,
-    )?;
+        let stance_res = solve_stance_load_case_with_smooth_sdf(
+            liner,
+            materials,
+            winkler_base,
+            Arc::clone(&socket_inner_sdf),
+            Arc::clone(&smooth_sdf),
+            Arc::clone(&prepared),
+            &config.stance,
+            &config.contact,
+            config.interpolation_radius_mm,
+        );
+
+        let loss_res = loss_handle.join().unwrap_or_else(|_| {
+            Err(OpError::solver_did_not_converge(
+                "clinical_load_cases",
+                0,
+                f64::NAN,
+                "volume-loss load case worker panicked",
+            ))
+        });
+        let gain_res = gain_handle.join().unwrap_or_else(|_| {
+            Err(OpError::solver_did_not_converge(
+                "clinical_load_cases",
+                0,
+                f64::NAN,
+                "volume-gain load case worker panicked",
+            ))
+        });
+
+        (stance_res, loss_res, gain_res)
+    });
+    let stance = stance?;
+    let volume_loss = volume_loss?;
+    let volume_gain = volume_gain?;
 
     let contact_pressure_field = stance.pressure_field.clone();
 
@@ -744,12 +779,17 @@ pub fn solve_stance_load_case(
     interpolation_radius_mm: f64,
 ) -> OpResult<SingleLoadCaseResult> {
     let smooth_sdf = build_contact_smooth_sdf(liner, Arc::clone(&socket_inner_sdf), contact_cfg)?;
+    let prepared = Arc::new(PreparedNeoHookeanMesh::new(
+        &liner.fem_mesh,
+        contact_cfg.formulation,
+    )?);
     solve_stance_load_case_with_smooth_sdf(
         liner,
         materials,
         winkler_base,
         socket_inner_sdf,
         smooth_sdf,
+        prepared,
         stance_cfg,
         contact_cfg,
         interpolation_radius_mm,
@@ -763,6 +803,7 @@ fn solve_stance_load_case_with_smooth_sdf(
     winkler_base: &WinklerFoundation,
     socket_inner_sdf: Arc<dyn ScalarField>,
     smooth_sdf: Arc<dyn SmoothSdfField>,
+    prepared: Arc<PreparedNeoHookeanMesh>,
     stance_cfg: &StanceLoadConfig,
     contact_cfg: &ContactConfig,
     interpolation_radius_mm: f64,
@@ -794,6 +835,7 @@ fn solve_stance_load_case_with_smooth_sdf(
 
     let forces = vec![0.0_f64; liner.fem_mesh.num_dofs()];
     let mut best_sol: Option<(LinerContactSolution, Vec<f64>, Vector3<f64>, f64)> = None;
+    let mut ldlt_cache: Option<SparseLdlt> = None;
 
     let max_evals = 1 + stance_cfg.calibration_iterations;
     for iter in 0..max_evals {
@@ -809,8 +851,10 @@ fn solve_stance_load_case_with_smooth_sdf(
         }
 
         let init_u = best_sol.as_ref().map(|(s, _, _, _)| s.displacements.as_slice());
-        let sol = solve_liner_contact_with_smooth_sdf(
+        let sol = solve_liner_contact_with_prepared_mesh(
             liner,
+            Arc::clone(&prepared),
+            &mut ldlt_cache,
             materials,
             &winkler,
             Arc::clone(&socket_inner_sdf),
@@ -921,12 +965,17 @@ pub fn solve_volume_swing_load_case(
     interpolation_radius_mm: f64,
 ) -> OpResult<SingleLoadCaseResult> {
     let smooth_sdf = build_contact_smooth_sdf(liner, Arc::clone(&socket_inner_sdf), contact_cfg)?;
+    let prepared = Arc::new(PreparedNeoHookeanMesh::new(
+        &liner.fem_mesh,
+        contact_cfg.formulation,
+    )?);
     solve_volume_swing_load_case_with_smooth_sdf(
         liner,
         materials,
         winkler_base,
         socket_inner_sdf,
         smooth_sdf,
+        prepared,
         kind,
         radial_strain_fraction,
         tension_ratio,
@@ -943,6 +992,7 @@ fn solve_volume_swing_load_case_with_smooth_sdf(
     winkler_base: &WinklerFoundation,
     socket_inner_sdf: Arc<dyn ScalarField>,
     smooth_sdf: Arc<dyn SmoothSdfField>,
+    prepared: Arc<PreparedNeoHookeanMesh>,
     kind: ClinicalLoadCaseKind,
     radial_strain_fraction: f64,
     tension_ratio: f64,
@@ -984,8 +1034,11 @@ fn solve_volume_swing_load_case_with_smooth_sdf(
     }
 
     let forces = vec![0.0_f64; liner.fem_mesh.num_dofs()];
-    let sol = solve_liner_contact_with_smooth_sdf(
+    let mut ldlt_cache: Option<SparseLdlt> = None;
+    let sol = solve_liner_contact_with_prepared_mesh(
         liner,
+        prepared,
+        &mut ldlt_cache,
         materials,
         &winkler,
         socket_inner_sdf,

@@ -456,16 +456,33 @@ mod native_worker {
         }
 
         let socket_mesh = if let Some((sock_field, smin, smax)) = prep.socket_field {
+            let socket_voxel_mm = prep.mesher_cfg.voxel_size_mm.max(1.5);
+            let socket_cfg = MesherConfig::with_voxel_size(socket_voxel_mm)?;
             set_prog(
                 progress,
                 "Meshing Rigid Socket (JIT + Rayon)",
                 0.65,
-                &format!("Resolution {:.2} mm", prep.mesher_cfg.voxel_size_mm),
+                &format!("Resolution {:.2} mm", socket_cfg.voxel_size_mm),
             );
-            Some(mesh_field(&sock_field, smin, smax, prep.mesher_cfg)?)
+            Some(mesh_field(&sock_field, smin, smax, socket_cfg)?)
         } else {
             None
         };
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::InvalidGeometry("Meshing job cancelled".to_string()));
+        }
+
+        set_prog(
+            progress,
+            "Verifying Watertight Topology",
+            0.92,
+            "Auditing 2-manifold edge consistency off UI thread",
+        );
+        liner_mesh.ensure_watertight_manifold()?;
+        if let Some(ref sock) = socket_mesh {
+            sock.ensure_watertight_manifold()?;
+        }
 
         set_prog(progress, "Completed", 1.0, "Watertight meshes ready");
         Ok(LatticeJobOutput {

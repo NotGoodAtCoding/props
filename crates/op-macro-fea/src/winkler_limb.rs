@@ -406,6 +406,32 @@ impl WinklerFoundation {
         internal_forces: &mut [f64],
         mut triplets: Option<&mut Vec<Triplet<usize, usize, f64>>>,
     ) -> OpResult<()> {
+        let block_fn = triplets.as_deref_mut().map(|tris| {
+            move |node: usize, k_block: &Matrix3<f64>| {
+                let base = 3 * node;
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let val = k_block[(r, c)];
+                        if val != 0.0 {
+                            tris.push(Triplet::new(base + r, base + c, val));
+                        }
+                    }
+                }
+            }
+        });
+        self.accumulate_with_block_fn(displacements, load_factor, energy, internal_forces, block_fn)
+    }
+
+    /// Accumulates Winkler foundation potential energy (`N*mm`), internal forces (`N`), and
+    /// optional 3x3 nodal diagonal tangent blocks (`N/mm`) via `block_fn(node, block)`.
+    pub fn accumulate_with_block_fn<F: FnMut(usize, &Matrix3<f64>)>(
+        &self,
+        displacements: &[f64],
+        load_factor: f64,
+        energy: &mut f64,
+        internal_forces: &mut [f64],
+        mut block_fn: Option<F>,
+    ) -> OpResult<()> {
         if !load_factor.is_finite() {
             return Err(OpError::invalid_parameter(
                 "load_factor",
@@ -445,17 +471,10 @@ impl WinklerFoundation {
             internal_forces[base + 1] += f_w.y;
             internal_forces[base + 2] += f_w.z;
 
-            if let Some(ref mut tris) = triplets {
+            if let Some(ref mut emit) = block_fn {
                 let k_block =
                     (s.normal * s.normal.transpose()) * (k_n_eff - k_t) + Matrix3::identity() * k_t;
-                for r in 0..3 {
-                    for c in 0..3 {
-                        let val = k_block[(r, c)];
-                        if val != 0.0 {
-                            tris.push(Triplet::new(base + r, base + c, val));
-                        }
-                    }
-                }
+                emit(s.node, &k_block);
             }
         }
         Ok(())

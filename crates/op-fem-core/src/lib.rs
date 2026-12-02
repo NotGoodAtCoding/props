@@ -29,11 +29,13 @@ pub use neo_hookean::{
     assemble_neo_hookean, assemble_neo_hookean_per_element, evaluate_neo_hookean_energy_and_forces,
     evaluate_neo_hookean_energy_and_forces_per_element, recover_neo_hookean_element_states,
     NeoHookeanAssembly, NeoHookeanElementState, NeoHookeanMaterial, NeoHookeanPointState,
+    NeoHookeanScratch, PreparedNeoHookeanMesh,
 };
 pub use newton::{
     check_tangent_stability, solve_neo_hookean, solve_neo_hookean_per_element,
-    solve_newton_raphson, solve_newton_raphson_from, HyperelasticSolution, LoadStepReport,
-    NeoHookeanSystem, NewtonConfig, NonlinearEvaluation, NonlinearSystem,
+    solve_newton_raphson, solve_newton_raphson_from, solve_newton_raphson_with_cache,
+    HyperelasticSolution, LoadStepReport, NeoHookeanSystem, NewtonConfig, NonlinearEvaluation,
+    NonlinearSystem,
 };
 pub use solver::{
     condense_dirichlet_system, solve_linear_system_with_bcs, solve_spd_cholesky, CondensedSystem,
@@ -722,5 +724,147 @@ mod tests {
             abort_res,
             Err(OpError::SolverDidNotConverge { .. })
         ));
+    }
+
+    #[test]
+    fn sparse_ldlt_refactorize_matches_fresh_factorize_across_same_and_changed_patterns() {
+        let mesh = FemMesh::unit_cube_hex(2, 2, 2).unwrap();
+        let mat1 = IsotropicMaterial::new(10.0, 0.45).unwrap();
+        let mat2 = IsotropicMaterial::new(25.0, 0.30).unwrap();
+        let k1 = assemble_global_stiffness(&mesh, &mat1, ElementFormulation::FBarSri).unwrap();
+        let k2 = assemble_global_stiffness(&mesh, &mat2, ElementFormulation::FBarSri).unwrap();
+
+        let mut bcs = Vec::new();
+        for (nid, p) in mesh.nodes.iter().enumerate() {
+            if p.z.abs() <= 1e-9 {
+                bcs.extend(DirichletBc::fixed_node(nid));
+            }
+        }
+        let rhs0 = vec![0.0; mesh.num_dofs()];
+        let c1 = condense_dirichlet_system(&k1, &rhs0, &bcs).unwrap();
+        let c2 = condense_dirichlet_system(&k2, &rhs0, &bcs).unwrap();
+        let rhs: Vec<f64> = (0..c1.free_to_global.len())
+            .map(|i| ((i % 7) as f64) * 0.3 - 0.5)
+            .collect();
+
+        // Same sparsity pattern: refactorize + solve_with_scratch must match fresh factorize + solve.
+        let mut cached = SparseLdlt::factorize(&c1.k_ff).unwrap();
+        cached.refactorize(&c2.k_ff).unwrap();
+        let x_cached = cached.solve_with_scratch(&rhs).unwrap();
+
+        let fresh2 = SparseLdlt::factorize(&c2.k_ff).unwrap();
+        let x_fresh = fresh2.solve(&rhs).unwrap();
+
+        assert!((cached.min_pivot() - fresh2.min_pivot()).abs() < 1e-12);
+        assert_eq!(cached.has_negative_pivot(), fresh2.has_negative_pivot());
+        for (a, b) in x_cached.iter().zip(&x_fresh) {
+            assert!((a - b).abs() < 1e-12, "mismatch: {a} vs {b}");
+        }
+
+        // Different sparsity pattern + indefinite matrix: falls back to full factorize cleanly.
+        let indef = faer::sparse::SparseColMat::<usize, f64>::try_new_from_triplets(
+            2,
+            2,
+            &[
+                faer::sparse::Triplet::new(0, 0, 2.0),
+                faer::sparse::Triplet::new(1, 0, 1.0),
+                faer::sparse::Triplet::new(0, 1, 1.0),
+                faer::sparse::Triplet::new(1, 1, -3.0),
+            ],
+        )
+        .unwrap();
+        cached.refactorize(&indef).unwrap();
+        assert!(cached.has_negative_pivot());
+        let x_indef_cached = cached.solve_with_scratch(&[1.0, 2.0]).unwrap();
+        let fresh_indef = SparseLdlt::factorize(&indef).unwrap();
+        let x_indef_fresh = fresh_indef.solve(&[1.0, 2.0]).unwrap();
+        for (a, b) in x_indef_cached.iter().zip(&x_indef_fresh) {
+            assert!((a - b).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn prepared_neohookean_mesh_matches_reference_assembly() {
+        let mut meshes = vec![
+            FemMesh::unit_cube_tet6(2, 2, 2).unwrap(),
+            FemMesh::unit_cube_hex(2, 2, 2).unwrap(),
+        ];
+        // Distort interior nodes deterministically so element Jacobians and F vary spatially.
+        for m in &mut meshes {
+            for (nid, p) in m.nodes.iter_mut().enumerate() {
+                if p.x > 0.05 && p.x < 0.95 && p.y > 0.05 && p.y < 0.95 && p.z > 0.05 && p.z < 0.95
+                {
+                    p.x += 0.04 * ((nid as f64) * 1.3).sin();
+                    p.y += 0.04 * ((nid as f64) * 0.7).cos();
+                    p.z += 0.03 * ((nid as f64) * 2.1).sin();
+                }
+            }
+        }
+
+        for mesh in &meshes {
+            let n_elems = mesh.num_elements();
+            let mats: Vec<NeoHookeanMaterial> = (0..n_elems)
+                .map(|i| {
+                    NeoHookeanMaterial::new(1.5 + 0.2 * (i % 5) as f64, 0.35 + 0.03 * (i % 4) as f64)
+                        .unwrap()
+                })
+                .collect();
+            let u: Vec<f64> = (0..mesh.num_dofs())
+                .map(|d| 0.03 * ((d as f64) * 0.37).sin())
+                .collect();
+
+            for formulation in [
+                ElementFormulation::StandardFullIntegration,
+                ElementFormulation::FBarSri,
+            ] {
+                let ref_asm =
+                    assemble_neo_hookean_per_element(mesh, &mats, formulation, &u).unwrap();
+                let prepared = PreparedNeoHookeanMesh::new(mesh, formulation).unwrap();
+                let mut scratch = prepared.new_scratch();
+
+                let (e_nf, f_nf, min_j_nf) = prepared
+                    .evaluate_energy_and_forces(&mats, &u, &mut scratch)
+                    .unwrap();
+                let (e_p, f_p, min_j_p, vals) =
+                    prepared.assemble_values(&mats, &u, &mut scratch).unwrap();
+                let mat_p = prepared.build_tangent_mat(vals);
+
+                assert!((e_p - ref_asm.strain_energy).abs() < 1e-11);
+                assert!((e_nf - ref_asm.strain_energy).abs() < 1e-11);
+                assert!((min_j_p - ref_asm.min_jacobian).abs() < 1e-12);
+                assert!((min_j_nf - ref_asm.min_jacobian).abs() < 1e-12);
+                for (a, b) in f_p.iter().zip(&ref_asm.internal_forces) {
+                    assert!((a - b).abs() < 1e-11, "force mismatch {a} vs {b}");
+                }
+                for (a, b) in f_nf.iter().zip(&ref_asm.internal_forces) {
+                    assert!((a - b).abs() < 1e-11, "force_nf mismatch {a} vs {b}");
+                }
+
+                // Compare every entry (including zeros) against reference matrix via matvec on basis vectors.
+                let n_dofs = mesh.num_dofs();
+                assert_eq!(mat_p.nrows(), n_dofs);
+                assert_eq!(mat_p.ncols(), n_dofs);
+                let sym_ref = ref_asm.tangent.symbolic();
+                let sym_p = mat_p.symbolic();
+                for col in 0..n_dofs {
+                    let mut col_dense_ref = vec![0.0_f64; n_dofs];
+                    for (r, &v) in sym_ref.row_idx_of_col(col).zip(ref_asm.tangent.val_of_col(col).iter()) {
+                        col_dense_ref[r] += v;
+                    }
+                    let mut col_dense_p = vec![0.0_f64; n_dofs];
+                    for (r, &v) in sym_p.row_idx_of_col(col).zip(mat_p.val_of_col(col).iter()) {
+                        col_dense_p[r] += v;
+                    }
+                    for r in 0..n_dofs {
+                        assert!(
+                            (col_dense_p[r] - col_dense_ref[r]).abs() < 1e-10,
+                            "tangent ({r}, {col}) mismatch: {} vs {}",
+                            col_dense_p[r],
+                            col_dense_ref[r]
+                        );
+                    }
+                }
+            }
+        }
     }
 }
