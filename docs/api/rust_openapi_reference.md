@@ -1,4 +1,4 @@
-[Auto-Generated API Index](./README.md) | **Rust OpenAPI Reference (`utoipa`)** | [Python API Reference](./python_api_reference.md)
+[Auto-Generated API Index](./README.md) | **Rust OpenAPI Reference (`utoipa`)**
 
 ---
 

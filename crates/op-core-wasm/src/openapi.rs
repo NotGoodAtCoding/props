@@ -1,5 +1,5 @@
 //! Auto-generated OpenAPI 3.1 schema and endpoint specification for the Stage 1 O&P kernel
-//! (`op-core-wasm` / `OpCoreWasm` and compatible `ui_server.py` HTTP routes).
+//! (`op-core-wasm` / `OpCoreWasm` JS bridge & compatible REST payload schemas).
 
 use std::collections::BTreeMap;
 

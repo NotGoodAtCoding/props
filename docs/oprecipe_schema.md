@@ -11,7 +11,7 @@
 
 ## 1. Canonical Coordinate System
 
-All `.oprecipe.json` v0.1 coordinates assume the scan has passed through [`align_canonical_limb()`](../src/op_core/scan_qa.py):
+All `.oprecipe.json` v0.1 coordinates assume the scan has passed through [`align_canonical_limb()`](../crates/op-rectify/src/scan_qa.rs):
 * **Units:** Millimeters (`"units": "mm"` required).
 * **`+Z` axis:** Proximal (up toward knee/hip).
 * **`z = 0.0` (TT sockets):** Mid-Patellar Tendon (MPT) reference plane; distal limb extends into `-Z`.

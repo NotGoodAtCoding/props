@@ -1,6 +1,8 @@
 //! Stage 1 clinical O&P geometry kernel: scan QA, mesh repair, non-destructive rectification,
 //! procedural anatomical generators, and watertight socket/AFO shelling.
 
+pub mod gait_bridge;
+pub mod metrology;
 pub mod recipe;
 pub mod rectify;
 pub mod repair;
@@ -10,6 +12,11 @@ pub mod sdf;
 pub mod shell;
 pub mod synthetic;
 
+pub use gait_bridge::{
+    analyze_gait_mot, analyze_gait_mot_str, parse_opensim_mot, parse_opensim_mot_str,
+    GaitClinicalSummary, GaitTable,
+};
+pub use metrology::{compare_scans, horn_rigid_transform, icp_align_scans, ScanComparisonResult};
 pub use recipe::{default_recipe_for_device, diff_recipes, mesh_sha256_hex, OpRecipe};
 pub use rectify::{apply_afo_posture, apply_recipe, taubin_smooth_mesh, RectificationResult};
 pub use repair::{repair_scan_mesh, RepairReport};
@@ -24,13 +31,13 @@ pub use shell::{
     CarverPositiveResult, ShellBuildResult,
 };
 pub use synthetic::{
-    generate_foot_ankle_mesh, generate_transfemoral_limb, generate_transtibial_limb,
-    SyntheticLimbCase,
+    corrupt_scan, generate_foot_ankle_mesh, generate_transfemoral_limb, generate_transtibial_limb,
+    ScanCorruptionConfig, SyntheticLimbCase,
 };
 
 #[cfg(test)]
 mod tests {
-    use op_core::{math3d, OpError, TriMesh};
+    use op_core::{math3d, OpError, TriMesh, Vec3};
 
     use super::*;
 
@@ -425,5 +432,69 @@ mod tests {
             apply_recipe(&tt.mesh, &bad_smooth_rec),
             Err(OpError::InvalidRecipe(_))
         ));
+    }
+
+    #[test]
+    fn metrology_icp_recovers_rigid_motion_and_atrophy() {
+        let base = generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, true, false, 24, 32, 0)
+            .unwrap()
+            .mesh;
+        let axis = Vec3::new(1.0, 0.2, 0.0);
+        let origin = Vec3::default();
+        let moved = base.transformed(|v| {
+            let r = math3d::rodrigues_rotate(v, axis, 10.0_f64.to_radians(), origin);
+            Vec3::new(r.x + 5.0, r.y - 3.0, r.z + 8.0)
+        });
+        let icp = compare_scans(&base, &moved, true).unwrap();
+        assert!(icp.rmse_mm < 0.5, "ICP RMSE too high: {}", icp.rmse_mm);
+
+        let shrunk = base.transformed(|v| Vec3::new(v.x * 0.96, v.y * 0.96, v.z));
+        let atrophy = compare_scans(&base, &shrunk, true).unwrap();
+        assert!(
+            atrophy.volume_change_pct < -5.0,
+            "expected < -5% atrophy, got {}",
+            atrophy.volume_change_pct
+        );
+    }
+
+    #[test]
+    fn gait_bridge_parses_sample_mot_and_sizes_load() {
+        let mot = include_str!("../../../examples/sample_gait.mot");
+        let rep = analyze_gait_mot_str(mot, "left", 80.0).unwrap();
+        assert_eq!(rep.affected_side, "left");
+        assert_eq!(rep.sample_count, 9);
+        assert!(rep.knee_flexion_asymmetry_pct > 25.0);
+        assert!(rep.min_ankle_angle_affected_deg <= -14.0);
+        assert!(rep.recommended_iso10328_force_n > 3000.0);
+        assert!(!rep.recommendations.is_empty());
+
+        assert!(matches!(
+            analyze_gait_mot_str(mot, "center", 80.0),
+            Err(OpError::InvalidParameter { .. })
+        ));
+    }
+
+    #[test]
+    fn corrupt_scan_triggers_scan_qa_failures() {
+        let tt = generate_transtibial_limb(180.0, 54.0, 34.0, 35.0, true, false, 24, 32, 0)
+            .unwrap()
+            .mesh;
+        let bad = corrupt_scan(
+            &tt,
+            &ScanCorruptionConfig {
+                scale_factor: 1.03,
+                seam_step_mm: 3.0,
+                double_wall: true,
+                floaters: 2,
+                tear_hole: true,
+                seed: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, rep) = run_scan_qa(&bad, None, None).unwrap();
+        assert_eq!(rep.status, "FAIL");
+        assert!(rep.internal_tear_loops >= 1);
+        assert!(rep.double_wall_vertices > 15);
     }
 }

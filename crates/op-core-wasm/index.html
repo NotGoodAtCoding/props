@@ -1,181 +1,4 @@
-"""Local zero-dependency 3D WebGL browser UI and REST server for op-core (Phase 4)."""
-
-from __future__ import annotations
-
-import base64
-import json
-import re
-import tempfile
-import threading
-import uuid
-import webbrowser
-from dataclasses import asdict
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qs, urlparse
-
-from .carver_cam import generate_4axis_gcode_and_simulate
-from .export_3mf import export_3mf
-from .linter import export_fabrication_dossier, lint_device
-from .math3d import v_dot, v_sub
-from .mesh import TriMesh, read_stl, write_binary_stl
-from .openapi import build_openapi_spec
-from .recipe import OpRecipe, diff_recipes, mesh_sha256
-from .rectify import apply_recipe
-from .scan_qa import ScanQAReport, measure_circumferences, run_scan_qa
-from .shell import build_afo_shell, build_tf_socket_shell, build_tt_socket_shell, export_carver_positive
-from .synthetic import generate_foot_ankle_mesh, generate_transfemoral_limb, generate_transtibial_limb
-
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-
-
-def _mesh_payload(mesh: TriMesh, deltas: list[float] | None = None) -> dict[str, Any]:
-    """Serialize a TriMesh into flat vertex/normal/triangle arrays for WebGL."""
-    norms = mesh.vertex_normals()
-    bmin, bmax = mesh.bounds()
-    center = [
-        0.5 * (bmin[0] + bmax[0]),
-        0.5 * (bmin[1] + bmax[1]),
-        0.5 * (bmin[2] + bmax[2]),
-    ]
-    payload: dict[str, Any] = {
-        "vertices": [round(c, 3) for v in mesh.vertices for c in v],
-        "normals": [round(c, 4) for n in norms for c in n],
-        "indices": [idx for f in mesh.faces for idx in f],
-        "vertex_count": len(mesh.vertices),
-        "face_count": len(mesh.faces),
-        "center": [round(c, 3) for c in center],
-        "bounds": {"min": list(bmin), "max": list(bmax)},
-    }
-    if deltas is not None:
-        payload["deltas"] = [round(d, 3) for d in deltas]
-    return payload
-
-
-def _default_recipe_for_device(device: str, landmarks_xyz: dict[str, tuple[float, float, float]]) -> OpRecipe:
-    if device == "afo":
-        return OpRecipe(
-            device_type="afo",
-            side="left",
-            landmarks={k: {"xyz": list(v)} for k, v in landmarks_xyz.items() if "malleolus" in k},
-            operations=[
-                {"op": "afo_posture", "id": "neutralize", "dorsiflexion_deg": 12.0, "eversion_deg": 5.0, "heel_pitch_mm": 10.0},
-                {"op": "landmark_relief", "id": "med_mal", "landmark": "medial_malleolus", "offset_mm": 4.0, "radius_mm": 22.0},
-                {"op": "landmark_relief", "id": "lat_mal", "landmark": "lateral_malleolus", "offset_mm": 4.0, "radius_mm": 22.0},
-            ],
-            shell={"wall_distal_mm": 4.5, "wall_proximal_mm": 2.5, "trimline_fillet_mm": 10.0, "hardware": "afo_coaxial_joint"},
-        )
-    if device == "tf":
-        return OpRecipe(
-            device_type="transfemoral_socket",
-            side="left",
-            liner_thickness_mm=3.0,
-            alignment={"flexion_deg": 5.0, "adduction_deg": 8.0, "mpt_offset_mm": [0.0, 0.0]},
-            landmarks={
-                "ischial_shelf": {"xyz": list(landmarks_xyz.get("ischial_shelf", landmarks_xyz.get("popliteal", (0.0, -58.0, 10.0))))},
-                "scarpas_triangle": {"xyz": list(landmarks_xyz.get("scarpas_triangle", landmarks_xyz.get("mpt", (0.0, 56.0, -10.0))))},
-                "trochanter": {"xyz": list(landmarks_xyz.get("trochanter", landmarks_xyz.get("fibular_head", (58.0, 0.0, -15.0))))},
-            },
-            operations=[
-                {"op": "global_compression", "id": "glob", "z_range_mm": [-260.0, 48.0], "percent": -4.0, "transition_mm": 18.0},
-                {"op": "landmark_relief", "id": "scarpa", "landmark": "scarpas_triangle", "offset_mm": -5.0, "radius_mm": 28.0},
-                {"op": "landmark_relief", "id": "troch", "landmark": "trochanter", "offset_mm": 4.0, "radius_mm": 26.0},
-            ],
-            shell={
-                "wall_distal_mm": 5.5,
-                "wall_proximal_mm": 3.0,
-                "trimline_fillet_mm": 12.0,
-                "proximal_trim_z_mm": 45.0,
-                "trimline": {
-                    "preset": "tf_ischial",
-                    "anterior_z_mm": 32.0,
-                    "posterior_z_mm": 18.0,
-                    "medial_z_mm": 10.0,
-                    "lateral_z_mm": 50.0,
-                    "points": [],
-                },
-                "hardware": "pyramid_50_8_m6_captive",
-            },
-        )
-    return OpRecipe(
-        device_type="transtibial_socket",
-        side="left",
-        liner_thickness_mm=3.0,
-        landmarks={
-            "pt_bar": {"xyz": list(landmarks_xyz.get("mpt", (0.0, 54.0, 0.0)))},
-            "fibular_head": {"xyz": list(landmarks_xyz.get("fibular_head", (52.0, 0.0, -25.0)))},
-            "tibial_crest": {"xyz": list(landmarks_xyz.get("tibial_crest", (0.0, 46.0, -75.0)))},
-            "popliteal": {"xyz": list(landmarks_xyz.get("popliteal", (0.0, -54.0, -5.0)))},
-        },
-        operations=[
-            {"op": "global_compression", "id": "glob", "z_range_mm": [-220.0, 42.0], "percent": -3.0, "transition_mm": 20.0},
-            {"op": "zoned_compression", "id": "distal_zone", "z_range_mm": [-220.0, -100.0], "percent": 0.0, "transition_mm": 20.0},
-            {"op": "landmark_relief", "id": "pt", "landmark": "pt_bar", "offset_mm": -6.0, "radius_mm": 20.0},
-            {"op": "landmark_relief", "id": "fib", "landmark": "fibular_head", "offset_mm": 4.0, "radius_mm": 24.0},
-            {"op": "landmark_relief", "id": "crest", "landmark": "tibial_crest", "offset_mm": 3.0, "radius_mm": 22.0},
-            {"op": "landmark_relief", "id": "pop", "landmark": "popliteal", "offset_mm": -4.0, "radius_mm": 24.0},
-        ],
-        shell={
-            "wall_distal_mm": 4.5,
-            "wall_proximal_mm": 2.5,
-            "trimline_fillet_mm": 10.0,
-            "proximal_trim_z_mm": 38.0,
-            "trimline": {
-                "preset": "ptb",
-                "anterior_z_mm": 30.0,
-                "posterior_z_mm": 0.0,
-                "medial_z_mm": 24.0,
-                "lateral_z_mm": 24.0,
-                "points": [],
-            },
-            "hardware": "pyramid_50_8_m6_captive",
-        },
-    )
-
-
-class _SessionRecord:
-    def __init__(self, canonical_mesh: TriMesh, qa_report: ScanQAReport, recipe: OpRecipe) -> None:
-        self.canonical_mesh = canonical_mesh
-        self.qa_report = qa_report
-        self.baseline_recipe = OpRecipe.from_dict(recipe.to_dict())
-        self.recipe = recipe
-        self.tmp_dir = tempfile.TemporaryDirectory(prefix="op_ui_")
-
-    @property
-    def out_path(self) -> Path:
-        return Path(self.tmp_dir.name)
-
-    def close(self) -> None:
-        self.tmp_dir.cleanup()
-
-
-class SessionStore:
-    """Thread-safe session cache keeping canonical meshes and exported artifacts per browser tab."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._sessions: dict[str, _SessionRecord] = {}
-
-    def create(self, canonical_mesh: TriMesh, qa_report: ScanQAReport, recipe: OpRecipe) -> str:
-        sid = uuid.uuid4().hex[:16]
-        with self._lock:
-            self._sessions[sid] = _SessionRecord(canonical_mesh, qa_report, recipe)
-        return sid
-
-    def get(self, sid: str) -> _SessionRecord | None:
-        with self._lock:
-            return self._sessions.get(sid)
-
-    def close_all(self) -> None:
-        with self._lock:
-            for rec in self._sessions.values():
-                rec.close()
-            self._sessions.clear()
-
-
-_HTML_PAGE = r"""<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -309,7 +132,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <header>
   <div>
     <h1>op-core 3D Clinical Workstation</h1>
-    <div class="sub">Zero-dependency local browser UI · .oprecipe.json v0.1</div>
+    <div class="sub">100% Client-Side Rust + WebAssembly + WebGL1 · .oprecipe.json v0.1</div>
   </div>
   <div class="steps">
     <button class="step-btn active" data-step="1">1. Scan QA</button>
@@ -631,15 +454,34 @@ document.querySelectorAll('.step-btn').forEach(btn => {
   });
 });
 
+let wasmKernel = null;
+const _activeBlobUrls = [];
+
+async function initWasmKernel() {
+  if (wasmKernel) return wasmKernel;
+  const mod = await import('./pkg/op_core_wasm.js');
+  await mod.default();
+  wasmKernel = new mod.OpCoreWasm();
+  return wasmKernel;
+}
+
 async function apiJson(url, payload) {
-  const res = await fetch(url, {
-    method: payload ? 'POST' : 'GET',
-    headers: payload ? { 'Content-Type': 'application/json' } : {},
-    body: payload ? JSON.stringify(payload) : undefined
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Request failed');
-  return data;
+  const kernel = await initWasmKernel();
+  if (url.startsWith('/api/sample')) {
+    const q = new URLSearchParams(url.split('?')[1] || '');
+    const dev = q.get('device') || 'tt';
+    return JSON.parse(kernel.load_sample(dev));
+  }
+  if (url === '/api/rectify') {
+    return JSON.parse(kernel.rectify(JSON.stringify(payload.recipe)));
+  }
+  if (url === '/api/diff') {
+    return JSON.parse(kernel.diff_recipe(JSON.stringify(payload.recipe)));
+  }
+  if (url === '/api/build') {
+    return JSON.parse(kernel.build(JSON.stringify(payload.recipe), payload.target || 'orcaslicer'));
+  }
+  throw new Error('Unsupported WASM route: ' + url);
 }
 
 async function loadSample(device) {
@@ -649,11 +491,9 @@ async function loadSample(device) {
 
 async function uploadSTL(file) {
   if (!file) return;
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  const data = await apiJson('/api/upload', { filename: file.name, stl_base64: btoa(bin) });
+  const kernel = await initWasmKernel();
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const data = JSON.parse(kernel.upload_stl(bytes));
   hydrateSession(data);
 }
 
@@ -1069,13 +909,18 @@ async function runBuild() {
 
 function renderDownloads() {
   const el = document.getElementById('downloadList');
-  if (!state.downloads) {
+  while (_activeBlobUrls.length) URL.revokeObjectURL(_activeBlobUrls.pop());
+  if (!state.downloads || !wasmKernel) {
     el.textContent = 'Run Step 4 ("Compile Shell, .3MF & Carver") first.';
     return;
   }
-  el.innerHTML = Object.entries(state.downloads).map(([label, url]) =>
-    `<a class="dl-link" href="${url}" download>${label}</a>`
-  ).join('');
+  el.innerHTML = Object.entries(state.downloads).map(([label, fname]) => {
+    const bytes = wasmKernel.get_artifact_bytes(fname);
+    if (!bytes) return '';
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    _activeBlobUrls.push(url);
+    return `<a class="dl-link" href="${url}" download="${fname}">${label}</a>`;
+  }).join('');
 }
 
 // --- WebGL1 Minimal Renderer + Moller-Trumbore Landmark Ray Picker ---
@@ -1800,307 +1645,10 @@ canvas.addEventListener('wheel', e => {
 window.addEventListener('resize', drawScene);
 
 initGL();
-loadSample('tt');
+initWasmKernel().then(() => loadSample('tt')).catch(err => {
+  const qaEl = document.getElementById('qaSummary');
+  if (qaEl) qaEl.textContent = 'WASM init error: ' + err;
+});
 </script>
 </body>
 </html>
-"""
-
-
-def _make_handler(store: SessionStore) -> type[BaseHTTPRequestHandler]:
-    class OpUIHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            return  # Suppress noisy stdout access logs during automated runs
-
-        def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
-
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            if parsed.path == "/":
-                body = _HTML_PAGE.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if parsed.path == "/api/health":
-                self._send_json({"status": "ok", "version": "0.1.0"})
-                return
-
-            if parsed.path == "/api/openapi.json":
-                self._send_json(build_openapi_spec())
-                return
-
-            if parsed.path == "/api/sample":
-                qs = parse_qs(parsed.query)
-                dev = qs.get("device", ["tt"])[0]
-                if dev == "afo":
-                    case = generate_foot_ankle_mesh(plantarflexion_deg=12.0, inversion_deg=5.0)
-                    aligned = case.mesh
-                    qa_rep = ScanQAReport(
-                        status="PASS",
-                        floater_components_removed=0,
-                        proximal_cuff_loops=1,
-                        internal_tear_loops=0,
-                        double_wall_vertices=0,
-                        seam_step_score_mm=0.0,
-                        detected_scale_ratio=None,
-                        slices=measure_circumferences(aligned, anchor_z_mm=220.0, step_mm=20.0, max_depth_mm=140.0),
-                    )
-                    recipe = _default_recipe_for_device("afo", case.landmark_coords)
-                elif dev == "tf":
-                    case = generate_transfemoral_limb(open_cuff=False, seed=7)
-                    aligned, qa_rep = run_scan_qa(
-                        case.mesh,
-                        mpt_point=case.landmark_coords["mpt"],
-                        distal_point=case.landmark_coords["distal_end"],
-                    )
-                    aligned_landmarks = (
-                        {k: aligned.vertices[idx] for k, idx in case.landmarks.items()}
-                        if len(aligned.vertices) == len(case.mesh.vertices)
-                        else case.landmark_coords
-                    )
-                    recipe = _default_recipe_for_device("tf", aligned_landmarks)
-                else:
-                    case = generate_transtibial_limb(open_cuff=False, include_knee_thigh=True, seed=0)
-                    aligned, qa_rep = run_scan_qa(
-                        case.mesh,
-                        mpt_point=case.landmark_coords["mpt"],
-                        distal_point=case.landmark_coords["distal_end"],
-                    )
-                    aligned_landmarks = (
-                        {k: aligned.vertices[idx] for k, idx in case.landmarks.items()}
-                        if len(aligned.vertices) == len(case.mesh.vertices)
-                        else case.landmark_coords
-                    )
-                    recipe = _default_recipe_for_device("tt", aligned_landmarks)
-                recipe.scan_sha256 = mesh_sha256(aligned)
-                sid = store.create(aligned, qa_rep, recipe)
-                self._send_json({
-                    "session_id": sid,
-                    "mesh": _mesh_payload(aligned),
-                    "qa": asdict(qa_rep),
-                    "recipe": recipe.to_dict(),
-                })
-                return
-
-            if parsed.path.startswith("/api/download/"):
-                parts = parsed.path.split("/")
-                if len(parts) != 5:
-                    self._send_json({"error": "Invalid download path"}, HTTPStatus.NOT_FOUND)
-                    return
-                _, _, _, sid, fname = parts
-                if not _SAFE_NAME_RE.match(fname):
-                    self._send_json({"error": "Unsafe filename"}, HTTPStatus.BAD_REQUEST)
-                    return
-                rec = store.get(sid)
-                if rec is None:
-                    self._send_json({"error": "Unknown session"}, HTTPStatus.NOT_FOUND)
-                    return
-                fpath = rec.out_path / fname
-                if not fpath.exists():
-                    self._send_json({"error": "File not found"}, HTTPStatus.NOT_FOUND)
-                    return
-                blob = fpath.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                self.send_header("Content-Length", str(len(blob)))
-                self.end_headers()
-                self.wfile.write(blob)
-                return
-
-            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
-
-        def do_POST(self) -> None:  # noqa: N802
-            try:
-                body = self._read_json()
-            except Exception as exc:  # pragma: no cover - malformed JSON guard
-                self._send_json({"error": f"Invalid JSON: {exc}"}, HTTPStatus.BAD_REQUEST)
-                return
-
-            if self.path == "/api/upload":
-                try:
-                    raw_bytes = base64.b64decode(body["stl_base64"])
-                    with tempfile.TemporaryDirectory() as tmp:
-                        stl_p = Path(tmp) / "upload.stl"
-                        stl_p.write_bytes(raw_bytes)
-                        raw_mesh = read_stl(stl_p)
-                    aligned, qa_rep = run_scan_qa(raw_mesh)
-                    recipe = _default_recipe_for_device("tt", {})
-                    recipe.scan_sha256 = mesh_sha256(aligned)
-                    sid = store.create(aligned, qa_rep, recipe)
-                    self._send_json({
-                        "session_id": sid,
-                        "mesh": _mesh_payload(aligned),
-                        "qa": asdict(qa_rep),
-                        "recipe": recipe.to_dict(),
-                    })
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-
-            if self.path == "/api/rectify":
-                rec = store.get(body.get("session_id", ""))
-                if rec is None:
-                    self._send_json({"error": "Unknown session_id"}, HTTPStatus.NOT_FOUND)
-                    return
-                try:
-                    recipe = OpRecipe.from_dict(body["recipe"])
-                    rec.recipe = recipe
-                    res = apply_recipe(rec.canonical_mesh, recipe)
-                    # Compute radial delta relative to M_0 for heatmap
-                    if len(res.rectified_mesh.vertices) == len(rec.canonical_mesh.vertices):
-                        norms = rec.canonical_mesh.vertex_normals()
-                        deltas = [
-                            v_dot(v_sub(res.rectified_mesh.vertices[i], rec.canonical_mesh.vertices[i]), norms[i])
-                            for i in range(len(norms))
-                        ]
-                    else:
-                        deltas = res.relief_field_mm
-                    self._send_json({"rectified": _mesh_payload(res.rectified_mesh, deltas=deltas)})
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-
-            if self.path == "/api/diff":
-                rec = store.get(body.get("session_id", ""))
-                if rec is None:
-                    self._send_json({"error": "Unknown session_id"}, HTTPStatus.NOT_FOUND)
-                    return
-                try:
-                    cur = OpRecipe.from_dict(body["recipe"])
-                    self._send_json({"diff": diff_recipes(rec.baseline_recipe, cur)})
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-
-            if self.path == "/api/build":
-                rec = store.get(body.get("session_id", ""))
-                if rec is None:
-                    self._send_json({"error": "Unknown session_id"}, HTTPStatus.NOT_FOUND)
-                    return
-                try:
-                    recipe = OpRecipe.from_dict(body["recipe"])
-                    target = body.get("target", "orcaslicer")
-                    rec.recipe = recipe
-                    res = apply_recipe(rec.canonical_mesh, recipe)
-                    out = rec.out_path
-                    write_binary_stl(res.rectified_mesh, out / "rectified_positive.stl")
-                    recipe.save(out / "recipe.oprecipe.json")
-
-                    if recipe.device_type == "afo":
-                        sh = build_afo_shell(
-                            res.rectified_mesh,
-                            wall_neck_mm=float(recipe.shell.get("wall_distal_mm", 4.5)),
-                            wall_calf_mm=float(recipe.shell.get("wall_proximal_mm", 2.5)),
-                            trimline_fillet_mm=float(recipe.shell.get("trimline_fillet_mm", 10.0)),
-                        )
-                    elif recipe.device_type == "transfemoral_socket":
-                        trim_z = float(recipe.shell.get("proximal_trim_z_mm", 45.0))
-                        trimline = recipe.shell.get("trimline")
-                        sh = build_tf_socket_shell(
-                            res.rectified_mesh,
-                            wall_distal_mm=float(recipe.shell.get("wall_distal_mm", 5.5)),
-                            wall_proximal_mm=float(recipe.shell.get("wall_proximal_mm", 3.0)),
-                            flexion_deg=float(recipe.alignment.get("flexion_deg", 5.0)),
-                            adduction_deg=float(recipe.alignment.get("adduction_deg", 8.0)),
-                            proximal_trim_z_mm=trim_z,
-                            trimline=trimline,
-                        )
-                    else:
-                        trim_z = float(recipe.shell.get("proximal_trim_z_mm", 38.0))
-                        trimline = recipe.shell.get("trimline")
-                        sh = build_tt_socket_shell(
-                            res.rectified_mesh,
-                            wall_distal_mm=float(recipe.shell.get("wall_distal_mm", 4.5)),
-                            wall_proximal_mm=float(recipe.shell.get("wall_proximal_mm", 2.5)),
-                            flexion_deg=float(recipe.alignment.get("flexion_deg", 5.0)),
-                            adduction_deg=float(recipe.alignment.get("adduction_deg", 5.0)),
-                            proximal_trim_z_mm=trim_z,
-                            trimline=trimline,
-                        )
-
-                    write_binary_stl(sh.shell_mesh, out / "device_shell.stl")
-                    threemf_name = f"device_{target}.3mf"
-                    export_3mf(sh.shell_mesh, sh.modifier_mesh, out / threemf_name, target=target)
-                    downloads = {
-                        "Shell STL (device_shell.stl)": f"/api/download/{body['session_id']}/device_shell.stl",
-                        f"Slicer 3MF ({threemf_name})": f"/api/download/{body['session_id']}/{threemf_name}",
-                        "Rectified Positive STL": f"/api/download/{body['session_id']}/rectified_positive.stl",
-                        "Recipe (.oprecipe.json)": f"/api/download/{body['session_id']}/recipe.oprecipe.json",
-                    }
-                    if recipe.device_type != "afo":
-                        carver = export_carver_positive(
-                            res.rectified_mesh,
-                            proximal_trim_z_mm=trim_z,
-                            trimline=trimline,
-                        )
-                        write_binary_stl(carver.positive_mesh, out / "carver_positive.stl")
-                        generate_4axis_gcode_and_simulate(
-                            carver.positive_mesh,
-                            output_path=out / "carver_4axis.gcode",
-                        )
-                        downloads["Carver Positive STL"] = f"/api/download/{body['session_id']}/carver_positive.stl"
-                        downloads["Carver 4-Axis G-Code (.gcode)"] = f"/api/download/{body['session_id']}/carver_4axis.gcode"
-
-                    lt = lint_device(
-                        sh.shell_mesh,
-                        measured_wall_override_mm=float(recipe.shell.get("wall_proximal_mm", 2.5)),
-                    )
-                    export_fabrication_dossier(recipe, rec.qa_report, lt, out)
-                    downloads["Dossier PDF (device_dossier.pdf)"] = f"/api/download/{body['session_id']}/device_dossier.pdf"
-                    downloads["Dossier Markdown"] = f"/api/download/{body['session_id']}/device_dossier.md"
-                    downloads["Dossier JSON"] = f"/api/download/{body['session_id']}/device_dossier.json"
-
-                    self._send_json({
-                        "rectified": _mesh_payload(res.rectified_mesh),
-                        "shell": _mesh_payload(sh.shell_mesh),
-                        "lint": asdict(lt),
-                        "hardware_metrics": sh.hardware_metrics,
-                        "downloads": downloads,
-                    })
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-
-            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
-
-    return OpUIHandler
-
-
-def create_server(host: str = "127.0.0.1", port: int = 8765) -> tuple[ThreadingHTTPServer, SessionStore]:
-    """Create a configured local HTTP server and SessionStore for the 3D browser UI."""
-    store = SessionStore()
-    server = ThreadingHTTPServer((host, port), _make_handler(store))
-    return server, store
-
-
-def serve_ui(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
-    """Run the 3D clinician browser UI server until Ctrl-C."""
-    server, store = create_server(host=host, port=port)
-    actual_port = server.server_address[1]
-    url = f"http://{host}:{actual_port}/"
-    print(f"op-core 3D Browser UI running at {url} (Ctrl-C to stop)")
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        store.close_all()
