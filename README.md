@@ -2,14 +2,14 @@
 
 ---
 
-# `props` (`op-core`) — Pure-Rust Open-Source O&P Digital CAD/CAM Suite
+# `props` (`op-core`) — O&P Digital CAD/CAM Suite
 
-**`props`** is an MIT / Apache-2.0 dual-licensed pure-Rust computational geometry, biomechanical FEA, and CAD/CAM workspace built to remove proprietary lock-in and destructive mesh editing from **Orthotics & Prosthetics (O&P)** digital workflows.
+**`props`** is an MIT / Apache-2.0 dual-licensed computational geometry, biomechanical FEA, and CAD/CAM workspace built to remove proprietary lock-in and destructive mesh editing from **Orthotics & Prosthetics (O&P)** digital workflows.
 
 ### Who This Is For & What It Solves
-* **Practicing Clinicians (CPOs):** Catch bad mobile scans chairside in seconds (`op-cli qa` or the `op-ui` wizard), verify `20 mm` landmark-anchored circumferences against tape measurements, and record unambiguous check-socket revisions in portable `.oprecipe.json` files.
-* **O&P Technicians & Central Labs:** Apply non-destructive socket/AFO rectifications without topology drift, run FFF DFM checks and dual-part `.3mf` export (`TPU 85A` lattice liner + rigid `PETG` socket) *or* CNC foam-carver molds (`export_carver_positive`), and auto-generate custom-device traceability dossiers (PDF/MD/JSON).
-* **Biomedical / CAD Engineers:** Run deterministic biomechanical macro-FEA contact solves (`op-macro-fea`), periodic RVE homogenization (`op-rve`), and interval-pruned implicit TPMS lattice meshing (`op-lattice`) natively or in WebAssembly without native C++/VTK/OpenVDB runtime friction.
+* **Practicing Clinicians (CPOs):** Catch bad mobile scans chairside in seconds (`op-cli qa` or the `op-ui` wizard), verify landmark-anchored circumferences against tape measurements, and record check-socket revisions in portable `.oprecipe.json` files.
+* **O&P Technicians & Central Labs:** Apply non-destructive socket/AFO rectifications without topology drift, run Fused Filament Fabrication (FFF) Design for Manufacturing (DFM) checks and dual-part `.3mf` export (`TPU 85A` lattice liner + rigid `PETG` socket) *or* CNC foam-carver molds (`export_carver_positive`), and auto-generate custom-device traceability dossiers (PDF/MD/JSON).
+* **Biomedical / CAD Engineers:** Run deterministic biomechanical macro-FEA (Finite Element Analysis) contact solves (`op-macro-fea`), periodic Representative Volume Element (RVE) homogenization (`op-rve`), and interval-pruned implicit TPMS lattice meshing (`op-lattice`) natively or in WebAssembly without native C++/VTK/OpenVDB runtime friction.
 
 ---
 
@@ -88,4 +88,4 @@ See [**Getting Started (CLI & Workstation)**](./docs/getting_started.md) and [**
 * **OpenLimb Dataset Normalizer:** `cargo run -p op-rectify --release --example normalize_openlimb -- --help`
 * **Gait Example:** `cargo run -p op-cli --release -- gait examples/sample_gait.mot`
 * **Stage 1 WASM Tests & Bundle:** `cargo test -p op-core-wasm && python3 scripts/build_wasm_bundle.py`
-* **License:** [`LICENSE`](./LICENSE) (`MIT OR Apache-2.0` across workspace crates).
+* **License:** [`LICENSE`](./LICENSE) (`MIT OR Apache-2.0`).

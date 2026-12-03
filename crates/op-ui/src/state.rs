@@ -393,6 +393,7 @@ impl FeaOptimizationSummary {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct FeaJobInput {
+    pub device_kind: DeviceKind,
     pub limb_mesh: TriMesh,
     pub coupled_sdfs: CoupledSdfs,
     pub landmarks: ClinicalLandmarks,
@@ -407,6 +408,7 @@ pub struct FeaJobInput {
 /// Complete inputs extracted from [`ClinicianState`] for launching a native or WASM lattice job.
 #[derive(Debug, Clone)]
 pub struct LatticeJobInput {
+    pub device_kind: DeviceKind,
     pub coupled_sdfs: CoupledSdfs,
     pub landmarks: ClinicalLandmarks,
     pub landmarks_inferred: bool,
@@ -612,7 +614,13 @@ impl ClinicianState {
         };
 
         rec.scan_sha256 = mesh_sha256_hex(&aligned);
-        rec.liner_thickness_mm = self.params.liner_thickness_mm;
+        // Keep recipe.liner_thickness_mm = 0.0 for AFO so apply_recipe does not shrink the thin
+        // forefoot/toe box inward; the TPU AFO liner wraps outward via build_coupled_liner_socket_sdfs.
+        rec.liner_thickness_mm = if device == DeviceKind::Afo {
+            0.0
+        } else {
+            self.params.liner_thickness_mm
+        };
 
         self.params.device_kind = device;
         self.project_name = format!("sample_{}", device.sample_key());
@@ -638,7 +646,13 @@ impl ClinicianState {
         let (aligned, qa_rep) = run_scan_qa(&raw, None, None)?;
         let mut rec = default_recipe_for_device(self.params.device_kind.recipe_key(), &BTreeMap::new());
         rec.scan_sha256 = mesh_sha256_hex(&aligned);
-        rec.liner_thickness_mm = self.params.liner_thickness_mm;
+        // Keep recipe.liner_thickness_mm = 0.0 for AFO so apply_recipe does not shrink the thin
+        // forefoot/toe box inward; the TPU AFO liner wraps outward via build_coupled_liner_socket_sdfs.
+        rec.liner_thickness_mm = if self.params.device_kind == DeviceKind::Afo {
+            0.0
+        } else {
+            self.params.liner_thickness_mm
+        };
 
         let clean_name = project_name
             .trim()
@@ -677,7 +691,12 @@ impl ClinicianState {
             .recipe
             .as_mut()
             .ok_or_else(|| OpError::InvalidRecipe("No recipe loaded".to_string()))?;
-        recipe.liner_thickness_mm = self.params.liner_thickness_mm;
+        recipe.liner_thickness_mm =
+            if self.params.device_kind == DeviceKind::Afo || recipe.device_type == "afo" {
+                0.0
+            } else {
+                self.params.liner_thickness_mm
+            };
         recipe.validate()?;
 
         let result = apply_recipe(canonical, recipe)?;
@@ -699,12 +718,21 @@ impl ClinicianState {
         Ok(())
     }
 
-    /// Resolves clinical landmarks for heuristic pressure/density synthesis, falling back
-    /// deterministically to bounding-box anatomical coordinates when raw STLs lack landmarks.
+    /// Resolves clinical landmarks for heuristic pressure/density synthesis, mapping post-rectification
+    /// AFO anatomical landmarks cleanly and falling back deterministically to bounding-box coordinates
+    /// when raw STLs lack landmarks.
     pub fn resolve_clinical_landmarks(&self) -> OpResult<(ClinicalLandmarks, bool)> {
-        if let Ok(lms) = ClinicalLandmarks::from_map(&self.landmarks) {
-            return Ok((lms, false));
+        let is_afo = self.params.device_kind == DeviceKind::Afo
+            || self.recipe.as_ref().is_some_and(|r| r.device_type == "afo")
+            || (self.landmarks.contains_key("medial_malleolus")
+                && self.landmarks.contains_key("lateral_malleolus"));
+
+        if !is_afo {
+            if let Ok(lms) = ClinicalLandmarks::from_map(&self.landmarks) {
+                return Ok((lms, false));
+            }
         }
+
         let mesh = self
             .rectification
             .as_ref()
@@ -719,6 +747,96 @@ impl ClinicianState {
         let span_x = (bmax.x - bmin.x).max(20.0);
         let span_y = (bmax.y - bmin.y).max(20.0);
         let span_z = (bmax.z - bmin.z).max(40.0);
+
+        if is_afo {
+            let resolve_pt = |key: &str| -> Option<Point3<f64>> {
+                if let Some(ref rect) = self.rectification {
+                    if let Some(&idx) = rect.resolved_landmarks.get(key) {
+                        if let Some(&v) = rect.rectified_mesh.vertices.get(idx) {
+                            if v.is_finite() {
+                                return Some(v.to_point3());
+                            }
+                        }
+                    }
+                }
+                self.landmarks
+                    .get(key)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.to_point3())
+            };
+
+            let med_mal = resolve_pt("medial_malleolus");
+            let lat_mal = resolve_pt("lateral_malleolus");
+            let heel = resolve_pt("heel");
+            let met_head = resolve_pt("metatarsal_head");
+            let calf = resolve_pt("proximal_calf");
+            let inferred =
+                med_mal.is_none() || lat_mal.is_none() || heel.is_none() || calf.is_none();
+
+            let tibial_crest = med_mal.unwrap_or_else(|| {
+                Point3::new(
+                    bmin.x + 0.16 * span_x,
+                    bmin.y + 0.25 * span_y,
+                    bmin.z + 0.28 * span_z,
+                )
+            });
+            let fibular_head = lat_mal.unwrap_or_else(|| {
+                Point3::new(
+                    bmax.x - 0.16 * span_x,
+                    bmin.y + 0.20 * span_y,
+                    bmin.z + 0.23 * span_z,
+                )
+            });
+            let calf_belly = calf
+                .unwrap_or_else(|| Point3::new(cx, bmin.y + 0.10 * span_y, bmin.z + 0.78 * span_z));
+            let heel_pt =
+                heel.unwrap_or_else(|| Point3::new(cx, bmin.y + 0.10 * span_y, bmin.z + 18.0));
+            let met_pt =
+                met_head.unwrap_or_else(|| Point3::new(cx, bmax.y - 0.22 * span_y, bmin.z + 4.0));
+            let popliteal =
+                Point3::new(calf_belly.x, calf_belly.y, 0.5 * (calf_belly.z + heel_pt.z));
+
+            let mut shin_y = f64::NEG_INFINITY;
+            let mut shin_x_sum = 0.0;
+            let mut shin_cnt = 0usize;
+            for &v in &mesh.vertices {
+                if v.z >= calf_belly.z - 25.0 && v.z <= calf_belly.z + 25.0 && v.y > shin_y - 4.0
+                {
+                    if v.y > shin_y {
+                        shin_y = v.y;
+                        shin_x_sum = v.x;
+                        shin_cnt = 1;
+                    } else {
+                        shin_x_sum += v.x;
+                        shin_cnt += 1;
+                    }
+                }
+            }
+            let patellar_tendon_bar = if shin_cnt > 0 && shin_y.is_finite() {
+                Point3::new(shin_x_sum / shin_cnt as f64, shin_y, calf_belly.z)
+            } else {
+                Point3::new(calf_belly.x, 30.0, calf_belly.z)
+            };
+
+            let mut best_sole = mesh.vertices[0];
+            for &v in &mesh.vertices[1..] {
+                if v.z < best_sole.z {
+                    best_sole = v;
+                }
+            }
+
+            let landmarks = ClinicalLandmarks {
+                tibial_crest,
+                fibular_head,
+                patellar_tendon_bar,
+                calf_belly,
+                popliteal: Some(popliteal),
+                distal_end: Some(best_sole.to_point3()),
+                patella: Some(met_pt),
+            };
+            landmarks.validate()?;
+            return Ok((landmarks, inferred));
+        }
 
         let landmarks = ClinicalLandmarks {
             tibial_crest: Point3::new(cx, bmax.y - 0.12 * span_y, bmin.z + 0.45 * span_z),
@@ -753,14 +871,20 @@ impl ClinicianState {
             .distal_end
             .map(|p| p.z)
             .unwrap_or(bmin.z);
-        let z_min_mm = (distal_z - self.params.liner_thickness_mm - 4.0).max(bmin.z - 12.0);
-        let z_max_mm = bmax.z.min(
-            landmarks
-                .patellar_tendon_bar
-                .z
-                .max(bmin.z + 0.75 * (bmax.z - bmin.z))
-                + 15.0,
-        );
+        let z_min_mm = distal_z.min(bmin.z) - self.params.liner_thickness_mm - 4.0;
+        let z_max_mm = if self.params.device_kind == DeviceKind::Afo {
+            (landmarks.patellar_tendon_bar.z + 15.0)
+                .min(bmax.z - 22.0)
+                .max(z_min_mm + 40.0)
+        } else {
+            bmax.z.min(
+                landmarks
+                    .patellar_tendon_bar
+                    .z
+                    .max(bmin.z + 0.75 * (bmax.z - bmin.z))
+                    + 15.0,
+            )
+        };
         if z_max_mm <= z_min_mm + 10.0 {
             return Err(OpError::InvalidGeometry(format!(
                 "Invalid axial liner slab [{z_min_mm:.2}, {z_max_mm:.2}] mm"
@@ -768,6 +892,7 @@ impl ClinicianState {
         }
 
         Ok(LatticeJobInput {
+            device_kind: self.params.device_kind,
             coupled_sdfs: coupled,
             landmarks,
             landmarks_inferred,
@@ -796,6 +921,12 @@ impl ClinicianState {
     pub fn build_fea_job_input(&self) -> OpResult<FeaJobInput> {
         self.can_go_to(WizardStep::LinerAndLattice)?;
         self.params.validate()?;
+        if self.params.device_kind == DeviceKind::Afo {
+            return Err(OpError::invalid_parameter(
+                "device_kind",
+                "Full 3D socket Macro-FEA supports Transtibial (TT) and Transfemoral (TF) prosthetic limbs; AFO liners use anatomical malleolar/metatarsal heuristic pressure fields.",
+            ));
+        }
         let limb_mesh = self
             .rectification
             .as_ref()
@@ -810,6 +941,7 @@ impl ClinicianState {
         let (landmarks, _) = self.resolve_clinical_landmarks()?;
         let blend_spec = self.params.to_blend_spec()?;
         Ok(FeaJobInput {
+            device_kind: self.params.device_kind,
             limb_mesh,
             coupled_sdfs: coupled,
             landmarks,
@@ -1228,5 +1360,154 @@ mod tests {
             assert_eq!(p_scalars.len(), rect_mesh.vertices.len());
             assert!(p_scalars.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         }
+    }
+
+    #[test]
+    fn verify_afo_native_and_preview_dfm_metrics() {
+        let mut failures: Vec<String> = Vec::new();
+        // 1 & 2. Native 0.5 mm SoftSkin (with rigid shell) and WashableOpenCell (liner only)
+        for (skin_mode, include_socket) in [
+            (LinerSkinOption::SoftSkin, true),
+            (LinerSkinOption::WashableOpenCell, false),
+        ] {
+            let mut state = ClinicianState::new();
+            state.params.liner_skin_mode = skin_mode;
+            state.params.include_rigid_socket = include_socket;
+            state.load_sample(DeviceKind::Afo).unwrap();
+            state.apply_rectification().unwrap();
+            state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+            let input = state.build_lattice_job_input().unwrap();
+            let mut runner = crate::jobs::JobRunner::Idle;
+            runner.start(input).unwrap();
+            let out = loop {
+                match runner.poll() {
+                    crate::jobs::JobPoll::Running(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    crate::jobs::JobPoll::Done(o) => break o,
+                    crate::jobs::JobPoll::Failed(e) => {
+                        panic!("native AFO ({skin_mode:?}) failed: {e}")
+                    }
+                    crate::jobs::JobPoll::Idle => panic!("runner became idle unexpectedly"),
+                }
+            };
+            let lcomps = out.liner_mesh.connected_components();
+            let lneg = lcomps
+                .iter()
+                .filter(|c| out.liner_mesh.submesh_from_vertices(c).signed_volume() < 0.0)
+                .count();
+            println!(
+                "[AFO NATIVE {:?} sock={}] time={:.2}s | liner: verts={} tris={} vol={:.1} comps={} (pos={}, neg={})",
+                skin_mode,
+                include_socket,
+                out.elapsed_ms / 1000.0,
+                out.liner_mesh.vertices.len(),
+                out.liner_mesh.faces.len(),
+                out.liner_mesh.signed_volume(),
+                lcomps.len(),
+                lcomps.len() - lneg,
+                lneg,
+            );
+            if let Some(ref sock) = out.socket_mesh {
+                let scomps = sock.connected_components();
+                let sneg = scomps
+                    .iter()
+                    .filter(|c| sock.submesh_from_vertices(c).signed_volume() < 0.0)
+                    .count();
+                println!(
+                    "  [AFO SHELL] verts={} tris={} vol={:.1} comps={} (pos={}, neg={})",
+                    sock.vertices.len(),
+                    sock.faces.len(),
+                    sock.signed_volume(),
+                    scomps.len(),
+                    scomps.len() - sneg,
+                    sneg,
+                );
+                let mut sock_cfg = FffDfmConfig::for_rigid_socket(state.params.nozzle_mm);
+                sock_cfg.drainage_voxel_mm = fit_drainage_voxel_mm(sock, sock_cfg.drainage_voxel_mm);
+                let sock_dfm = validate_fff_part(sock, &sock_cfg);
+                println!("  [AFO SHELL DFM ALONE] {:?}", sock_dfm.as_ref().map(|d| (d.passed, d.overhang_area_fraction, d.min_wall_thickness_mm, d.min_distal_wall_mm, d.trapped_void_voxels)));
+                if let Err(ref e) = sock_dfm {
+                    failures.push(format!("shell DFM ({skin_mode:?}): {e}"));
+                }
+            }
+            if out.elapsed_ms >= 30_000.0 {
+                failures.push(format!("native meshing time ({skin_mode:?}) exceeded 30s: {:.2}s", out.elapsed_ms / 1000.0));
+            }
+            state
+                .set_verified_generated_meshes(out.liner_mesh, out.socket_mesh)
+                .unwrap();
+            state.go_to_step(WizardStep::ExportToSlicer).unwrap();
+            let dfm_res = state.run_dfm_and_prepare_export();
+            println!(
+                "  [AFO DFM RESULT] ok={} err={:?} liner_dfm={:?} socket_dfm={:?}",
+                dfm_res.is_ok(),
+                dfm_res.as_ref().err(),
+                state.liner_dfm.as_ref().map(|d| (
+                    d.passed,
+                    d.connected_components,
+                    d.overhang_area_fraction,
+                    d.min_wall_thickness_mm,
+                    d.thin_wall_area_fraction,
+                    d.trapped_void_voxels,
+                )),
+                state.socket_dfm.as_ref().map(|d| (
+                    d.passed,
+                    d.connected_components,
+                    d.overhang_area_fraction,
+                    d.min_wall_thickness_mm,
+                    d.min_distal_wall_mm,
+                    d.trapped_void_voxels,
+                )),
+            );
+            if let Err(e) = dfm_res {
+                failures.push(format!("run_dfm_and_prepare_export ({skin_mode:?}): {e}"));
+            }
+        }
+
+        // 3. WASM time-sliced preview (2.0 mm) with rigid shell enabled
+        {
+            let mut state = ClinicianState::new();
+            state.params.liner_skin_mode = LinerSkinOption::SoftSkin;
+            state.params.include_rigid_socket = true;
+            state.load_sample(DeviceKind::Afo).unwrap();
+            state.apply_rectification().unwrap();
+            state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+            let input = state.build_lattice_job_input().unwrap();
+            let mut runner = crate::jobs::JobRunner::Idle;
+            runner.start_time_sliced(&input, true).unwrap();
+            let mut frames = 0usize;
+            let out = loop {
+                frames += 1;
+                match runner.poll() {
+                    crate::jobs::JobPoll::Running(_) => {}
+                    crate::jobs::JobPoll::Done(o) => break o,
+                    crate::jobs::JobPoll::Failed(e) => panic!("AFO preview failed: {e}"),
+                    crate::jobs::JobPoll::Idle => panic!("runner became idle unexpectedly"),
+                }
+                assert!(frames < 50_000);
+            };
+            let lcomps = out.liner_mesh.connected_components();
+            let scomps = out.socket_mesh.as_ref().unwrap().connected_components();
+            println!(
+                "[AFO PREVIEW 2.0mm] frames={} time={:.2}s | liner tris={} vol={:.1} comps={} | shell tris={} vol={:.1} comps={}",
+                frames,
+                out.elapsed_ms / 1000.0,
+                out.liner_mesh.faces.len(),
+                out.liner_mesh.signed_volume(),
+                lcomps.len(),
+                out.socket_mesh.as_ref().unwrap().faces.len(),
+                out.socket_mesh.as_ref().unwrap().signed_volume(),
+                scomps.len(),
+            );
+            out.liner_mesh.ensure_watertight_manifold().unwrap();
+            out.socket_mesh.as_ref().unwrap().ensure_watertight_manifold().unwrap();
+            assert!(out.liner_mesh.signed_volume() > 0.0);
+            assert!(out.socket_mesh.as_ref().unwrap().signed_volume() > 0.0);
+        }
+
+        assert!(failures.is_empty(), "AFO DFM failures: {failures:?}");
     }
 }

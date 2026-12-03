@@ -673,15 +673,24 @@ impl OpUiApp {
                 .step_by(0.05),
         );
 
+        let is_afo = self.state.params.device_kind == DeviceKind::Afo;
+        let socket_label = if is_afo {
+            "Synthesize Coupled Rigid AFO Outer Shell"
+        } else {
+            "Synthesize Coupled Rigid Outer Socket"
+        };
+        let wall_label = if is_afo {
+            "Rigid AFO Shell Wall (mm)"
+        } else {
+            "Rigid Socket Wall (mm)"
+        };
+
         ui.add_space(4.0);
-        ui.checkbox(
-            &mut self.state.params.include_rigid_socket,
-            "Synthesize Coupled Rigid Outer Socket",
-        );
+        ui.checkbox(&mut self.state.params.include_rigid_socket, socket_label);
         if self.state.params.include_rigid_socket {
             ui.add(
                 egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
-                    .text("Rigid Socket Wall (mm)")
+                    .text(wall_label)
                     .step_by(0.25),
             );
         }
@@ -741,7 +750,10 @@ impl OpUiApp {
         ui.label(RichText::new("Biomechanical FEA Optimization").strong());
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !self.fea_jobs.is_running() {
+            if self.state.params.device_kind == DeviceKind::Afo {
+                ui.add_enabled(false, egui::Button::new("Run Full Biomechanical FEA"));
+                ui.small("3D socket Macro-FEA applies to TT/TF prosthetic limbs; AFO uses anatomical malleolar/metatarsal pressure fields.");
+            } else if !self.fea_jobs.is_running() {
                 let can_run_fea = !self.jobs.is_running();
                 if ui
                     .add_enabled(can_run_fea, egui::Button::new("Run Full Biomechanical FEA"))
@@ -836,7 +848,16 @@ impl OpUiApp {
 
         ui.add_space(8.0);
         if !self.jobs.is_running() {
-            if ui.button("Generate Liner & Socket").clicked() {
+            let gen_label = if self.state.params.device_kind == DeviceKind::Afo {
+                if self.state.params.include_rigid_socket {
+                    "Generate AFO Liner & Shell"
+                } else {
+                    "Generate AFO Liner"
+                }
+            } else {
+                "Generate Liner & Socket"
+            };
+            if ui.button(gen_label).clicked() {
                 match self.state.build_lattice_job_input() {
                     Ok(input) => {
                         if let Err(err) = self.jobs.start(input) {

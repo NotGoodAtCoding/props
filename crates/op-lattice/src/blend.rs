@@ -477,13 +477,12 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
         if points.is_empty() {
             return Ok(Vec::new());
         }
-        let g_vals = self.gyroid_base.eval_batch(points)?;
-        let d_vals = self.diamond_base.eval_batch(points)?;
-        let aux_cell = self.spec.cell_sizes_mm[2];
+        let mut rhos = Vec::with_capacity(points.len());
+        let mut weights = Vec::with_capacity(points.len());
+        let mut need_g = false;
+        let mut need_d = false;
 
-        let mut out = Vec::with_capacity(points.len());
-        for i in 0..points.len() {
-            let p = points[i];
+        for (i, &p) in points.iter().enumerate() {
             let rho = self.density.eval(p);
             if !rho.is_finite()
                 || !(UnitCellSpec::MIN_RELATIVE_DENSITY..=UnitCellSpec::MAX_RELATIVE_DENSITY)
@@ -495,13 +494,51 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
                 ));
             }
             let w = self.weights.eval_weights(p);
-            let t_g = calibrate_density_param(TopologyKind::Gyroid, rho)?;
-            let t_d = calibrate_density_param(TopologyKind::OffsetDiamond, rho)?;
-            let r_a = calibrate_density_param(TopologyKind::ReEntrantAuxetic, rho)? * aux_cell;
+            if w[0] > 0.0 {
+                need_g = true;
+            }
+            if w[1] > 0.0 {
+                need_d = true;
+            }
+            rhos.push(rho);
+            weights.push(w);
+        }
 
-            let f_g = g_vals[i] - t_g / self.gyroid_grad_norm;
-            let f_d = d_vals[i] + t_d / self.diamond_grad_norm;
-            let f_a = eval_auxetic_at_radius(p, aux_cell, r_a);
+        let g_vals = if need_g {
+            self.gyroid_base.eval_batch(points)?
+        } else {
+            Vec::new()
+        };
+        let d_vals = if need_d {
+            self.diamond_base.eval_batch(points)?
+        } else {
+            Vec::new()
+        };
+        let aux_cell = self.spec.cell_sizes_mm[2];
+
+        let mut out = Vec::with_capacity(points.len());
+        for i in 0..points.len() {
+            let p = points[i];
+            let rho = rhos[i];
+            let w = weights[i];
+            let f_g = if w[0] > 0.0 {
+                let t_g = calibrate_density_param(TopologyKind::Gyroid, rho)?;
+                g_vals[i] - t_g / self.gyroid_grad_norm
+            } else {
+                0.0
+            };
+            let f_d = if w[1] > 0.0 {
+                let t_d = calibrate_density_param(TopologyKind::OffsetDiamond, rho)?;
+                d_vals[i] + t_d / self.diamond_grad_norm
+            } else {
+                0.0
+            };
+            let f_a = if w[2] > 0.0 {
+                let r_a = calibrate_density_param(TopologyKind::ReEntrantAuxetic, rho)? * aux_cell;
+                eval_auxetic_at_radius(p, aux_cell, r_a)
+            } else {
+                0.0
+            };
 
             let val = combine_sdf_values(w, [f_g, f_d, f_a], self.spec.transition_reinforcement_mm);
             if !val.is_finite() {

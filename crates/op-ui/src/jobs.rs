@@ -4,22 +4,87 @@
 use std::sync::Arc;
 
 use nalgebra::Point3;
-use op_core::{IntervalField, OpError, OpResult, TriMesh};
+use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField, TriMesh};
 use op_lattice::{
-    BlendedLatticeField, ClinicalHeuristicField, HygieneSkinConfig, HygieneSkinLiner,
-    MatedLinerField, MatingFeatureConfig, MesherConfig, MesherJob, MesherStep,
-    RigidSocketConfig, RigidSocketField, TopologyWeightField,
+    AfoLinerConfig, AfoLinerField, AfoRigidShellConfig, AfoRigidShellField, AfoTrimConfig,
+    BlendedLatticeField, ClinicalHeuristicField, ConstantWeights, HygieneSkinConfig,
+    HygieneSkinLiner, MatedLinerField, MatingFeatureConfig, MesherConfig, MesherJob, MesherStep,
+    RigidSocketConfig, RigidSocketField, TopologyKind, TopologyWeightField,
 };
 use op_rectify::SdfGrid;
 use web_time::Instant;
 
-use crate::state::{LatticeJobInput, LinerSkinOption};
+use crate::state::{DeviceKind, LatticeJobInput, LinerSkinOption};
 
-type LinerGridField = MatedLinerField<
-    Arc<SdfGrid>,
-    BlendedLatticeField<Arc<dyn TopologyWeightField>, Arc<dyn IntervalField>>,
->;
-type SocketGridField = RigidSocketField<Arc<SdfGrid>>;
+type BlendedField = BlendedLatticeField<Arc<dyn TopologyWeightField>, Arc<dyn IntervalField>>;
+
+enum LinerJobField {
+    Prosthetic(MatedLinerField<Arc<SdfGrid>, BlendedField>),
+    Afo(AfoLinerField<Arc<SdfGrid>, BlendedField>),
+}
+
+impl ScalarField for LinerJobField {
+    #[inline]
+    fn eval(&self, p: Point3<f64>) -> f64 {
+        match self {
+            Self::Prosthetic(f) => f.eval(p),
+            Self::Afo(f) => f.eval(p),
+        }
+    }
+}
+
+impl IntervalField for LinerJobField {
+    #[inline]
+    fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
+        match self {
+            Self::Prosthetic(f) => f.eval_interval(min, max),
+            Self::Afo(f) => f.eval_interval(min, max),
+        }
+    }
+}
+
+impl op_lattice::BatchIntervalField for LinerJobField {
+    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
+        match self {
+            Self::Prosthetic(f) => f.eval_batch_into(points, out),
+            Self::Afo(f) => f.eval_batch_into(points, out),
+        }
+    }
+}
+
+enum SocketJobField {
+    Prosthetic(RigidSocketField<Arc<SdfGrid>>),
+    Afo(AfoRigidShellField<Arc<SdfGrid>>),
+}
+
+impl ScalarField for SocketJobField {
+    #[inline]
+    fn eval(&self, p: Point3<f64>) -> f64 {
+        match self {
+            Self::Prosthetic(f) => f.eval(p),
+            Self::Afo(f) => f.eval(p),
+        }
+    }
+}
+
+impl IntervalField for SocketJobField {
+    #[inline]
+    fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
+        match self {
+            Self::Prosthetic(f) => f.eval_interval(min, max),
+            Self::Afo(f) => f.eval_interval(min, max),
+        }
+    }
+}
+
+impl op_lattice::BatchIntervalField for SocketJobField {
+    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
+        match self {
+            Self::Prosthetic(f) => f.eval_batch_into(points, out),
+            Self::Afo(f) => f.eval_batch_into(points, out),
+        }
+    }
+}
 
 /// Progress snapshot emitted by both native worker threads and WASM time-sliced jobs.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,8 +115,8 @@ pub enum JobPoll {
 struct PreparedFields {
     bounds_min: Point3<f64>,
     bounds_max: Point3<f64>,
-    liner_field: LinerGridField,
-    socket_field: Option<(SocketGridField, Point3<f64>, Point3<f64>)>,
+    liner_field: LinerJobField,
+    socket_field: Option<(SocketJobField, Point3<f64>, Point3<f64>)>,
     mesher_cfg: MesherConfig,
     frame_budget_ms: f64,
     cells_per_slice: usize,
@@ -71,25 +136,138 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
     let bounds_min = Point3::new(bmin.x - pad_xy, bmin.y - pad_xy, input.z_min_mm);
     let bounds_max = Point3::new(bmax.x + pad_xy, bmax.y + pad_xy, input.z_max_mm);
 
-    // Sample SdfGrid strictly over the active slab + socket margin (avoids wasted BVH queries).
-    let grid_pad_xy = if input.include_rigid_socket {
-        pad_xy + input.socket_wall_mm + 8.0
-    } else {
-        pad_xy + 4.0
-    };
-    let grid_min = Point3::new(bmin.x - grid_pad_xy, bmin.y - grid_pad_xy, input.z_min_mm - 8.0);
-    let grid_max = Point3::new(bmax.x + grid_pad_xy, bmax.y + grid_pad_xy, input.z_max_mm + 6.0);
-    let limb_grid = Arc::new(SdfGrid::from_field(
-        &*input.coupled_sdfs.limb_sdf,
-        grid_min,
-        grid_max,
-        input.advanced.sdf_grid_pitch_mm,
-    )?);
+    if input.device_kind == DeviceKind::Afo {
+        let mut trim_cfg = AfoTrimConfig::from_foot_bounds(
+            bmin,
+            bmax,
+            input.liner_thickness_mm,
+            input.z_max_mm,
+        )?;
+        trim_cfg.z_min_mm = input.z_min_mm;
+        trim_cfg.validate()?;
 
-    let distal_apex = input
-        .landmarks
-        .distal_end
-        .unwrap_or_else(|| Point3::new(0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y), bmin.z));
+        let shell_extra =
+            input.coupled_sdfs.interface.nominal_radial_clearance_mm + input.socket_wall_mm + 2.0;
+        let afo_bounds_min = Point3::new(bmin.x - pad_xy, bmin.y - pad_xy, trim_cfg.z_min_mm);
+        let afo_bounds_max = Point3::new(
+            bmax.x + pad_xy,
+            trim_cfg.footplate_max_y_mm + 2.0,
+            input.z_max_mm,
+        );
+        validate_aabb(afo_bounds_min, afo_bounds_max)?;
+
+        let grid_pad_xy = if input.include_rigid_socket {
+            pad_xy + input.socket_wall_mm + 8.0
+        } else {
+            pad_xy + 4.0
+        };
+        let grid_min = Point3::new(
+            bmin.x - grid_pad_xy,
+            bmin.y - grid_pad_xy,
+            trim_cfg.z_min_mm - shell_extra - 4.0,
+        );
+        let grid_max = Point3::new(
+            bmax.x + grid_pad_xy,
+            trim_cfg.footplate_max_y_mm + shell_extra + 4.0,
+            input.z_max_mm + 4.0,
+        );
+        let limb_grid = Arc::new(SdfGrid::from_field(
+            &*input.coupled_sdfs.limb_sdf,
+            grid_min,
+            grid_max,
+            input.advanced.sdf_grid_pitch_mm,
+        )?);
+
+        // Density-graded sheet Gyroid TPMS eliminates multi-topology interference pockets and keeps
+        // channels bi-continuous and freely draining across curved posterior-leaf AFO trimlines.
+        let heuristic = ClinicalHeuristicField::new(
+            input.landmarks.clone(),
+            input.heuristic_config.clone(),
+        )?;
+        let mut afo_spec = input.heuristic_config.blend_spec;
+        afo_spec.min_relative_density = input.heuristic_config.min_relative_density;
+        afo_spec.max_relative_density = input.heuristic_config.max_relative_density;
+        let gyroid_weights: Arc<dyn TopologyWeightField> =
+            Arc::new(ConstantWeights::pure(TopologyKind::Gyroid));
+        let afo_density: Arc<dyn IntervalField> = Arc::new(heuristic.density_field().clone());
+        let afo_lattice = BlendedLatticeField::new(afo_spec, gyroid_weights, afo_density)?;
+
+        let max_skin = (0.42 * (input.liner_thickness_mm - 0.6)).max(0.4);
+        let base_skin = if is_preview {
+            (1.2_f64).max(0.75 * voxel_mm).min(max_skin)
+        } else {
+            (1.2_f64).min(max_skin)
+        };
+        let core_gap = (input.liner_thickness_mm - 2.0 * base_skin).max(0.0);
+        let skin_fillet_mm = 1.15_f64.min(0.5 * core_gap);
+
+        let afo_cfg = match input.skin_mode {
+            LinerSkinOption::SoftSkin => AfoLinerConfig::new(
+                input.liner_thickness_mm,
+                base_skin,
+                base_skin,
+                skin_fillet_mm,
+                trim_cfg,
+            )?
+            .with_internal_flush_flutes(12.0, 1.0)?,
+            LinerSkinOption::WashableOpenCell => {
+                let center_x = 0.5 * (bmin.x + bmax.x);
+                let pitch = 10.0;
+                let half_w = 1.5;
+                let max_interior = 0.62 * 0.5 * (bmax.x - bmin.x);
+                let n = (max_interior / pitch).floor().max(1.0);
+                let half_span = n * pitch + half_w + 0.25;
+                AfoLinerConfig::new(
+                    input.liner_thickness_mm,
+                    base_skin,
+                    base_skin,
+                    skin_fillet_mm,
+                    trim_cfg,
+                )?
+                .with_internal_flush_flutes(12.0, 1.0)?
+                .with_outer_sagittal_wash_channels(center_x, half_span, pitch, half_w)?
+            }
+        };
+        let liner_field =
+            LinerJobField::Afo(AfoLinerField::new(Arc::clone(&limb_grid), afo_lattice, afo_cfg)?);
+
+        let socket_field = if input.include_rigid_socket {
+            let shell_cfg = AfoRigidShellConfig::new(
+                input.liner_thickness_mm,
+                input.coupled_sdfs.interface.nominal_radial_clearance_mm,
+                input.socket_wall_mm,
+                &trim_cfg,
+            )?;
+            let socket_pad = input.liner_thickness_mm
+                + input.coupled_sdfs.interface.nominal_radial_clearance_mm
+                + input.socket_wall_mm
+                + 6.0;
+            let sock_min = Point3::new(
+                bmin.x - socket_pad,
+                bmin.y - socket_pad,
+                shell_cfg.trim.z_min_mm - 2.0,
+            );
+            let sock_max = Point3::new(
+                bmax.x + socket_pad,
+                shell_cfg.trim.footplate_max_y_mm + 2.0,
+                input.z_max_mm + 2.0,
+            );
+            let field = SocketJobField::Afo(AfoRigidShellField::new(limb_grid, shell_cfg)?);
+            Some((field, sock_min, sock_max))
+        } else {
+            None
+        };
+
+        return Ok(PreparedFields {
+            bounds_min: afo_bounds_min,
+            bounds_max: afo_bounds_max,
+            liner_field,
+            socket_field,
+            mesher_cfg,
+            frame_budget_ms: input.advanced.frame_budget_ms.min(8.0),
+            cells_per_slice: input.advanced.wasm_cells_per_slice,
+        });
+    }
 
     let blended = {
         #[cfg(not(target_arch = "wasm32"))]
@@ -127,6 +305,26 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         }
     };
 
+    // Sample SdfGrid strictly over the active slab + socket margin (avoids wasted BVH queries).
+    let grid_pad_xy = if input.include_rigid_socket {
+        pad_xy + input.socket_wall_mm + 8.0
+    } else {
+        pad_xy + 4.0
+    };
+    let grid_min = Point3::new(bmin.x - grid_pad_xy, bmin.y - grid_pad_xy, input.z_min_mm - 8.0);
+    let grid_max = Point3::new(bmax.x + grid_pad_xy, bmax.y + grid_pad_xy, input.z_max_mm + 6.0);
+    let limb_grid = Arc::new(SdfGrid::from_field(
+        &*input.coupled_sdfs.limb_sdf,
+        grid_min,
+        grid_max,
+        input.advanced.sdf_grid_pitch_mm,
+    )?);
+
+    let distal_apex = input
+        .landmarks
+        .distal_end
+        .unwrap_or_else(|| Point3::new(0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y), bmin.z));
+
     let mut skin_cfg = match input.skin_mode {
         LinerSkinOption::WashableOpenCell => {
             HygieneSkinConfig::open_channel(input.liner_thickness_mm)?
@@ -149,7 +347,7 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         distal_apex,
         input.z_max_mm,
     )?;
-    let liner_field = MatedLinerField::new(hygiene_liner, mating_cfg.clone())?;
+    let liner_field = LinerJobField::Prosthetic(MatedLinerField::new(hygiene_liner, mating_cfg.clone())?);
 
     let socket_field = if input.include_rigid_socket {
         let socket_cfg = RigidSocketConfig::new(mating_cfg, input.z_max_mm)?
@@ -169,7 +367,7 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             (bmax.y + socket_pad).max(distal_apex.y + socket_cfg.pyramid_mount.boss_radius_mm + 4.0),
             input.z_max_mm + 2.0,
         );
-        let field = RigidSocketField::new(Arc::clone(&limb_grid), socket_cfg)?;
+        let field = SocketJobField::Prosthetic(RigidSocketField::new(Arc::clone(&limb_grid), socket_cfg)?);
         Some((field, sock_min, sock_max))
     } else {
         None
@@ -186,16 +384,16 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
     })
 }
 
-type PendingSocket = (SocketGridField, Point3<f64>, Point3<f64>);
+type PendingSocket = (SocketJobField, Point3<f64>, Point3<f64>);
 
 enum TimeSlicedStage {
     MeshingLiner {
-        liner_job: Box<MesherJob<LinerGridField>>,
+        liner_job: Box<MesherJob<LinerJobField>>,
         pending_socket: Option<Box<PendingSocket>>,
     },
     MeshingSocket {
         liner_mesh: TriMesh,
-        socket_job: Box<MesherJob<SocketGridField>>,
+        socket_job: Box<MesherJob<SocketJobField>>,
     },
     Finished,
 }
@@ -669,11 +867,18 @@ pub mod native_fea {
             )?
         };
 
+        let (bmin, bmax) = fea_coupled.limb_sdf.bounds();
+        let proximal_trim_z_mm = match input.device_kind {
+            crate::state::DeviceKind::Transtibial => Some(5.0),
+            _ if bmin.z < 5.0 && bmax.z > 10.0 => Some(5.0),
+            _ => Some(bmin.z + 0.78 * (bmax.z - bmin.z)),
+        };
+
         let liner = extrude_coupled_liner(
             &fea_coupled,
             &RadialExtrusionConfig {
                 num_layers: 2,
-                proximal_trim_z_mm: Some(5.0),
+                proximal_trim_z_mm,
                 ..Default::default()
             },
         )?;

@@ -377,6 +377,88 @@ impl SdfGrid {
             min.z + (nz - 1) as f64 * voxel_size_mm,
         );
 
+        let values = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(nz);
+                if workers > 1 && total_nodes >= 16_384 && nz > 1 {
+                    let mut buf = vec![0.0_f64; total_nodes];
+                    let slice_len = nx * ny;
+                    let k_per_chunk = nz.div_ceil(workers);
+                    let chunk_results = std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for (chunk_idx, chunk) in buf.chunks_mut(k_per_chunk * slice_len).enumerate()
+                        {
+                            let k_start = chunk_idx * k_per_chunk;
+                            handles.push(scope.spawn(move || -> OpResult<()> {
+                                for (local_k, k_slice) in chunk.chunks_mut(slice_len).enumerate() {
+                                    let k = k_start + local_k;
+                                    let z = min.z + k as f64 * voxel_size_mm;
+                                    for j in 0..ny {
+                                        let y = min.y + j as f64 * voxel_size_mm;
+                                        let row = &mut k_slice[j * nx..(j + 1) * nx];
+                                        for (i, dst) in row.iter_mut().enumerate() {
+                                            let x = min.x + i as f64 * voxel_size_mm;
+                                            let v = field.eval(Point3::new(x, y, z));
+                                            if !v.is_finite() {
+                                                return Err(OpError::SdfError(format!(
+                                                    "non-finite SDF sample at grid index ({i}, {j}, {k})"
+                                                )));
+                                            }
+                                            *dst = v;
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| match h.join() {
+                                Ok(res) => res,
+                                Err(_) => Err(OpError::SdfError(
+                                    "SdfGrid parallel sampling worker panicked".to_string(),
+                                )),
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    for res in chunk_results {
+                        res?;
+                    }
+                    buf
+                } else {
+                    Self::sample_sequential(field, min, voxel_size_mm, [nx, ny, nz], total_nodes)?
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Self::sample_sequential(field, min, voxel_size_mm, [nx, ny, nz], total_nodes)?
+            }
+        };
+
+        let mipmap = build_minmax_mipmap([nx, ny, nz], &values);
+
+        Ok(Self {
+            origin: min,
+            max_point,
+            voxel_size_mm,
+            dims: [nx, ny, nz],
+            values,
+            mipmap,
+        })
+    }
+
+    fn sample_sequential<F: ScalarField + ?Sized>(
+        field: &F,
+        min: Point3<f64>,
+        voxel_size_mm: f64,
+        dims: [usize; 3],
+        total_nodes: usize,
+    ) -> OpResult<Vec<f64>> {
+        let [nx, ny, nz] = dims;
         let mut values = Vec::with_capacity(total_nodes);
         for k in 0..nz {
             let z = min.z + k as f64 * voxel_size_mm;
@@ -394,17 +476,7 @@ impl SdfGrid {
                 }
             }
         }
-
-        let mipmap = build_minmax_mipmap([nx, ny, nz], &values);
-
-        Ok(Self {
-            origin: min,
-            max_point,
-            voxel_size_mm,
-            dims: [nx, ny, nz],
-            values,
-            mipmap,
-        })
+        Ok(values)
     }
 
     /// Returns the grid minimum corner (`mm`).

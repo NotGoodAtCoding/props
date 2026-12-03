@@ -4,6 +4,7 @@
 //! Native builds enable `fidget::jit` and `rayon` via the `native` feature; `--no-default-features`
 //! compiles cleanly for `wasm32-unknown-unknown` using `fidget::vm` single-threaded.
 
+pub mod afo;
 pub mod blend;
 pub mod bridge;
 pub mod heuristic_field;
@@ -13,6 +14,10 @@ pub mod mesher;
 pub mod socket;
 pub mod unit_cells;
 
+pub use afo::{
+    AfoLinerConfig, AfoLinerField, AfoRigidShellConfig, AfoRigidShellField, AfoTrimConfig,
+    AfoTrimEnvelope,
+};
 pub use blend::{
     invert_blended_stiffness_to_density, invert_target_stiffness_to_density, BlendLatticeSpec,
     BlendedLatticeField, ConstantWeights, NormalizedWeightField, OrthotropicCellEstimate,
