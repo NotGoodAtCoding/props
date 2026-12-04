@@ -3481,6 +3481,7 @@ dependencies = [
  "op-lattice",
  "op-macro-fea",
  "op-mfg",
+ "op-orthotics",
  "op-rectify",
  "op-rve",
  "parry3d",

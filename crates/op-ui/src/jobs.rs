@@ -6,21 +6,42 @@ use std::sync::Arc;
 use nalgebra::Point3;
 use op_core::{validate_aabb, DensityOverrideTerm, IntervalField, OpError, OpResult, ScalarField, TriMesh};
 use op_lattice::{
-    AfoLinerConfig, AfoLinerField, AfoRigidShellConfig, AfoRigidShellField, AfoTrimConfig,
-    BlendedLatticeField, ClinicalHeuristicField, ConstantWeights, HygieneSkinConfig,
+    build_embossed_volume_shim_kit, AfoLinerConfig, AfoLinerField, AfoRigidShellConfig,
+    AfoRigidShellField, AfoTrimConfig, BlendedLatticeField, ClinicalHeuristicField,
+    ComfortBrimDensityField, ComfortBrimTopologyWeights, ConstantWeights, HygieneSkinConfig,
     HygieneSkinLiner, MatedLinerField, MatingFeatureConfig, MesherConfig, MesherJob, MesherStep,
-    RigidSocketConfig, RigidSocketField, TopologyKind, TopologyWeightField,
+    RigidSocketConfig, RigidSocketField, ShimDetentField, TopologyKind, TopologyWeightField,
+    VolumeShimField,
 };
-use op_rectify::SdfGrid;
+use op_mfg::{
+    export_batch_plate_3mf_bytes, orient_shim_for_print_plate, validate_fff_part,
+    validate_sdf_flushability, BatchPlatePart, DfmReport, FffDfmConfig, FlushabilityConfig,
+    FlushabilityReport, PigmentPolicy, PrintProfileMetadata,
+};
+use op_orthotics::{
+    OpenLatticeSplintField, SplintShellConfig, SplintTrimConfig, DEFAULT_SPLINT_NATIVE_VOXEL_MM,
+};
+use op_rectify::{AnatomicalPatch, BrimDistanceField, SdfGrid};
 use web_time::Instant;
 
-use crate::state::{DeviceKind, LatticeJobInput, LinerSkinOption};
+use crate::state::{DeviceKind, LatticeJobInput, LinerSkinOption, ShimKitJobInput};
 
 type BlendedField = BlendedLatticeField<Arc<dyn TopologyWeightField>, Arc<dyn IntervalField>>;
 
 enum LinerJobField {
     Prosthetic(Box<MatedLinerField<Arc<SdfGrid>, BlendedField>>),
     Afo(Box<AfoLinerField<Arc<SdfGrid>, BlendedField>>),
+    UpperLimbSplint(Box<OpenLatticeSplintField<Arc<SdfGrid>>>),
+}
+
+impl LinerJobField {
+    fn limb_grid(&self) -> &Arc<SdfGrid> {
+        match self {
+            Self::Prosthetic(f) => f.hygiene_liner().limb_sdf(),
+            Self::Afo(f) => f.limb_sdf(),
+            Self::UpperLimbSplint(f) => f.limb_sdf(),
+        }
+    }
 }
 
 impl ScalarField for LinerJobField {
@@ -29,6 +50,7 @@ impl ScalarField for LinerJobField {
         match self {
             Self::Prosthetic(f) => f.eval(p),
             Self::Afo(f) => f.eval(p),
+            Self::UpperLimbSplint(f) => f.eval(p),
         }
     }
 }
@@ -39,6 +61,7 @@ impl IntervalField for LinerJobField {
         match self {
             Self::Prosthetic(f) => f.eval_interval(min, max),
             Self::Afo(f) => f.eval_interval(min, max),
+            Self::UpperLimbSplint(f) => f.eval_interval(min, max),
         }
     }
 }
@@ -48,6 +71,7 @@ impl op_lattice::BatchIntervalField for LinerJobField {
         match self {
             Self::Prosthetic(f) => f.eval_batch_into(points, out),
             Self::Afo(f) => f.eval_batch_into(points, out),
+            Self::UpperLimbSplint(f) => f.eval_batch_into(points, out),
         }
     }
 }
@@ -99,6 +123,7 @@ pub struct JobProgress {
 pub struct LatticeJobOutput {
     pub liner_mesh: TriMesh,
     pub socket_mesh: Option<TriMesh>,
+    pub splint_config: Option<SplintShellConfig>,
     pub total_slices: usize,
     pub elapsed_ms: f64,
 }
@@ -186,24 +211,124 @@ struct PreparedFields {
     bounds_max: Point3<f64>,
     liner_field: LinerJobField,
     socket_field: Option<(SocketJobField, Point3<f64>, Point3<f64>)>,
+    splint_config: Option<SplintShellConfig>,
+    shell_thickness_mm: f64,
     mesher_cfg: MesherConfig,
     frame_budget_ms: f64,
     cells_per_slice: usize,
 }
 
 fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<PreparedFields> {
-    let voxel_mm = if is_preview {
+    let voxel_mm = if input.device_kind == DeviceKind::UpperLimbSplint {
+        if is_preview {
+            input.advanced.wasm_preview_voxel_mm.clamp(1.2, 2.5)
+        } else {
+            input
+                .advanced
+                .native_voxel_mm
+                .max(DEFAULT_SPLINT_NATIVE_VOXEL_MM)
+        }
+    } else if is_preview {
         input.advanced.wasm_preview_voxel_mm
     } else {
         input.advanced.native_voxel_mm
     };
     let mesher_cfg = MesherConfig::with_voxel_size(voxel_mm)?;
     let (bmin, bmax) = input.coupled_sdfs.limb_sdf.bounds();
+
+    if input.device_kind == DeviceKind::UpperLimbSplint {
+        input.splint.validate()?;
+        let trim = SplintTrimConfig::from_landmarks(
+            bmin,
+            bmax,
+            &input.forearm_landmarks,
+            input.splint.side.to_forearm_side(),
+        )?;
+        let grid_pad_xy = input.splint.inner_clearance_mm + input.splint.wall_thickness_mm + 8.0;
+        let grid_min = Point3::new(
+            bmin.x - grid_pad_xy,
+            bmin.y - grid_pad_xy,
+            (trim.z_distal_mm - 4.0).max(bmin.z - 2.0),
+        );
+        let grid_max = Point3::new(
+            bmax.x + grid_pad_xy,
+            bmax.y + grid_pad_xy,
+            (trim.z_proximal_mm + 4.0).min(bmax.z + 2.0),
+        );
+        let grid_pitch = if is_preview {
+            input.advanced.sdf_grid_pitch_mm.max(1.5)
+        } else {
+            1.25_f64.min(input.advanced.sdf_grid_pitch_mm)
+        };
+        let limb_grid = Arc::new(SdfGrid::from_field(
+            &*input.coupled_sdfs.limb_sdf,
+            grid_min,
+            grid_max,
+            grid_pitch,
+        )?);
+        let r_max = ((bmax.x - trim.centerline_xy[0])
+            .abs()
+            .max((bmin.x - trim.centerline_xy[0]).abs()))
+        .hypot(
+            (bmax.y - trim.centerline_xy[1])
+                .abs()
+                .max((bmin.y - trim.centerline_xy[1]).abs()),
+        );
+        let mut splint_cfg = SplintShellConfig::from_trim_and_sdf(
+            trim,
+            limb_grid.as_ref(),
+            r_max,
+            input.splint.material.to_splint_material(),
+            input.splint.pattern.to_splint_pattern(),
+            input.advanced.seed,
+        )?;
+        splint_cfg.wall_thickness_mm = input.splint.wall_thickness_mm;
+        splint_cfg.inner_clearance_mm = input.splint.inner_clearance_mm;
+        splint_cfg.rim_width_mm = input.splint.rim_width_mm;
+        splint_cfg.cell_size_mm = input.splint.cell_size_mm;
+        splint_cfg.relative_density = input.splint.relative_density;
+        splint_cfg.validate()?;
+
+        let margin = splint_cfg.mesh_radial_margin_mm();
+        let bounds_min = Point3::new(
+            bmin.x - margin,
+            bmin.y - margin,
+            splint_cfg.trim.z_distal_mm - 1.5,
+        );
+        let bounds_max = Point3::new(
+            bmax.x + margin,
+            bmax.y + margin,
+            splint_cfg.trim.z_proximal_mm + 1.5,
+        );
+        validate_aabb(bounds_min, bounds_max)?;
+        let field = OpenLatticeSplintField::new(limb_grid, splint_cfg.clone())?;
+        return Ok(PreparedFields {
+            bounds_min,
+            bounds_max,
+            liner_field: LinerJobField::UpperLimbSplint(Box::new(field)),
+            socket_field: None,
+            shell_thickness_mm: splint_cfg.inner_clearance_mm + splint_cfg.wall_thickness_mm,
+            splint_config: Some(splint_cfg),
+            mesher_cfg,
+            frame_budget_ms: input.advanced.frame_budget_ms.min(8.0),
+            cells_per_slice: input.advanced.wasm_cells_per_slice,
+        });
+    }
+
+    let brim_flare_pad = input
+        .comfort_brim
+        .as_ref()
+        .map_or(0.0, |spec| spec.flare_mm);
     let pad_xy = input.liner_thickness_mm
         + input.coupled_sdfs.interface.retention_brim.lip_protrusion_mm
+        + brim_flare_pad
         + 4.0;
+    let effective_z_max_mm = match &input.comfort_brim_trimline {
+        Some(curve) => input.z_max_mm.max(curve.global_max_z_mm + 4.0),
+        None => input.z_max_mm,
+    };
     let bounds_min = Point3::new(bmin.x - pad_xy, bmin.y - pad_xy, input.z_min_mm);
-    let bounds_max = Point3::new(bmax.x + pad_xy, bmax.y + pad_xy, input.z_max_mm);
+    let bounds_max = Point3::new(bmax.x + pad_xy, bmax.y + pad_xy, effective_z_max_mm);
 
     if input.device_kind == DeviceKind::Afo {
         let mut trim_cfg = AfoTrimConfig::from_foot_bounds(
@@ -340,13 +465,26 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             bounds_max: afo_bounds_max,
             liner_field,
             socket_field,
+            splint_config: None,
+            shell_thickness_mm: input.liner_thickness_mm,
             mesher_cfg,
             frame_budget_ms: input.advanced.frame_budget_ms.min(8.0),
             cells_per_slice: input.advanced.wasm_cells_per_slice,
         });
     }
 
-    let blended = {
+    let brim_field = match (&input.comfort_brim, &input.comfort_brim_trimline) {
+        (Some(spec), Some(trimline)) => {
+            Some(BrimDistanceField::new(trimline.clone(), spec.clone())?)
+        }
+        _ => None,
+    };
+
+    let (base_spec, base_weights, base_density): (
+        op_lattice::BlendLatticeSpec,
+        Arc<dyn TopologyWeightField>,
+        Arc<dyn IntervalField>,
+    ) = {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref plan) = input.fea_plan {
             let mut spec = input.heuristic_config.blend_spec;
@@ -371,7 +509,7 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
                 spec.min_relative_density,
                 spec.max_relative_density,
             );
-            BlendedLatticeField::new(spec, weights, density)?
+            (spec, weights, density)
         } else {
             let heuristic = ClinicalHeuristicField::new(
                 input.landmarks.clone(),
@@ -387,7 +525,7 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
                 spec.min_relative_density,
                 spec.max_relative_density,
             );
-            BlendedLatticeField::new(spec, weights, density)?
+            (spec, weights, density)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -405,8 +543,20 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
                 spec.min_relative_density,
                 spec.max_relative_density,
             );
-            BlendedLatticeField::new(spec, weights, density)?
+            (spec, weights, density)
         }
+    };
+
+    let blended = if let Some(ref brim) = brim_field {
+        let mut spec = base_spec;
+        spec.min_relative_density = spec.min_relative_density.min(brim.spec().min_density);
+        let weights: Arc<dyn TopologyWeightField> =
+            Arc::new(ComfortBrimTopologyWeights::new(base_weights, brim.clone())?);
+        let density: Arc<dyn IntervalField> =
+            Arc::new(ComfortBrimDensityField::new(base_density, brim.clone())?);
+        BlendedLatticeField::new(spec, weights, density)?
+    } else {
+        BlendedLatticeField::new(base_spec, base_weights, base_density)?
     };
 
     // Sample SdfGrid strictly over the active slab + socket margin (avoids wasted BVH queries).
@@ -416,7 +566,11 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         pad_xy + 4.0
     };
     let grid_min = Point3::new(bmin.x - grid_pad_xy, bmin.y - grid_pad_xy, input.z_min_mm - 8.0);
-    let grid_max = Point3::new(bmax.x + grid_pad_xy, bmax.y + grid_pad_xy, input.z_max_mm + 6.0);
+    let grid_max = Point3::new(
+        bmax.x + grid_pad_xy,
+        bmax.y + grid_pad_xy,
+        effective_z_max_mm + 6.0,
+    );
     let limb_grid = Arc::new(SdfGrid::from_field(
         &*input.coupled_sdfs.limb_sdf,
         grid_min,
@@ -442,22 +596,35 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             HygieneSkinConfig::membrane_with_distal_ports(distal_apex, input.liner_thickness_mm)?
         }
     };
-    skin_cfg = skin_cfg.with_z_bounds(input.z_min_mm, input.z_max_mm)?;
+    skin_cfg = skin_cfg.with_z_bounds(input.z_min_mm, effective_z_max_mm)?;
 
     let hygiene_liner = HygieneSkinLiner::new(Arc::clone(&limb_grid), blended, skin_cfg)?;
-    let mating_cfg = MatingFeatureConfig::for_limb_bounds(
-        input.coupled_sdfs.interface,
-        input.liner_thickness_mm,
-        distal_apex,
-        input.z_max_mm,
-    )?;
-    let liner_field = LinerJobField::Prosthetic(Box::new(MatedLinerField::new(
-        hygiene_liner,
-        mating_cfg.clone(),
-    )?));
+    let (mating_cfg, mut mated) = if let Some(brim) = brim_field {
+        let cfg = MatingFeatureConfig::for_comfort_brim(
+            input.coupled_sdfs.interface,
+            input.liner_thickness_mm,
+            distal_apex,
+            &brim,
+        )?;
+        let m = MatedLinerField::new_with_comfort_brim(hygiene_liner, cfg.clone(), brim)?;
+        (cfg, m)
+    } else {
+        let cfg = MatingFeatureConfig::for_limb_bounds(
+            input.coupled_sdfs.interface,
+            input.liner_thickness_mm,
+            distal_apex,
+            effective_z_max_mm,
+        )?;
+        let m = MatedLinerField::new(hygiene_liner, cfg.clone())?;
+        (cfg, m)
+    };
+    if !input.shim_detents.is_empty() {
+        mated = mated.with_shim_detents(input.shim_detents.iter().cloned())?;
+    }
+    let liner_field = LinerJobField::Prosthetic(Box::new(mated));
 
     let socket_field = if input.include_rigid_socket {
-        let socket_cfg = RigidSocketConfig::new(mating_cfg, input.z_max_mm)?
+        let socket_cfg = RigidSocketConfig::new(mating_cfg, effective_z_max_mm)?
             .with_wall_thickness(input.socket_wall_mm)?;
         let z_mount_bot = socket_cfg.z_mount_bottom_mm();
         let socket_pad = input.liner_thickness_mm
@@ -472,7 +639,7 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         let sock_max = Point3::new(
             (bmax.x + socket_pad).max(distal_apex.x + socket_cfg.pyramid_mount.boss_radius_mm + 4.0),
             (bmax.y + socket_pad).max(distal_apex.y + socket_cfg.pyramid_mount.boss_radius_mm + 4.0),
-            input.z_max_mm + 2.0,
+            effective_z_max_mm + 2.0,
         );
         let field = SocketJobField::Prosthetic(Box::new(RigidSocketField::new(
             Arc::clone(&limb_grid),
@@ -488,10 +655,24 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         bounds_max,
         liner_field,
         socket_field,
+        splint_config: None,
+        shell_thickness_mm: input.liner_thickness_mm + brim_flare_pad,
         mesher_cfg,
         frame_budget_ms: input.advanced.frame_budget_ms.min(8.0),
         cells_per_slice: input.advanced.wasm_cells_per_slice,
     })
+}
+
+/// Runs sparse `8x8x8` brick flushability & hydraulic pore validation (`op-mfg`) on `input`.
+pub fn run_sparse_flushability(
+    input: &LatticeJobInput,
+    voxel_size_mm: f64,
+) -> OpResult<FlushabilityReport> {
+    let prep = prepare_fields(input, false)?;
+    let flush_cfg =
+        FlushabilityConfig::new(prep.bounds_min, prep.bounds_max, prep.shell_thickness_mm)?
+            .with_voxel_size_mm(voxel_size_mm)?;
+    validate_sdf_flushability(&prep.liner_field, prep.liner_field.limb_grid().as_ref(), &flush_cfg)
 }
 
 type PendingSocket = (SocketJobField, Point3<f64>, Point3<f64>);
@@ -511,6 +692,7 @@ enum TimeSlicedStage {
 /// Resumable, frame-budgeted (`<= 8 ms/frame`) meshing state machine for WASM and tests.
 pub struct TimeSlicedRunner {
     stage: TimeSlicedStage,
+    splint_config: Option<SplintShellConfig>,
     frame_budget_ms: f64,
     cells_per_slice: usize,
     total_slices: usize,
@@ -535,6 +717,7 @@ impl TimeSlicedRunner {
                 liner_job,
                 pending_socket: prep.socket_field.map(Box::new),
             },
+            splint_config: prep.splint_config,
             frame_budget_ms: prep.frame_budget_ms,
             cells_per_slice: prep.cells_per_slice,
             total_slices: 0,
@@ -562,8 +745,13 @@ impl TimeSlicedRunner {
                             p.fraction_complete as f32
                         };
                         self.max_fraction = self.max_fraction.max(raw_frac).clamp(0.0, 0.99);
+                        let part_label = if self.splint_config.is_some() {
+                            "Meshing Upper-Limb Splint"
+                        } else {
+                            "Meshing TPU Liner"
+                        };
                         let progress = JobProgress {
-                            phase: format!("Meshing TPU Liner ({:?})", p.phase),
+                            phase: format!("{part_label} ({:?})", p.phase),
                             fraction: self.max_fraction,
                             detail: format!(
                                 "Bricks {}/{} | nodes {}",
@@ -608,6 +796,7 @@ impl TimeSlicedRunner {
                             return Ok(JobPoll::Done(LatticeJobOutput {
                                 liner_mesh,
                                 socket_mesh: None,
+                                splint_config: self.splint_config.take(),
                                 total_slices: self.total_slices,
                                 elapsed_ms,
                             }));
@@ -644,6 +833,7 @@ impl TimeSlicedRunner {
                         return Ok(JobPoll::Done(LatticeJobOutput {
                             liner_mesh,
                             socket_mesh: Some(socket_mesh),
+                            splint_config: self.splint_config.take(),
                             total_slices: self.total_slices,
                             elapsed_ms,
                         }));
@@ -655,6 +845,383 @@ impl TimeSlicedRunner {
                     ));
                 }
             }
+        }
+    }
+}
+
+/// Completed `1mm / 2mm / 3mm` snap-in volume shim kit and single-plate `.3mf` package.
+#[derive(Debug, Clone)]
+pub struct ShimKitJobOutput {
+    pub region_label: String,
+    pub patch: AnatomicalPatch,
+    pub detents: ShimDetentField,
+    pub oriented_meshes: [TriMesh; 3],
+    pub dfm_reports: Vec<DfmReport>,
+    pub batch_3mf_bytes: Vec<u8>,
+    pub total_slices: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Poll result for [`ShimKitJobRunner`].
+#[derive(Debug, Clone)]
+pub enum ShimKitPoll {
+    Idle,
+    Running(JobProgress),
+    Done(ShimKitJobOutput),
+    Failed(String),
+}
+
+type ShimSdfField = VolumeShimField<Arc<SdfGrid>>;
+
+fn build_shim_kit_grid(
+    input: &ShimKitJobInput,
+) -> OpResult<op_lattice::VolumeShimKit<Arc<SdfGrid>>> {
+    let (pmin, pmax) = input.patch.submesh.bounds();
+    let pad = 14.0;
+    let g_min = Point3::new(pmin.x - pad, pmin.y - pad, pmin.z - pad);
+    let g_max = Point3::new(pmax.x + pad, pmax.y + pad, pmax.z + pad);
+    let liner_outer = input.coupled_sdfs.liner_outer_sdf();
+    let grid = Arc::new(SdfGrid::from_field(&liner_outer, g_min, g_max, 0.75)?);
+    build_embossed_volume_shim_kit(grid, &input.patch, input.shim_config, input.emboss_config)
+}
+
+fn finalize_shim_kit(
+    input: &ShimKitJobInput,
+    detents: ShimDetentField,
+    raw_meshes: [TriMesh; 3],
+    total_slices: usize,
+    elapsed_ms: f64,
+) -> OpResult<ShimKitJobOutput> {
+    let names = ["shim_1mm", "shim_2mm", "shim_3mm"];
+    let layer_height_mm = (input.nozzle_mm * 0.5).clamp(0.16, 0.28);
+    let dfm_cfg = FffDfmConfig::for_volume_shim(input.nozzle_mm, layer_height_mm);
+
+    let mut oriented_vec = Vec::with_capacity(3);
+    let mut dfm_reports = Vec::with_capacity(3);
+    let mut batch_parts = Vec::with_capacity(3);
+    for (raw, name) in raw_meshes.into_iter().zip(names.iter()) {
+        raw.ensure_watertight_manifold()?;
+        let oriented = orient_shim_for_print_plate(&raw, &input.patch)?;
+        let report = validate_fff_part(&oriented, &dfm_cfg)?;
+        batch_parts.push(BatchPlatePart::new(*name, oriented.clone())?);
+        oriented_vec.push(oriented);
+        dfm_reports.push(report);
+    }
+
+    let mut profile = PrintProfileMetadata::for_volume_shim(
+        input.liner_material,
+        input.nozzle_mm,
+        layer_height_mm,
+    )?
+    .with_pigment_policy(input.pigment_policy);
+    if input.pigment_policy == PigmentPolicy::Pigmented {
+        profile = profile.with_biocompatibility_standard(Option::<String>::None)?;
+    }
+
+    let batch_3mf_bytes = export_batch_plate_3mf_bytes(
+        &batch_parts,
+        input.plate_size_mm,
+        input.gap_mm,
+        input.slicer_target,
+        &profile,
+    )?;
+
+    let oriented_meshes: [TriMesh; 3] = oriented_vec.try_into().map_err(|_| {
+        OpError::InvalidGeometry("Expected 3 oriented volume shim meshes".to_string())
+    })?;
+
+    Ok(ShimKitJobOutput {
+        region_label: input.region_label.clone(),
+        patch: input.patch.clone(),
+        detents,
+        oriented_meshes,
+        dfm_reports,
+        batch_3mf_bytes,
+        total_slices,
+        elapsed_ms,
+    })
+}
+
+/// Resumable, frame-budgeted (`<= 8 ms/frame`) `1/2/3 mm` snap-in volume shim kit mesher.
+pub struct TimeSlicedShimRunner {
+    input: ShimKitJobInput,
+    detents: ShimDetentField,
+    mesher_cfg: MesherConfig,
+    pending_fields: std::collections::VecDeque<ShimSdfField>,
+    active_job: Option<Box<MesherJob<ShimSdfField>>>,
+    completed_meshes: Vec<TriMesh>,
+    total_slices: usize,
+    max_fraction: f32,
+    started_at: Instant,
+}
+
+impl TimeSlicedShimRunner {
+    /// Initializes a time-sliced `1/2/3 mm` embossed shim kit job.
+    pub fn start(input: &ShimKitJobInput, _is_preview: bool) -> OpResult<Self> {
+        let kit = build_shim_kit_grid(input)?;
+        // Keep voxel diagonal h * sqrt(3) < feather_edge_mm so 1/2/3 mm shims pass VolumeShim DFM.
+        let mesher_cfg = kit.shim_1mm().suggested_mesher_config()?;
+
+        let mut pending_fields: std::collections::VecDeque<ShimSdfField> =
+            kit.shims.into_iter().collect();
+        let first = pending_fields.pop_front().ok_or_else(|| {
+            OpError::InvalidGeometry("VolumeShimKit did not produce shim_1mm".to_string())
+        })?;
+        let (bmin, bmax) = first.suggested_bounds()?;
+        let active_job = Some(Box::new(MesherJob::new(first, bmin, bmax, mesher_cfg)?));
+
+        Ok(Self {
+            input: input.clone(),
+            detents: kit.detents,
+            mesher_cfg,
+            pending_fields,
+            active_job,
+            completed_meshes: Vec::with_capacity(3),
+            total_slices: 0,
+            max_fraction: 0.0,
+            started_at: Instant::now(),
+        })
+    }
+
+    /// Executes at most `frame_budget_ms` (`<= 8 ms`) of shim meshing work in a single UI frame.
+    pub fn step_frame(&mut self) -> OpResult<ShimKitPoll> {
+        let frame_start = Instant::now();
+        self.total_slices += 1;
+        let labels = ["1mm", "2mm", "3mm"];
+
+        loop {
+            let Some(mut job) = self.active_job.take() else {
+                return Err(OpError::InvalidGeometry(
+                    "TimeSlicedShimRunner polled after completion".to_string(),
+                ));
+            };
+            let idx = self.completed_meshes.len().min(2);
+            match job.step_budget(self.input.cells_per_slice)? {
+                MesherStep::InProgress(p) => {
+                    let frac = ((idx as f64 + p.fraction_complete) / 3.0) as f32;
+                    self.max_fraction = self.max_fraction.max(frac).clamp(0.0, 0.99);
+                    let progress = JobProgress {
+                        phase: format!("Meshing {} Shim ({:?})", labels[idx], p.phase),
+                        fraction: self.max_fraction,
+                        detail: format!(
+                            "Bricks {}/{} | nodes {}",
+                            p.active_bricks_done, p.active_bricks_total, p.octree_nodes_visited
+                        ),
+                    };
+                    self.active_job = Some(job);
+                    if frame_start.elapsed().as_secs_f64() * 1000.0 >= self.input.frame_budget_ms {
+                        return Ok(ShimKitPoll::Running(progress));
+                    }
+                }
+                MesherStep::Done(mesh) => {
+                    self.completed_meshes.push(mesh);
+                    if let Some(next_field) = self.pending_fields.pop_front() {
+                        let (bmin, bmax) = next_field.suggested_bounds()?;
+                        self.active_job =
+                            Some(Box::new(MesherJob::new(next_field, bmin, bmax, self.mesher_cfg)?));
+                        if frame_start.elapsed().as_secs_f64() * 1000.0
+                            >= self.input.frame_budget_ms
+                        {
+                            let frac = (self.completed_meshes.len() as f32 / 3.0).clamp(0.0, 0.99);
+                            self.max_fraction = self.max_fraction.max(frac);
+                            return Ok(ShimKitPoll::Running(JobProgress {
+                                phase: format!(
+                                    "Starting {} Shim",
+                                    labels[self.completed_meshes.len().min(2)]
+                                ),
+                                fraction: self.max_fraction,
+                                detail: "Advancing to next shim thickness".to_string(),
+                            }));
+                        }
+                    } else {
+                        let raw_meshes: [TriMesh; 3] =
+                            std::mem::take(&mut self.completed_meshes).try_into().map_err(|_| {
+                                OpError::InvalidGeometry(
+                                    "Expected 3 meshed volume shims".to_string(),
+                                )
+                            })?;
+                        let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+                        let out = finalize_shim_kit(
+                            &self.input,
+                            self.detents.clone(),
+                            raw_meshes,
+                            self.total_slices,
+                            elapsed_ms,
+                        )?;
+                        return Ok(ShimKitPoll::Done(out));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Platform-unified `1/2/3 mm` snap-in volume shim kit job coordinator.
+#[derive(Default)]
+pub enum ShimKitJobRunner {
+    #[default]
+    Idle,
+    #[cfg(not(target_arch = "wasm32"))]
+    Native {
+        progress: Arc<Mutex<JobProgress>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        rx: std::sync::mpsc::Receiver<OpResult<ShimKitJobOutput>>,
+    },
+    TimeSliced(Box<TimeSlicedShimRunner>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
+
+impl ShimKitJobRunner {
+    /// Returns `true` when a shim kit meshing job is currently active.
+    pub fn is_running(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// Launches the platform-appropriate shim kit synthesis pipeline.
+    pub fn start(&mut self, input: ShimKitJobInput) -> OpResult<()> {
+        if self.is_running() {
+            return Err(OpError::invalid_parameter(
+                "shim_kit_runner",
+                "a volume shim kit meshing job is already active",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let progress = Arc::new(Mutex::new(JobProgress {
+                phase: "Building 1/2/3 mm Volume Shims".to_string(),
+                fraction: 0.10,
+                detail: format!("Extracting '{}'", input.region_label),
+            }));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let prog_clone = Arc::clone(&progress);
+            let cancel_clone = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let res = (|| -> OpResult<ShimKitJobOutput> {
+                    let kit = build_shim_kit_grid(&input)?;
+                    let mesh_cfg = kit.shim_1mm().suggested_mesher_config()?;
+                    let labels = ["1mm", "2mm", "3mm"];
+                    let mut raw = Vec::with_capacity(3);
+                    for (i, shim) in kit.shims.iter().enumerate() {
+                        if cancel_clone.load(Ordering::Relaxed) {
+                            return Err(OpError::InvalidGeometry(
+                                "Volume shim kit job cancelled".to_string(),
+                            ));
+                        }
+                        if let Ok(mut g) = prog_clone.lock() {
+                            g.phase = format!("Meshing {} Embossed Shim", labels[i]);
+                            g.fraction = 0.15 + 0.25 * (i as f32);
+                            g.detail = format!("Resolution {:.2} mm", mesh_cfg.voxel_size_mm);
+                        }
+                        let (bmin, bmax) = shim.suggested_bounds()?;
+                        raw.push(op_lattice::mesh_field(shim, bmin, bmax, mesh_cfg)?);
+                    }
+                    if let Ok(mut g) = prog_clone.lock() {
+                        g.phase = "Validating VolumeShim DFM & Packing 3MF".to_string();
+                        g.fraction = 0.90;
+                        g.detail = "Shelf-packing 1mm/2mm/3mm onto single plate".to_string();
+                    }
+                    let raw_arr: [TriMesh; 3] = raw.try_into().map_err(|_| {
+                        OpError::InvalidGeometry("Expected 3 meshed volume shims".to_string())
+                    })?;
+                    finalize_shim_kit(
+                        &input,
+                        kit.detents,
+                        raw_arr,
+                        1,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                    )
+                })();
+                let _ = tx.send(res);
+            });
+            *self = Self::Native {
+                progress,
+                cancel,
+                rx,
+            };
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.start_time_sliced(&input, true)
+        }
+    }
+
+    /// Explicitly launches the time-sliced `<= 8 ms/frame` shim kit runner (WASM & tests).
+    pub fn start_time_sliced(&mut self, input: &ShimKitJobInput, is_preview: bool) -> OpResult<()> {
+        if self.is_running() {
+            return Err(OpError::invalid_parameter(
+                "shim_kit_runner",
+                "a volume shim kit meshing job is already active",
+            ));
+        }
+        let runner = TimeSlicedShimRunner::start(input, is_preview)?;
+        *self = Self::TimeSliced(Box::new(runner));
+        Ok(())
+    }
+
+    /// Cancels any active shim kit meshing job.
+    pub fn cancel(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Self::Native { cancel, .. } = self {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        *self = Self::Idle;
+    }
+
+    /// Polls progress or advances one time-sliced frame budget (`<= 8 ms`).
+    pub fn poll(&mut self) -> ShimKitPoll {
+        match self {
+            Self::Idle => ShimKitPoll::Idle,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Native { progress, rx, .. } => match rx.try_recv() {
+                Ok(Ok(out)) => {
+                    *self = Self::Idle;
+                    ShimKitPoll::Done(out)
+                }
+                Ok(Err(err)) => {
+                    *self = Self::Idle;
+                    ShimKitPoll::Failed(err.to_string())
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let prog = progress
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| JobProgress {
+                            phase: "Meshing Shims".to_string(),
+                            fraction: 0.5,
+                            detail: String::new(),
+                        });
+                    ShimKitPoll::Running(prog)
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *self = Self::Idle;
+                    ShimKitPoll::Failed("Shim kit worker terminated unexpectedly".to_string())
+                }
+            },
+            Self::TimeSliced(runner) => match runner.step_frame() {
+                Ok(p @ ShimKitPoll::Running(_)) => p,
+                Ok(p @ ShimKitPoll::Done(_)) => {
+                    *self = Self::Idle;
+                    p
+                }
+                Ok(ShimKitPoll::Idle) => {
+                    *self = Self::Idle;
+                    ShimKitPoll::Idle
+                }
+                Ok(ShimKitPoll::Failed(e)) => {
+                    *self = Self::Idle;
+                    ShimKitPoll::Failed(e)
+                }
+                Err(err) => {
+                    *self = Self::Idle;
+                    ShimKitPoll::Failed(err.to_string())
+                }
+            },
         }
     }
 }
@@ -748,9 +1315,14 @@ mod native_worker {
             return Err(OpError::InvalidGeometry("Meshing job cancelled".to_string()));
         }
 
+        let phase_label = if prep.splint_config.is_some() {
+            "Meshing Open-Lattice Splint (Rayon)"
+        } else {
+            "Meshing TPU Liner (JIT + Rayon)"
+        };
         set_prog(
             progress,
-            "Meshing TPU Liner (JIT + Rayon)",
+            phase_label,
             0.20,
             &format!("Resolution {:.2} mm", prep.mesher_cfg.voxel_size_mm),
         );
@@ -797,6 +1369,7 @@ mod native_worker {
         Ok(LatticeJobOutput {
             liner_mesh,
             socket_mesh,
+            splint_config: prep.splint_config,
             total_slices: 1,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
@@ -1346,6 +1919,7 @@ mod tests {
     fn time_sliced_mesher_job_completes_across_multiple_bounded_frames() {
         let mut state = ClinicianState::new();
         state.params.include_rigid_socket = false;
+        state.params.comfort_brim_enabled = false;
         state.params.liner_skin_mode = LinerSkinOption::WashableOpenCell;
         state.params.advanced.wasm_preview_voxel_mm = 3.0;
         state.params.advanced.sdf_grid_pitch_mm = 4.0;
@@ -1395,5 +1969,153 @@ mod tests {
         assert!(!runner.is_running());
         output.liner_mesh.ensure_watertight_manifold().unwrap();
         assert!(output.liner_mesh.signed_volume() > 0.0);
+    }
+
+    #[test]
+    fn upper_limb_splint_time_sliced_preview_completes_watertight_across_bounded_frames() {
+        let mut state = ClinicianState::new();
+        state.params.splint.side = crate::state::SplintSideOption::Left;
+        state.params.splint.pattern = crate::state::SplintPatternOption::Gyroid;
+        state.params.advanced.wasm_preview_voxel_mm = 2.0;
+        state.params.advanced.sdf_grid_pitch_mm = 2.5;
+        state.params.advanced.frame_budget_ms = 2.0;
+        state.params.advanced.wasm_cells_per_slice = 2;
+
+        state.load_sample(DeviceKind::UpperLimbSplint).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(crate::state::WizardStep::LinerAndLattice).unwrap();
+        let input = state.build_lattice_job_input().unwrap();
+        assert_eq!(input.device_kind, DeviceKind::UpperLimbSplint);
+        assert!(input.comfort_brim.is_none());
+
+        let mut runner = JobRunner::Idle;
+        runner.start_time_sliced(&input, true).unwrap();
+
+        let mut frames = 0usize;
+        let mut last_frac = -1.0_f32;
+        let output = loop {
+            frames += 1;
+            let t0 = Instant::now();
+            match runner.poll() {
+                JobPoll::Running(prog) => {
+                    let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    assert!(prog.fraction >= last_frac - 1e-6);
+                    last_frac = prog.fraction;
+                    assert!(frame_ms < 250.0, "splint slice stalled for {frame_ms} ms");
+                }
+                JobPoll::Done(out) => break out,
+                JobPoll::Failed(err) => panic!("upper-limb splint time-sliced job failed: {err}"),
+                JobPoll::Idle => panic!("runner became idle unexpectedly"),
+            }
+            assert!(frames < 5000, "splint time-sliced job exceeded slice cap");
+        };
+
+        assert!(frames > 1, "expected multi-frame slicing for splint, got {frames}");
+        assert!(output.socket_mesh.is_none());
+        assert!(output.splint_config.is_some());
+        output.liner_mesh.ensure_watertight_manifold().unwrap();
+        assert!(output.liner_mesh.signed_volume() > 0.0);
+    }
+
+    #[test]
+    fn comfort_brim_wired_into_lattice_job_input_and_prepare_fields() {
+        let mut state = ClinicianState::new();
+        state.params.comfort_brim_enabled = true;
+        state.params.comfort_brim_sector = crate::state::ComfortBrimSectorPreset::PosteriorPopliteal;
+        state.params.comfort_brim.transition_band_mm = 24.0;
+        state.params.comfort_brim.flare_mm = 2.5;
+        state.params.comfort_brim.target_topology = op_rectify::BrimTargetTopology::ReEntrantAuxetic;
+        state.params.include_rigid_socket = true;
+
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(crate::state::WizardStep::LinerAndLattice).unwrap();
+
+        let input = state.build_lattice_job_input().unwrap();
+        let brim_spec = input
+            .comfort_brim
+            .as_ref()
+            .expect("comfort_brim must be populated");
+        assert!((brim_spec.transition_band_mm - 24.0).abs() < 1e-12);
+        assert!((brim_spec.flare_mm - 2.5).abs() < 1e-12);
+        assert_eq!(
+            brim_spec.flexion_sectors,
+            vec![op_rectify::FlexionSectorTag::PosteriorPopliteal]
+        );
+        let trim = input
+            .comfort_brim_trimline
+            .as_ref()
+            .expect("comfort_brim_trimline must be populated");
+
+        let prep = prepare_fields(&input, true).unwrap();
+        assert!(prep.bounds_max.z >= trim.global_max_z_mm + 4.0 - 1e-6);
+        match &prep.liner_field {
+            LinerJobField::Prosthetic(mated) => {
+                let cb = mated
+                    .comfort_brim()
+                    .expect("MatedLinerField should have ComfortBrimEnvelope attached");
+                assert!(cb.max_flare_slope_deg() <= op_lattice::MAX_BRIM_FLARE_ANGLE_DEG);
+            }
+            _ => panic!("expected Prosthetic MatedLinerField"),
+        }
+    }
+
+    #[test]
+    fn volume_shim_kit_time_sliced_completes_watertight_with_emboss_and_batch_3mf() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(crate::state::WizardStep::LinerAndLattice).unwrap();
+
+        let (lms, _) = state.resolve_clinical_landmarks().unwrap();
+        let slip_id = state
+            .add_annotation(
+                lms.calf_belly,
+                17.0,
+                op_core::SymptomType::Slippage,
+                3,
+                "Calf volume loss",
+            )
+            .unwrap();
+        let adj = state.suggest_relief_for_annotation(slip_id).unwrap();
+        assert!(matches!(
+            adj,
+            op_rectify::SuggestedAdjustment::VolumeShimPatch { .. }
+        ));
+        assert_eq!(state.pending_shim_regions.len(), 1);
+
+        state.params.advanced.frame_budget_ms = 3.0;
+        state.params.advanced.wasm_cells_per_slice = 3;
+        let shim_input = state.build_shim_kit_input().unwrap();
+        let mut runner = ShimKitJobRunner::Idle;
+        runner.start_time_sliced(&shim_input, true).unwrap();
+
+        let mut frames = 0usize;
+        let out = loop {
+            frames += 1;
+            match runner.poll() {
+                ShimKitPoll::Running(_) => {}
+                ShimKitPoll::Done(o) => break o,
+                ShimKitPoll::Failed(e) => panic!("time-sliced shim kit failed: {e}"),
+                ShimKitPoll::Idle => panic!("shim kit runner became idle unexpectedly"),
+            }
+            assert!(frames < 5000, "shim kit exceeded slice cap");
+        };
+
+        assert!(frames > 1, "expected multi-frame slicing for 3-shim kit, got {frames}");
+        assert_eq!(out.dfm_reports.len(), 3);
+        assert!(out.dfm_reports.iter().all(|r| r.passed));
+        for mesh in &out.oriented_meshes {
+            mesh.ensure_watertight_manifold().unwrap();
+            let (bmin, _) = mesh.bounds();
+            assert!(bmin.z.abs() < 1e-6, "oriented shim must sit at z_min=0, got {}", bmin.z);
+        }
+        assert!(out.batch_3mf_bytes.starts_with(b"PK"));
+
+        state.set_generated_shim_kit(out).unwrap();
+        assert!(state.shim_kit_summary.as_ref().is_some_and(|s| s.dfm_passed));
+        assert_eq!(state.active_shim_detents.len(), 1);
+        let liner_input = state.build_lattice_job_input().unwrap();
+        assert_eq!(liner_input.shim_detents.len(), 1);
     }
 }

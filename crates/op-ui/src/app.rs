@@ -2,14 +2,16 @@
 
 use egui::{Color32, RichText};
 use op_core::{OpError, ResolutionStatus, SymptomType, TriMesh};
-use op_mfg::{LinerMaterialProfile, SlicerTarget, SocketMaterialProfile};
+use op_mfg::{LinerMaterialProfile, PigmentPolicy, SlicerTarget, SocketMaterialProfile};
+use op_rectify::BrimTargetTopology;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::jobs::{FeaJobPoll, FeaJobRunner};
-use crate::jobs::{JobPoll, JobProgress, JobRunner};
+use crate::jobs::{JobPoll, JobProgress, JobRunner, ShimKitJobRunner, ShimKitPoll};
 use crate::project_io;
 use crate::state::{
-    ClinicianState, DeviceKind, LinerSkinOption, WizardStep,
+    ClinicianState, ComfortBrimSectorPreset, DeviceKind, LinerSkinOption, SplintMaterialOption,
+    SplintPatternOption, SplintSideOption, WizardStep,
 };
 use crate::viewport::{symptom_color, HeatmapMode, ViewportState};
 
@@ -23,13 +25,16 @@ use crate::project_io::wasm::{BrowserUpload, UploadKind};
 pub struct OpUiApp {
     pub state: ClinicianState,
     pub jobs: JobRunner,
+    pub shim_jobs: ShimKitJobRunner,
     #[cfg(not(target_arch = "wasm32"))]
     pub fea_jobs: FeaJobRunner,
     pub viewport: ViewportState,
     pub last_progress: Option<JobProgress>,
+    pub last_shim_progress: Option<JobProgress>,
     #[cfg(not(target_arch = "wasm32"))]
     pub last_fea_progress: Option<JobProgress>,
     pub last_job_summary: Option<String>,
+    pub last_shim_summary: Option<String>,
     pub pending_symptom: SymptomType,
     pub pending_severity: u8,
     pub pending_radius_mm: f64,
@@ -65,13 +70,16 @@ impl OpUiApp {
         Self {
             state: ClinicianState::new(),
             jobs: JobRunner::Idle,
+            shim_jobs: ShimKitJobRunner::Idle,
             #[cfg(not(target_arch = "wasm32"))]
             fea_jobs: FeaJobRunner::Idle,
             viewport: ViewportState::new(),
             last_progress: None,
+            last_shim_progress: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_fea_progress: None,
             last_job_summary: None,
+            last_shim_summary: None,
             pending_symptom: SymptomType::BonyPain,
             pending_severity: 3,
             pending_radius_mm: 18.0,
@@ -90,6 +98,8 @@ impl OpUiApp {
     fn reset_active_jobs(&mut self) {
         self.jobs.cancel();
         self.last_progress = None;
+        self.shim_jobs.cancel();
+        self.last_shim_progress = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.fea_jobs.cancel();
@@ -110,10 +120,16 @@ impl OpUiApp {
                 }
                 JobPoll::Done(out) => {
                     self.last_progress = None;
+                    self.state.last_splint_config = out.splint_config;
                     self.last_job_summary = Some(format!(
-                        "Completed in {:.1} ms ({} slice(s)); liner {} tris{}",
+                        "Completed in {:.1} ms ({} slice(s)); {} {} tris{}",
                         out.elapsed_ms,
                         out.total_slices,
+                        if self.state.params.device_kind == DeviceKind::UpperLimbSplint {
+                            "splint"
+                        } else {
+                            "liner"
+                        },
                         out.liner_mesh.faces.len(),
                         out.socket_mesh
                             .as_ref()
@@ -134,6 +150,32 @@ impl OpUiApp {
                 }
                 JobPoll::Failed(err) => {
                     self.last_progress = None;
+                    self.set_error(err);
+                }
+            }
+        }
+
+        if self.shim_jobs.is_running() {
+            match self.shim_jobs.poll() {
+                ShimKitPoll::Idle => {
+                    self.last_shim_progress = None;
+                }
+                ShimKitPoll::Running(prog) => {
+                    self.last_shim_progress = Some(prog);
+                    ctx.request_repaint();
+                }
+                ShimKitPoll::Done(out) => {
+                    self.last_shim_progress = None;
+                    self.last_shim_summary = Some(format!(
+                        "1/2/3mm shim kit for '{}' ready in {:.1} ms ({} slice(s))",
+                        out.region_label, out.elapsed_ms, out.total_slices
+                    ));
+                    if let Err(err) = self.state.set_generated_shim_kit(out) {
+                        self.set_error(err);
+                    }
+                }
+                ShimKitPoll::Failed(err) => {
+                    self.last_shim_progress = None;
                     self.set_error(err);
                 }
             }
@@ -491,12 +533,42 @@ impl OpUiApp {
                         Ok(()) => {
                             self.reset_active_jobs();
                             self.last_job_summary = None;
+                            self.last_shim_summary = None;
                         }
                         Err(err) => self.set_error(err),
                     }
                 }
             }
         });
+        if self.state.params.device_kind == DeviceKind::UpperLimbSplint {
+            ui.horizontal(|ui| {
+                ui.label("Splint Side:");
+                let mut side_changed = false;
+                side_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.side,
+                        SplintSideOption::Left,
+                        SplintSideOption::Left.label(),
+                    )
+                    .changed();
+                side_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.side,
+                        SplintSideOption::Right,
+                        SplintSideOption::Right.label(),
+                    )
+                    .changed();
+                if side_changed {
+                    match self.state.load_sample(DeviceKind::UpperLimbSplint) {
+                        Ok(()) => {
+                            self.reset_active_jobs();
+                            self.last_job_summary = None;
+                        }
+                        Err(err) => self.set_error(err),
+                    }
+                }
+            });
+        }
         ui.add_space(6.0);
 
         ui.label(RichText::new("Import STL Scan").strong());
@@ -571,17 +643,22 @@ impl OpUiApp {
 
     fn draw_step_rectify(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        let mut thickness = self.state.params.liner_thickness_mm;
-        if ui
-            .add(
-                egui::Slider::new(&mut thickness, 3.0..=12.0)
-                    .text("Liner Thickness (mm)")
-                    .step_by(0.5),
-            )
-            .changed()
-        {
-            self.state.params.liner_thickness_mm = thickness;
-            changed = true;
+        let is_splint = self.state.params.device_kind == DeviceKind::UpperLimbSplint;
+        if is_splint {
+            ui.small("Upper-limb forearm scan preserves 1:1 anatomical wrist/thumb geometry; Pain & Redness pins still apply local non-destructive relief.");
+        } else {
+            let mut thickness = self.state.params.liner_thickness_mm;
+            if ui
+                .add(
+                    egui::Slider::new(&mut thickness, 3.0..=12.0)
+                        .text("Liner Thickness (mm)")
+                        .step_by(0.5),
+                )
+                .changed()
+            {
+                self.state.params.liner_thickness_mm = thickness;
+                changed = true;
+            }
         }
 
         if let Some(ref mut rec) = self.state.recipe {
@@ -595,31 +672,33 @@ impl OpUiApp {
             {
                 changed = true;
             }
-            let mut flex = rec.alignment_f64("flexion_deg", 5.0);
-            let mut add = rec.alignment_f64("adduction_deg", 5.0);
-            if ui
-                .add(
-                    egui::Slider::new(&mut flex, -5.0..=20.0)
-                        .text("Socket Flexion (deg)")
-                        .step_by(0.5),
-                )
-                .changed()
-            {
-                rec.alignment
-                    .insert("flexion_deg".to_string(), serde_json::Value::from(flex));
-                changed = true;
-            }
-            if ui
-                .add(
-                    egui::Slider::new(&mut add, -10.0..=15.0)
-                        .text("Socket Adduction (deg)")
-                        .step_by(0.5),
-                )
-                .changed()
-            {
-                rec.alignment
-                    .insert("adduction_deg".to_string(), serde_json::Value::from(add));
-                changed = true;
+            if !is_splint {
+                let mut flex = rec.alignment_f64("flexion_deg", 5.0);
+                let mut add = rec.alignment_f64("adduction_deg", 5.0);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut flex, -5.0..=20.0)
+                            .text("Socket Flexion (deg)")
+                            .step_by(0.5),
+                    )
+                    .changed()
+                {
+                    rec.alignment
+                        .insert("flexion_deg".to_string(), serde_json::Value::from(flex));
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut add, -10.0..=15.0)
+                            .text("Socket Adduction (deg)")
+                            .step_by(0.5),
+                    )
+                    .changed()
+                {
+                    rec.alignment
+                        .insert("adduction_deg".to_string(), serde_json::Value::from(add));
+                    changed = true;
+                }
             }
             ui.small(format!(
                 "Recipe ops: {} | Scan SHA: {}",
@@ -672,90 +751,273 @@ impl OpUiApp {
     }
 
     fn draw_step_lattice(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Clinical Liner Controls").strong());
         let mut lattice_changed = false;
-        lattice_changed |= ui
-            .add(
-                egui::Slider::new(&mut self.state.params.bony_relief_softness, 0.0..=1.0)
-                    .text("Bony Relief Softness")
-                    .step_by(0.05),
-            )
-            .changed();
-        lattice_changed |= ui
-            .add(
-                egui::Slider::new(
-                    &mut self.state.params.volume_swing_accommodation,
-                    0.0..=1.0,
-                )
-                .text("Volume-Swing Accommodation")
-                .step_by(0.05),
-            )
-            .changed();
+        let is_splint = self.state.params.device_kind == DeviceKind::UpperLimbSplint;
+        let is_prosthetic = matches!(
+            self.state.params.device_kind,
+            DeviceKind::Transtibial | DeviceKind::Transfemoral
+        );
 
-        ui.add_space(4.0);
-        ui.label("Hygiene Skin Mode:");
-        ui.horizontal(|ui| {
-            lattice_changed |= ui
-                .radio_value(
-                    &mut self.state.params.liner_skin_mode,
-                    LinerSkinOption::WashableOpenCell,
-                    LinerSkinOption::WashableOpenCell.label(),
-                )
-                .changed();
-            lattice_changed |= ui
-                .radio_value(
-                    &mut self.state.params.liner_skin_mode,
-                    LinerSkinOption::SoftSkin,
-                    LinerSkinOption::SoftSkin.label(),
-                )
-                .changed();
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Nozzle Size:");
-            for preset in [0.4, 0.6, 0.8] {
+        if is_splint {
+            ui.label(RichText::new("Open-Lattice Upper-Limb Splint Controls").strong());
+            ui.horizontal(|ui| {
+                ui.label("Laterality:");
                 lattice_changed |= ui
-                    .selectable_value(
-                        &mut self.state.params.nozzle_mm,
-                        preset,
-                        format!("{preset:.1} mm"),
+                    .radio_value(
+                        &mut self.state.params.splint.side,
+                        SplintSideOption::Left,
+                        SplintSideOption::Left.label(),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.side,
+                        SplintSideOption::Right,
+                        SplintSideOption::Right.label(),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Polymer:");
+                lattice_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.material,
+                        SplintMaterialOption::Petg,
+                        SplintMaterialOption::Petg.label(),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.material,
+                        SplintMaterialOption::Tpu95A,
+                        SplintMaterialOption::Tpu95A.label(),
+                    )
+                    .changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Lattice:");
+                let mut pattern_changed = ui
+                    .radio_value(
+                        &mut self.state.params.splint.pattern,
+                        SplintPatternOption::DiamondVoronoi,
+                        SplintPatternOption::DiamondVoronoi.label(),
+                    )
+                    .changed();
+                pattern_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.pattern,
+                        SplintPatternOption::Gyroid,
+                        SplintPatternOption::Gyroid.label(),
+                    )
+                    .changed();
+                if pattern_changed {
+                    self.state.params.splint.relative_density =
+                        self.state.params.splint.pattern.default_relative_density();
+                }
+                lattice_changed |= pattern_changed;
+            });
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.splint.wall_thickness_mm, 3.0..=4.0)
+                        .text("Shell Thickness (mm)")
+                        .step_by(0.1),
+                )
+                .changed();
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(
+                        &mut self.state.params.splint.inner_clearance_mm,
+                        0.0..=2.0,
+                    )
+                    .text("Skin Clearance (mm)")
+                    .step_by(0.1),
+                )
+                .changed();
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.splint.rim_width_mm, 2.0..=12.0)
+                        .text("Solid Trimline Rim (mm)")
+                        .step_by(0.5),
+                )
+                .changed();
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.splint.cell_size_mm, 6.0..=28.0)
+                        .text("Open-Cell Pitch (mm)")
+                        .step_by(1.0),
+                )
+                .changed();
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.splint.relative_density, 0.25..=0.65)
+                        .text("Solid Strut Fraction")
+                        .step_by(0.02),
+                )
+                .changed();
+            ui.small("Includes <= 45 deg Gothic-arch thumb cutout & vertical 25 x 3.5 mm Velcro strap slots.");
+        } else {
+            ui.label(RichText::new("Clinical Liner Controls").strong());
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.bony_relief_softness, 0.0..=1.0)
+                        .text("Bony Relief Softness")
+                        .step_by(0.05),
+                )
+                .changed();
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(
+                        &mut self.state.params.volume_swing_accommodation,
+                        0.0..=1.0,
+                    )
+                    .text("Volume-Swing Accommodation")
+                    .step_by(0.05),
+                )
+                .changed();
+
+            ui.add_space(4.0);
+            ui.label("Hygiene Skin Mode:");
+            ui.horizontal(|ui| {
+                lattice_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.liner_skin_mode,
+                        LinerSkinOption::WashableOpenCell,
+                        LinerSkinOption::WashableOpenCell.label(),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.liner_skin_mode,
+                        LinerSkinOption::SoftSkin,
+                        LinerSkinOption::SoftSkin.label(),
+                    )
+                    .changed();
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Nozzle Size:");
+                for preset in [0.4, 0.6, 0.8] {
+                    lattice_changed |= ui
+                        .selectable_value(
+                            &mut self.state.params.nozzle_mm,
+                            preset,
+                            format!("{preset:.1} mm"),
+                        )
+                        .changed();
+                }
+            });
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.nozzle_mm, 0.25..=1.2)
+                        .text("Custom Nozzle (mm)")
+                        .step_by(0.05),
+                )
+                .changed();
+
+            let is_afo = self.state.params.device_kind == DeviceKind::Afo;
+            let socket_label = if is_afo {
+                "Synthesize Coupled Rigid AFO Outer Shell"
+            } else {
+                "Synthesize Coupled Rigid Outer Socket"
+            };
+            let wall_label = if is_afo {
+                "Rigid AFO Shell Wall (mm)"
+            } else {
+                "Rigid Socket Wall (mm)"
+            };
+
+            ui.add_space(4.0);
+            lattice_changed |= ui
+                .checkbox(&mut self.state.params.include_rigid_socket, socket_label)
+                .changed();
+            if self.state.params.include_rigid_socket {
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
+                            .text(wall_label)
+                            .step_by(0.25),
                     )
                     .changed();
             }
-        });
-        lattice_changed |= ui
-            .add(
-                egui::Slider::new(&mut self.state.params.nozzle_mm, 0.25..=1.2)
-                    .text("Custom Nozzle (mm)")
-                    .step_by(0.05),
-            )
-            .changed();
 
-        let is_afo = self.state.params.device_kind == DeviceKind::Afo;
-        let socket_label = if is_afo {
-            "Synthesize Coupled Rigid AFO Outer Shell"
-        } else {
-            "Synthesize Coupled Rigid Outer Socket"
-        };
-        let wall_label = if is_afo {
-            "Rigid AFO Shell Wall (mm)"
-        } else {
-            "Rigid Socket Wall (mm)"
-        };
-
-        ui.add_space(4.0);
-        lattice_changed |= ui
-            .checkbox(&mut self.state.params.include_rigid_socket, socket_label)
-            .changed();
-        if self.state.params.include_rigid_socket {
-            lattice_changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
-                        .text(wall_label)
-                        .step_by(0.25),
+            if is_prosthetic {
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(
+                    RichText::new("Multi-Posture Comfort Brim (<= 42 deg)").strong(),
                 )
-                .changed();
+                .id_salt("comfort_brim_controls")
+                .default_open(true)
+                .show(ui, |ui| {
+                    lattice_changed |= ui
+                        .checkbox(
+                            &mut self.state.params.comfort_brim_enabled,
+                            "Enable Soft Flared Comfort Brim",
+                        )
+                        .changed();
+                    if self.state.params.comfort_brim_enabled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Flexion Sector:");
+                            for preset in ComfortBrimSectorPreset::all() {
+                                lattice_changed |= ui
+                                    .selectable_value(
+                                        &mut self.state.params.comfort_brim_sector,
+                                        preset,
+                                        preset.label(),
+                                    )
+                                    .changed();
+                            }
+                        });
+                        lattice_changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.state.params.comfort_brim.transition_band_mm,
+                                    20.0..=30.0,
+                                )
+                                .text("Transition Band (mm)")
+                                .step_by(0.5),
+                            )
+                            .changed();
+                        lattice_changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.state.params.comfort_brim.flare_mm,
+                                    1.5..=3.0,
+                                )
+                                .text("Outward Brim Flare (mm)")
+                                .step_by(0.1),
+                            )
+                            .changed();
+                        lattice_changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.state.params.comfort_brim.min_density,
+                                    0.15..=0.30,
+                                )
+                                .text("Proximal Edge Min Density")
+                                .step_by(0.01),
+                            )
+                            .changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Brim Topology:");
+                            lattice_changed |= ui
+                                .radio_value(
+                                    &mut self.state.params.comfort_brim.target_topology,
+                                    BrimTargetTopology::ReEntrantAuxetic,
+                                    "Re-Entrant Auxetic",
+                                )
+                                .changed();
+                            lattice_changed |= ui
+                                .radio_value(
+                                    &mut self.state.params.comfort_brim.target_topology,
+                                    BrimTargetTopology::Gyroid,
+                                    "Gyroid",
+                                )
+                                .changed();
+                        });
+                    }
+                });
+            }
         }
 
         ui.add_space(6.0);
@@ -827,117 +1089,121 @@ impl OpUiApp {
             self.state.invalidate_lattice();
         }
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.label(RichText::new("Biomechanical FEA Optimization").strong());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self.state.params.device_kind == DeviceKind::Afo {
-                ui.add_enabled(false, egui::Button::new("Run Full Biomechanical FEA"));
-                ui.small("3D socket Macro-FEA applies to TT/TF prosthetic limbs; AFO uses anatomical malleolar/metatarsal pressure fields.");
-            } else if !self.fea_jobs.is_running() {
-                let can_run_fea = !self.jobs.is_running();
-                if ui
-                    .add_enabled(can_run_fea, egui::Button::new("Run Full Biomechanical FEA"))
-                    .clicked()
-                {
-                    match self.state.build_fea_job_input() {
-                        Ok(input) => {
-                            if let Err(err) = self.fea_jobs.start(input) {
-                                self.set_error(err);
-                            } else {
-                                self.state.last_error = None;
-                                self.state.status_message =
-                                    "Running 3D biomechanical FEA (Stance, -5%, +5%)...".to_string();
+        if is_prosthetic {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new("Biomechanical FEA Optimization").strong());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if !self.fea_jobs.is_running() {
+                    let can_run_fea = !self.jobs.is_running();
+                    if ui
+                        .add_enabled(can_run_fea, egui::Button::new("Run Full Biomechanical FEA"))
+                        .clicked()
+                    {
+                        match self.state.build_fea_job_input() {
+                            Ok(input) => {
+                                if let Err(err) = self.fea_jobs.start(input) {
+                                    self.set_error(err);
+                                } else {
+                                    self.state.last_error = None;
+                                    self.state.status_message =
+                                        "Running 3D biomechanical FEA (Stance, -5%, +5%)..."
+                                            .to_string();
+                                }
                             }
+                            Err(err) => self.set_error(err),
                         }
-                        Err(err) => self.set_error(err),
+                    }
+                } else {
+                    if let Some(ref prog) = self.last_fea_progress {
+                        ui.label(RichText::new(&prog.phase).strong());
+                        ui.add(
+                            egui::ProgressBar::new(prog.fraction)
+                                .show_percentage()
+                                .animate(true),
+                        );
+                        ui.small(&prog.detail);
+                    } else {
+                        ui.add(egui::ProgressBar::new(0.1).animate(true));
+                    }
+                    if ui.button("Cancel FEA").clicked() {
+                        self.fea_jobs.cancel();
+                        self.last_fea_progress = None;
+                        self.state.status_message = "Biomechanical FEA cancelled.".to_string();
                     }
                 }
-            } else {
-                if let Some(ref prog) = self.last_fea_progress {
-                    ui.label(RichText::new(&prog.phase).strong());
-                    ui.add(
-                        egui::ProgressBar::new(prog.fraction)
-                            .show_percentage()
-                            .animate(true),
-                    );
-                    ui.small(&prog.detail);
-                } else {
-                    ui.add(egui::ProgressBar::new(0.1).animate(true));
-                }
-                if ui.button("Cancel FEA").clicked() {
-                    self.fea_jobs.cancel();
-                    self.last_fea_progress = None;
-                    self.state.status_message = "Biomechanical FEA cancelled.".to_string();
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                ui.small(
+                    "Browser WASM uses instant heuristic pressure fields. Full Neo-Hookean FEA solving is available on native desktop.",
+                );
+                if self.state.fea_summary.is_none()
+                    && ui.button("Load Pre-Computed TT FEA Demo").clicked()
+                {
+                    self.state.load_precomputed_fea_demo();
                 }
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            ui.small(
-                "Browser WASM uses instant heuristic pressure fields. Full Neo-Hookean FEA solving is available on native desktop.",
-            );
-            if self.state.fea_summary.is_none() && ui.button("Load Pre-Computed TT FEA Demo").clicked() {
-                self.state.load_precomputed_fea_demo();
-            }
-        }
 
-        if let Some(ref fea) = self.state.fea_summary {
-            ui.add_space(4.0);
-            let badge_color = if fea.is_precomputed_demo {
-                Color32::LIGHT_BLUE
-            } else {
-                Color32::LIGHT_GREEN
-            };
-            ui.colored_label(badge_color, &fea.source_label);
-            ui.label(format!(
-                "Stance peak: {:.4} -> {:.4} MPa (-{:.1}%)",
-                fea.baseline_peak_pressure_mpa,
-                fea.optimized_peak_pressure_mpa,
-                fea.peak_pressure_reduction_pct
-            ));
-            let crest_delta_pct = if fea.baseline_crest_pressure_mpa > 1e-9 {
-                (fea.optimized_crest_pressure_mpa - fea.baseline_crest_pressure_mpa)
-                    / fea.baseline_crest_pressure_mpa
-                    * 100.0
-            } else {
-                0.0
-            };
-            ui.label(format!(
-                "Tibial crest peak: {:.4} -> {:.4} MPa ({:+.1}%)",
-                fea.baseline_crest_pressure_mpa,
-                fea.optimized_crest_pressure_mpa,
-                crest_delta_pct
-            ));
-            if fea.baseline_gain_fibular_pressure_mpa > 0.0 {
-                let fib_delta_pct = (fea.optimized_gain_fibular_pressure_mpa
-                    - fea.baseline_gain_fibular_pressure_mpa)
-                    / fea.baseline_gain_fibular_pressure_mpa
-                    * 100.0;
+            if let Some(ref fea) = self.state.fea_summary {
+                ui.add_space(4.0);
+                let badge_color = if fea.is_precomputed_demo {
+                    Color32::LIGHT_BLUE
+                } else {
+                    Color32::LIGHT_GREEN
+                };
+                ui.colored_label(badge_color, &fea.source_label);
                 ui.label(format!(
-                    "+5% swelling fibular head: {:.4} -> {:.4} MPa ({:+.1}%)",
-                    fea.baseline_gain_fibular_pressure_mpa,
-                    fea.optimized_gain_fibular_pressure_mpa,
-                    fib_delta_pct
+                    "Stance peak: {:.4} -> {:.4} MPa (-{:.1}%)",
+                    fea.baseline_peak_pressure_mpa,
+                    fea.optimized_peak_pressure_mpa,
+                    fea.peak_pressure_reduction_pct
+                ));
+                let crest_delta_pct = if fea.baseline_crest_pressure_mpa > 1e-9 {
+                    (fea.optimized_crest_pressure_mpa - fea.baseline_crest_pressure_mpa)
+                        / fea.baseline_crest_pressure_mpa
+                        * 100.0
+                } else {
+                    0.0
+                };
+                ui.label(format!(
+                    "Tibial crest peak: {:.4} -> {:.4} MPa ({:+.1}%)",
+                    fea.baseline_crest_pressure_mpa,
+                    fea.optimized_crest_pressure_mpa,
+                    crest_delta_pct
+                ));
+                if fea.baseline_gain_fibular_pressure_mpa > 0.0 {
+                    let fib_delta_pct = (fea.optimized_gain_fibular_pressure_mpa
+                        - fea.baseline_gain_fibular_pressure_mpa)
+                        / fea.baseline_gain_fibular_pressure_mpa
+                        * 100.0;
+                    ui.label(format!(
+                        "+5% swelling fibular head: {:.4} -> {:.4} MPa ({:+.1}%)",
+                        fea.baseline_gain_fibular_pressure_mpa,
+                        fea.optimized_gain_fibular_pressure_mpa,
+                        fib_delta_pct
+                    ));
+                }
+                ui.small(format!(
+                    "Mesh: {} nodes, {} tets | Solve: {:.2} s",
+                    fea.node_count, fea.element_count, fea.solve_time_secs
                 ));
             }
-            ui.small(format!(
-                "Mesh: {} nodes, {} tets | Solve: {:.2} s",
-                fea.node_count, fea.element_count, fea.solve_time_secs
-            ));
         }
 
         ui.add_space(8.0);
         if !self.jobs.is_running() {
-            let gen_label = if self.state.params.device_kind == DeviceKind::Afo {
-                if self.state.params.include_rigid_socket {
-                    "Generate AFO Liner & Shell"
-                } else {
-                    "Generate AFO Liner"
+            let gen_label = match self.state.params.device_kind {
+                DeviceKind::UpperLimbSplint => "Generate Open-Lattice Splint",
+                DeviceKind::Afo => {
+                    if self.state.params.include_rigid_socket {
+                        "Generate AFO Liner & Shell"
+                    } else {
+                        "Generate AFO Liner"
+                    }
                 }
-            } else {
-                "Generate Liner & Socket"
+                DeviceKind::Transtibial | DeviceKind::Transfemoral => "Generate Liner & Socket",
             };
             if ui.button(gen_label).clicked() {
                 match self.state.build_lattice_job_input() {
@@ -975,11 +1241,128 @@ impl OpUiApp {
             ui.add_space(4.0);
             ui.colored_label(Color32::LIGHT_GREEN, summary);
         }
+
+        if is_prosthetic {
+            ui.add_space(8.0);
+            ui.separator();
+            self.draw_shim_kit_section(ui);
+        }
+    }
+
+    fn draw_shim_kit_section(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("Targeted Snap-In Volume Shim Kit (1/2/3 mm)").strong())
+            .id_salt("volume_shim_kit_section")
+            .default_open(!self.state.pending_shim_regions.is_empty() || self.state.shim_kit_summary.is_some())
+            .show(ui, |ui| {
+                if self.state.pending_shim_regions.is_empty() {
+                    ui.small(
+                        "No shim regions queued yet. Run Atrophy Diff -> Generate Compensating Shims or pin Slippage -> Suggest Relief.",
+                    );
+                } else {
+                    ui.small("Select queued target patch (from M5 Atrophy Diff or M6 Slippage):");
+                    for (idx, region) in self.state.pending_shim_regions.iter().enumerate() {
+                        ui.radio_value(
+                            &mut self.state.selected_shim_region_idx,
+                            idx,
+                            format!(
+                                "{} (r={:.0} mm, min {:+.2} mm)",
+                                region.label, region.radius_mm, region.min_dev_mm
+                            ),
+                        );
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.state.attach_shim_detents_to_liner,
+                            "Cut matching +0.30 mm alignment detents on outer liner",
+                        )
+                        .changed()
+                    {
+                        self.state.invalidate_lattice();
+                    }
+
+                    ui.add_space(4.0);
+                    if !self.shim_jobs.is_running() {
+                        if ui.button("Generate 1/2/3 mm Snap-In Shim Kit").clicked() {
+                            match self.state.build_shim_kit_input() {
+                                Ok(input) => {
+                                    if let Err(err) = self.shim_jobs.start(input) {
+                                        self.set_error(err);
+                                    } else {
+                                        self.state.last_error = None;
+                                        self.state.status_message =
+                                            "Synthesizing embossed 1mm/2mm/3mm snap-in shim kit..."
+                                                .to_string();
+                                    }
+                                }
+                                Err(err) => self.set_error(err),
+                            }
+                        }
+                    } else {
+                        if let Some(ref prog) = self.last_shim_progress {
+                            ui.label(RichText::new(&prog.phase).strong());
+                            ui.add(
+                                egui::ProgressBar::new(prog.fraction)
+                                    .show_percentage()
+                                    .animate(true),
+                            );
+                            ui.small(&prog.detail);
+                        } else {
+                            ui.add(egui::ProgressBar::new(0.1).animate(true));
+                        }
+                        if ui.button("Cancel Shim Kit").clicked() {
+                            self.shim_jobs.cancel();
+                            self.last_shim_progress = None;
+                            self.state.status_message = "Shim kit job cancelled.".to_string();
+                        }
+                    }
+                }
+
+                if let Some(ref summary) = self.last_shim_summary {
+                    ui.small(summary);
+                }
+
+                if let Some(ref kit) = self.state.shim_kit_summary {
+                    ui.add_space(4.0);
+                    let col = if kit.dfm_passed {
+                        Color32::LIGHT_GREEN
+                    } else {
+                        Color32::LIGHT_RED
+                    };
+                    ui.colored_label(
+                        col,
+                        format!(
+                            "Shim Kit {}: arc {:.1} deg | area {:.0} mm^2 | labels {:?}",
+                            if kit.dfm_passed { "DFM PASS" } else { "DFM FAIL" },
+                            kit.subtended_arc_deg,
+                            kit.surface_area_mm2,
+                            kit.embossed_labels
+                        ),
+                    );
+                    if let Some(plate_bytes) = self.state.shim_plate_3mf.clone() {
+                        if ui
+                            .button("Export patient_shim_kit_plate.3mf (1/2/3 mm)")
+                            .clicked()
+                        {
+                            self.export_bytes(
+                                "patient_shim_kit_plate.3mf",
+                                "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+                                &plate_bytes,
+                            );
+                        }
+                    }
+                }
+            });
     }
 
     fn draw_step_export(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Slicer & Filament Profiles").strong());
         let mut export_changed = false;
+        let is_splint = self.state.params.device_kind == DeviceKind::UpperLimbSplint;
+        let is_prosthetic = matches!(
+            self.state.params.device_kind,
+            DeviceKind::Transtibial | DeviceKind::Transfemoral
+        );
+
         ui.horizontal(|ui| {
             ui.label("Slicer:");
             export_changed |= ui
@@ -997,43 +1380,124 @@ impl OpUiApp {
                 )
                 .changed();
         });
-        ui.horizontal(|ui| {
-            ui.label("Liner:");
+
+        if is_splint {
+            ui.horizontal(|ui| {
+                ui.label("Splint:");
+                export_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.material,
+                        SplintMaterialOption::Petg,
+                        "PETG",
+                    )
+                    .changed();
+                export_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.splint.material,
+                        SplintMaterialOption::Tpu95A,
+                        "TPU 95A",
+                    )
+                    .changed();
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Liner:");
+                export_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.liner_material,
+                        LinerMaterialProfile::Tpu85A,
+                        "TPU 85A",
+                    )
+                    .changed();
+                export_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.liner_material,
+                        LinerMaterialProfile::Tpu95A,
+                        "TPU 95A",
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Socket:");
+                export_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.socket_material,
+                        SocketMaterialProfile::Petg,
+                        "PETG",
+                    )
+                    .changed();
+                export_changed |= ui
+                    .radio_value(
+                        &mut self.state.params.socket_material,
+                        SocketMaterialProfile::PaCf,
+                        "PA-CF",
+                    )
+                    .changed();
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.label("Skin-Contact Biocompatibility Policy:");
+        ui.horizontal_wrapped(|ui| {
             export_changed |= ui
                 .radio_value(
-                    &mut self.state.params.liner_material,
-                    LinerMaterialProfile::Tpu85A,
-                    "TPU 85A",
+                    &mut self.state.params.liner_pigment_policy,
+                    PigmentPolicy::UndyedNatural,
+                    "Undyed Natural (ISO 10993-5/-10)",
                 )
                 .changed();
             export_changed |= ui
                 .radio_value(
-                    &mut self.state.params.liner_material,
-                    LinerMaterialProfile::Tpu95A,
-                    "TPU 95A",
+                    &mut self.state.params.liner_pigment_policy,
+                    PigmentPolicy::Pigmented,
+                    "Pigmented Filament",
                 )
                 .changed();
         });
-        ui.horizontal(|ui| {
-            ui.label("Socket:");
-            export_changed |= ui
-                .radio_value(
-                    &mut self.state.params.socket_material,
-                    SocketMaterialProfile::Petg,
-                    "PETG",
-                )
-                .changed();
-            export_changed |= ui
-                .radio_value(
-                    &mut self.state.params.socket_material,
-                    SocketMaterialProfile::PaCf,
-                    "PA-CF",
-                )
-                .changed();
-        });
+        if self.state.params.liner_pigment_policy == PigmentPolicy::Pigmented {
+            ui.colored_label(
+                Color32::YELLOW,
+                "Warning: Pigmented filament omits ISO 10993-5/-10 undyed skin-safe certification.",
+            );
+        }
+
         if export_changed {
             self.state.invalidate_export();
         }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Sparse Hygiene & Flushability Gate").strong());
+        if let Some(ref rep) = self.state.flushability_report {
+            ui.colored_label(
+                Color32::LIGHT_GREEN,
+                format!(
+                    "PASS: {} trapped voids | min pore {:.2} mm | {:.1}% flushable ({:.2} mm bricks)",
+                    rep.trapped_void_voxels,
+                    rep.min_channel_diameter_mm,
+                    rep.flushable_void_fraction * 100.0,
+                    rep.voxel_size_mm
+                ),
+            );
+        } else if let Some(ref err) = self.state.flushability_error {
+            ui.colored_label(Color32::LIGHT_RED, format!("FAIL: {err}"));
+        } else {
+            ui.small(
+                "Sparse flushability check not yet run — click Verify Coarse (1.25 mm) or Full (0.5 mm) Hygiene.",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Verify Coarse Hygiene (1.25 mm)").clicked() {
+                if let Err(err) = self.state.run_sparse_flushability_check(Some(1.25)) {
+                    self.set_error(err);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button("Verify Full 0.5 mm Hygiene").clicked() {
+                if let Err(err) = self.state.run_sparse_flushability_check(Some(0.5)) {
+                    self.set_error(err);
+                }
+            }
+        });
 
         ui.add_space(6.0);
         if ui.button("Run FFF DFM & Prepare Export").clicked() {
@@ -1044,10 +1508,11 @@ impl OpUiApp {
 
         if let Some(ref dfm) = self.state.liner_dfm {
             ui.separator();
+            let part_lbl = if is_splint { "Splint" } else { "Liner" };
             ui.colored_label(
                 Color32::LIGHT_GREEN,
                 format!(
-                    "Liner DFM PASS: overhang {:.1}%, thin {:.1}%, trapped voids {}",
+                    "{part_lbl} DFM PASS: overhang {:.1}%, thin {:.1}%, trapped voids {}",
                     dfm.overhang_area_fraction * 100.0,
                     dfm.thin_wall_area_fraction * 100.0,
                     dfm.trapped_void_voxels
@@ -1065,7 +1530,15 @@ impl OpUiApp {
             );
         }
 
-        if self.state.dual_3mf.is_some() || self.state.single_liner_3mf.is_some() {
+        if is_prosthetic {
+            ui.add_space(6.0);
+            self.draw_shim_kit_section(ui);
+        }
+
+        if self.state.dual_3mf.is_some()
+            || self.state.single_liner_3mf.is_some()
+            || self.state.shim_plate_3mf.is_some()
+        {
             ui.add_space(6.0);
             ui.label(RichText::new("Download Slicer Packages").strong());
             self.draw_export_buttons(ui);
@@ -1073,6 +1546,11 @@ impl OpUiApp {
     }
 
     fn draw_export_buttons(&mut self, ui: &mut egui::Ui) {
+        let default_single_name = if self.state.params.device_kind == DeviceKind::UpperLimbSplint {
+            "patient_upper_limb_splint.3mf"
+        } else {
+            "patient_liner_tpu.3mf"
+        };
         let liner_bytes = self
             .state
             .dual_3mf
@@ -1082,7 +1560,7 @@ impl OpUiApp {
                 self.state
                     .single_liner_3mf
                     .as_ref()
-                    .map(|bytes| ("patient_liner_tpu.3mf".to_string(), bytes.clone()))
+                    .map(|bytes| (default_single_name.to_string(), bytes.clone()))
             });
 
         if let Some((fname, bytes)) = liner_bytes {
@@ -1095,6 +1573,15 @@ impl OpUiApp {
             let bytes = bundle.socket_3mf_bytes.clone();
             if ui.button(format!("Export {fname}")).clicked() {
                 self.export_bytes(&fname, "application/vnd.ms-package.3dmanufacturing-3dmodel+xml", &bytes);
+            }
+        }
+        if let Some(plate_bytes) = self.state.shim_plate_3mf.clone() {
+            if ui.button("Export patient_shim_kit_plate.3mf").clicked() {
+                self.export_bytes(
+                    "patient_shim_kit_plate.3mf",
+                    "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+                    &plate_bytes,
+                );
             }
         }
         if let Some(ref md) = self.state.dossier_markdown {

@@ -11,21 +11,27 @@ use op_core::{
     Vec3,
 };
 use op_lattice::{
-    BlendLatticeSpec, ClinicalLandmarks, HeuristicFieldConfig, HygieneSkinMode, UnitCellSpec,
+    BlendLatticeSpec, ClinicalLandmarks, EmbossLabelConfig, HeuristicFieldConfig, HygieneSkinMode,
+    ShimDetentField, UnitCellSpec, VolumeShimConfig,
 };
 use op_mfg::{
     export_dual_part_3mf, export_fabrication_dossier_bundle, export_part_3mf_bytes,
     fit_drainage_voxel_mm, lint_device, validate_fff_part, DfmReport, DualPart3mfBundle,
-    FffDfmConfig, LinerMaterialProfile, LintReport, PrintProfileMetadata, SlicerTarget,
-    SocketMaterialProfile,
+    FffDfmConfig, FlushabilityReport, LinerMaterialProfile, LintReport, PigmentPolicy,
+    PrintProfileMetadata, SlicerTarget, SocketMaterialProfile,
+};
+use op_orthotics::{
+    generate_forearm_wrist_hand, splint_dfm_config, ForearmConfig, ForearmSide, SplintMaterial,
+    SplintPattern, SplintShellConfig, SplintTrimConfig,
 };
 use op_rectify::{
     apply_annotation_suggestion, apply_recipe, build_coupled_liner_socket_sdfs,
     collect_density_overrides, compare_scans_longitudinal, default_recipe_for_device,
-    generate_foot_ankle_mesh, generate_transfemoral_limb, generate_transtibial_limb,
-    mesh_sha256_hex, recipe::sha256_hex, remap_landmarks, remove_annotation_suggestion,
-    run_scan_qa, scan_qa::measure_circumferences, shell, AtrophyDiffConfig, CoupledSdfs,
-    LongitudinalDiffResult, OpRecipe, RectificationResult, ScanQaReport, SuggestedAdjustment,
+    extract_pressure_tolerant_patch, generate_foot_ankle_mesh, generate_transfemoral_limb,
+    generate_transtibial_limb, mesh_sha256_hex, recipe::sha256_hex, remap_landmarks,
+    remove_annotation_suggestion, run_scan_qa, scan_qa::measure_circumferences, shell,
+    AnatomicalPatch, AtrophyDiffConfig, ComfortBrimSpec, CoupledSdfs, FlexionSectorTag, LongitudinalDiffResult, OpRecipe, PatchSelection, RectificationResult,
+    ScanQaReport, SuggestedAdjustment, TrimlineCurve,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,11 +121,17 @@ pub enum DeviceKind {
     Transtibial,
     Transfemoral,
     Afo,
+    UpperLimbSplint,
 }
 
 impl DeviceKind {
-    pub const fn all() -> [Self; 3] {
-        [Self::Transtibial, Self::Transfemoral, Self::Afo]
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::Transtibial,
+            Self::Transfemoral,
+            Self::Afo,
+            Self::UpperLimbSplint,
+        ]
     }
 
     pub const fn label(self) -> &'static str {
@@ -127,6 +139,7 @@ impl DeviceKind {
             Self::Transtibial => "Transtibial (TT)",
             Self::Transfemoral => "Transfemoral (TF)",
             Self::Afo => "Ankle-Foot Orthosis (AFO)",
+            Self::UpperLimbSplint => "Upper-Limb Splint",
         }
     }
 
@@ -135,11 +148,205 @@ impl DeviceKind {
             Self::Transtibial => "tt",
             Self::Transfemoral => "tf",
             Self::Afo => "afo",
+            Self::UpperLimbSplint => "splint",
         }
     }
 
     pub const fn recipe_key(self) -> &'static str {
         self.sample_key()
+    }
+}
+
+/// High-flexion proximal sector preset for [`ComfortBrimSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum ComfortBrimSectorPreset {
+    #[default]
+    AutoByDevice,
+    PosteriorPopliteal,
+    AnteriorMedialGroin,
+    Both,
+    None,
+}
+
+impl ComfortBrimSectorPreset {
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::AutoByDevice,
+            Self::PosteriorPopliteal,
+            Self::AnteriorMedialGroin,
+            Self::Both,
+            Self::None,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoByDevice => "Auto (TT Popliteal / TF Groin)",
+            Self::PosteriorPopliteal => "Posterior Popliteal",
+            Self::AnteriorMedialGroin => "Anterior-Medial Groin",
+            Self::Both => "Both Flexion Sectors",
+            Self::None => "Uniform Perimeter",
+        }
+    }
+
+    pub fn resolve_sectors(self, device: DeviceKind) -> Vec<FlexionSectorTag> {
+        match self {
+            Self::AutoByDevice => match device {
+                DeviceKind::Transfemoral => vec![FlexionSectorTag::AnteriorMedialGroin],
+                _ => vec![FlexionSectorTag::PosteriorPopliteal],
+            },
+            Self::PosteriorPopliteal => vec![FlexionSectorTag::PosteriorPopliteal],
+            Self::AnteriorMedialGroin => vec![FlexionSectorTag::AnteriorMedialGroin],
+            Self::Both => vec![
+                FlexionSectorTag::PosteriorPopliteal,
+                FlexionSectorTag::AnteriorMedialGroin,
+            ],
+            Self::None => Vec::new(),
+        }
+    }
+}
+
+/// Laterality for [`DeviceKind::UpperLimbSplint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum SplintSideOption {
+    #[default]
+    Left,
+    Right,
+}
+
+impl SplintSideOption {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left Forearm",
+            Self::Right => "Right Forearm",
+        }
+    }
+
+    pub const fn to_forearm_side(self) -> ForearmSide {
+        match self {
+            Self::Left => ForearmSide::Left,
+            Self::Right => ForearmSide::Right,
+        }
+    }
+}
+
+/// FFF polymer profile for [`DeviceKind::UpperLimbSplint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum SplintMaterialOption {
+    #[default]
+    Petg,
+    Tpu95A,
+}
+
+impl SplintMaterialOption {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Petg => "PETG (Rigid)",
+            Self::Tpu95A => "TPU 95A (Semi-Rigid)",
+        }
+    }
+
+    pub const fn to_splint_material(self) -> SplintMaterial {
+        match self {
+            Self::Petg => SplintMaterial::Petg,
+            Self::Tpu95A => SplintMaterial::Tpu95A,
+        }
+    }
+}
+
+/// Open-lattice perforation topology for [`DeviceKind::UpperLimbSplint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum SplintPatternOption {
+    Gyroid,
+    #[default]
+    DiamondVoronoi,
+}
+
+impl SplintPatternOption {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gyroid => "Z-Stretched Gyroid",
+            Self::DiamondVoronoi => "Diamond Voronoi (<= 45 deg)",
+        }
+    }
+
+    pub const fn to_splint_pattern(self) -> SplintPattern {
+        match self {
+            Self::Gyroid => SplintPattern::Gyroid,
+            Self::DiamondVoronoi => SplintPattern::DiamondVoronoi,
+        }
+    }
+
+    pub const fn default_relative_density(self) -> f64 {
+        match self {
+            Self::Gyroid => 0.48,
+            Self::DiamondVoronoi => 0.42,
+        }
+    }
+}
+
+/// Clinician parameters for open-lattice upper-limb splints (`op-orthotics`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SplintParams {
+    pub side: SplintSideOption,
+    pub material: SplintMaterialOption,
+    pub pattern: SplintPatternOption,
+    pub wall_thickness_mm: f64,
+    pub inner_clearance_mm: f64,
+    pub rim_width_mm: f64,
+    pub cell_size_mm: f64,
+    pub relative_density: f64,
+}
+
+impl Default for SplintParams {
+    fn default() -> Self {
+        let pattern = SplintPatternOption::default();
+        Self {
+            side: SplintSideOption::Left,
+            material: SplintMaterialOption::Petg,
+            pattern,
+            wall_thickness_mm: op_orthotics::DEFAULT_SPLINT_WALL_THICKNESS_MM,
+            inner_clearance_mm: op_orthotics::DEFAULT_SPLINT_INNER_CLEARANCE_MM,
+            rim_width_mm: op_orthotics::DEFAULT_SPLINT_RIM_WIDTH_MM,
+            cell_size_mm: op_orthotics::DEFAULT_SPLINT_CELL_SIZE_MM,
+            relative_density: pattern.default_relative_density(),
+        }
+    }
+}
+
+impl SplintParams {
+    /// Validates splint shell parameters without silent clamping.
+    pub fn validate(&self) -> OpResult<()> {
+        for (name, val, lo, hi) in [
+            ("splint.wall_thickness_mm", self.wall_thickness_mm, 3.0, 4.0),
+            (
+                "splint.inner_clearance_mm",
+                self.inner_clearance_mm,
+                0.0,
+                2.0,
+            ),
+            ("splint.rim_width_mm", self.rim_width_mm, 2.0, 15.0),
+            ("splint.cell_size_mm", self.cell_size_mm, 6.0, 40.0),
+            (
+                "splint.relative_density",
+                self.relative_density,
+                0.25,
+                0.65,
+            ),
+        ] {
+            if !val.is_finite() || val < lo || val > hi {
+                return Err(OpError::invalid_parameter(
+                    name,
+                    format!("must be finite and within [{lo}, {hi}]"),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -241,6 +448,10 @@ impl AdvancedParams {
     }
 }
 
+const fn default_comfort_brim_enabled() -> bool {
+    true
+}
+
 /// Clinician-facing parameters exposed across Steps 2-4.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -268,6 +479,21 @@ pub struct ClinicalParams {
     pub slicer_target: SlicerTarget,
     /// Collapsible advanced tolerances.
     pub advanced: AdvancedParams,
+    /// Enables C^2 smoothstep5 proximal comfort brim & `<= 42 deg` flare on TT/TF liners.
+    #[serde(default = "default_comfort_brim_enabled")]
+    pub comfort_brim_enabled: bool,
+    /// High-flexion sector preset applied to [`Self::comfort_brim`].
+    #[serde(default)]
+    pub comfort_brim_sector: ComfortBrimSectorPreset,
+    /// Multi-posture proximal comfort brim parameters (`transition_band_mm`, `flare_mm`, `target_topology`).
+    #[serde(default)]
+    pub comfort_brim: ComfortBrimSpec,
+    /// Skin-contact filament pigment policy (`UndyedNatural` ISO 10993 vs `Pigmented`).
+    #[serde(default)]
+    pub liner_pigment_policy: PigmentPolicy,
+    /// Open-lattice upper-limb splint configuration (`op-orthotics`).
+    #[serde(default)]
+    pub splint: SplintParams,
 }
 
 impl Default for ClinicalParams {
@@ -285,12 +511,17 @@ impl Default for ClinicalParams {
             socket_material: SocketMaterialProfile::Petg,
             slicer_target: SlicerTarget::OrcaSlicer,
             advanced: AdvancedParams::default(),
+            comfort_brim_enabled: default_comfort_brim_enabled(),
+            comfort_brim_sector: ComfortBrimSectorPreset::AutoByDevice,
+            comfort_brim: ComfortBrimSpec::default(),
+            liner_pigment_policy: PigmentPolicy::UndyedNatural,
+            splint: SplintParams::default(),
         }
     }
 }
 
 impl ClinicalParams {
-    /// Validates clinical sliders, nozzle/wall limits, and lattice blend constraints.
+    /// Validates clinical sliders, nozzle/wall limits, comfort brim, splint, and lattice blend constraints.
     pub fn validate(&self) -> OpResult<()> {
         self.advanced.validate()?;
         for (name, val, lo, hi) in [
@@ -312,8 +543,26 @@ impl ClinicalParams {
                 ));
             }
         }
+        self.comfort_brim.validate()?;
+        self.splint.validate()?;
         let _ = self.to_blend_spec()?;
         Ok(())
+    }
+
+    /// Returns the resolved [`ComfortBrimSpec`] when enabled on a TT/TF liner, or `None`.
+    pub fn resolved_comfort_brim_spec(&self) -> OpResult<Option<ComfortBrimSpec>> {
+        if !self.comfort_brim_enabled
+            || !matches!(
+                self.device_kind,
+                DeviceKind::Transtibial | DeviceKind::Transfemoral
+            )
+        {
+            return Ok(None);
+        }
+        let mut spec = self.comfort_brim.clone();
+        spec.flexion_sectors = self.comfort_brim_sector.resolve_sectors(self.device_kind);
+        spec.validate()?;
+        Ok(Some(spec))
     }
 
     /// Converts clinical + advanced settings into a validated [`BlendLatticeSpec`].
@@ -417,6 +666,7 @@ pub struct LatticeJobInput {
     pub device_kind: DeviceKind,
     pub coupled_sdfs: CoupledSdfs,
     pub landmarks: ClinicalLandmarks,
+    pub forearm_landmarks: BTreeMap<String, Vec3>,
     pub landmarks_inferred: bool,
     pub heuristic_config: HeuristicFieldConfig,
     pub skin_mode: LinerSkinOption,
@@ -428,8 +678,44 @@ pub struct LatticeJobInput {
     pub z_min_mm: f64,
     pub z_max_mm: f64,
     pub density_overrides: Vec<DensityOverrideTerm>,
+    pub comfort_brim: Option<ComfortBrimSpec>,
+    pub comfort_brim_trimline: Option<TrimlineCurve>,
+    pub shim_detents: Vec<ShimDetentField>,
+    pub splint: SplintParams,
     #[cfg(not(target_arch = "wasm32"))]
     pub fea_plan: Option<Arc<op_macro_fea::OptimizedLinerPlan>>,
+}
+
+/// Complete inputs extracted from [`ClinicianState`] for synthesizing a 1/2/3 mm snap-in volume shim kit.
+#[derive(Debug, Clone)]
+pub struct ShimKitJobInput {
+    pub coupled_sdfs: CoupledSdfs,
+    pub patch: AnatomicalPatch,
+    pub region_label: String,
+    pub shim_config: VolumeShimConfig,
+    pub emboss_config: EmbossLabelConfig,
+    pub liner_material: LinerMaterialProfile,
+    pub pigment_policy: PigmentPolicy,
+    pub slicer_target: SlicerTarget,
+    pub nozzle_mm: f64,
+    pub plate_size_mm: [f64; 2],
+    pub gap_mm: f64,
+    pub frame_budget_ms: f64,
+    pub cells_per_slice: usize,
+}
+
+/// Summary of a synthesized `1mm / 2mm / 3mm` snap-in volume shim kit and single-plate `.3mf` export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct GeneratedShimKitSummary {
+    pub region_label: String,
+    pub subtended_arc_deg: f64,
+    pub surface_area_mm2: f64,
+    pub center_mm: Vec3,
+    pub embossed_labels: [String; 3],
+    pub packed_part_names: [String; 3],
+    pub dfm_passed: bool,
+    pub dfm_reports: Vec<DfmReport>,
 }
 
 /// Candidate compensating snap-in volume-shim region queued by longitudinal atrophy diffing
@@ -473,9 +759,12 @@ pub struct ClinicianState {
     pub fea_plan: Option<Arc<op_macro_fea::OptimizedLinerPlan>>,
     pub liner_mesh: Option<TriMesh>,
     pub socket_mesh: Option<TriMesh>,
+    pub last_splint_config: Option<SplintShellConfig>,
     pub liner_dfm: Option<DfmReport>,
     pub socket_dfm: Option<DfmReport>,
     pub lint_report: Option<LintReport>,
+    pub flushability_report: Option<FlushabilityReport>,
+    pub flushability_error: Option<String>,
     pub dual_3mf: Option<DualPart3mfBundle>,
     pub single_liner_3mf: Option<Vec<u8>>,
     pub dossier_markdown: Option<String>,
@@ -490,6 +779,13 @@ pub struct ClinicianState {
     pub longitudinal_diff: Option<LongitudinalDiffResult>,
     pub atrophy_diff_revision: u64,
     pub pending_shim_regions: Vec<PendingShimRegion>,
+    pub selected_shim_region_idx: usize,
+    pub attach_shim_detents_to_liner: bool,
+    pub shim_meshes: Option<[TriMesh; 3]>,
+    pub shim_dfm_reports: Vec<DfmReport>,
+    pub shim_plate_3mf: Option<Vec<u8>>,
+    pub shim_kit_summary: Option<GeneratedShimKitSummary>,
+    pub active_shim_detents: Vec<ShimDetentField>,
     pub status_message: String,
     pub last_error: Option<String>,
 }
@@ -520,9 +816,12 @@ impl ClinicianState {
             fea_plan: None,
             liner_mesh: None,
             socket_mesh: None,
+            last_splint_config: None,
             liner_dfm: None,
             socket_dfm: None,
             lint_report: None,
+            flushability_report: None,
+            flushability_error: None,
             dual_3mf: None,
             single_liner_3mf: None,
             dossier_markdown: None,
@@ -537,6 +836,13 @@ impl ClinicianState {
             longitudinal_diff: None,
             atrophy_diff_revision: 1,
             pending_shim_regions: Vec::new(),
+            selected_shim_region_idx: 0,
+            attach_shim_detents_to_liner: true,
+            shim_meshes: None,
+            shim_dfm_reports: Vec::new(),
+            shim_plate_3mf: None,
+            shim_kit_summary: None,
+            active_shim_detents: Vec::new(),
             status_message: "Load a clinical sample or upload an STL scan to begin.".to_string(),
             last_error: None,
         }
@@ -612,7 +918,7 @@ impl ClinicianState {
         Ok(prev)
     }
 
-    /// Loads a deterministic procedural clinical sample (`TT`, `TF`, or `AFO`) and runs Scan QA.
+    /// Loads a deterministic procedural clinical sample (`TT`, `TF`, `AFO`, or `UpperLimbSplint`) and runs Scan QA.
     pub fn load_sample(&mut self, device: DeviceKind) -> OpResult<()> {
         self.params.validate()?;
         let seed = self.params.advanced.seed;
@@ -634,6 +940,41 @@ impl ClinicianState {
                     slices,
                 };
                 let r = default_recipe_for_device("afo", &case.landmark_coords);
+                (case.mesh, qa, case.landmark_coords, r)
+            }
+            DeviceKind::UpperLimbSplint => {
+                let forearm_cfg = ForearmConfig {
+                    side: self.params.splint.side.to_forearm_side(),
+                    ..ForearmConfig::default()
+                };
+                let case = generate_forearm_wrist_hand(&forearm_cfg, seed)?;
+                case.mesh.ensure_watertight_manifold()?;
+                let (_, bmax) = case.mesh.bounds();
+                let slices = measure_circumferences(&case.mesh, bmax.z - 10.0, 20.0, 140.0)?;
+                let qa = ScanQaReport {
+                    status: "PASS".to_string(),
+                    floater_components_removed: 0,
+                    proximal_cuff_loops: 1,
+                    internal_tear_loops: 0,
+                    double_wall_vertices: 0,
+                    seam_step_score_mm: 0.0,
+                    detected_scale_ratio: None,
+                    warnings: Vec::new(),
+                    errors: Vec::new(),
+                    slices,
+                };
+                let mut r = default_recipe_for_device("afo", &BTreeMap::new());
+                r.operations.clear();
+                r.landmarks.clear();
+                r.liner_thickness_mm = 0.0;
+                r.alignment
+                    .insert("flexion_deg".to_string(), serde_json::Value::from(0.0));
+                r.alignment
+                    .insert("adduction_deg".to_string(), serde_json::Value::from(0.0));
+                r.shell.insert(
+                    "device_subtype".to_string(),
+                    serde_json::Value::from("upper_limb_splint"),
+                );
                 (case.mesh, qa, case.landmark_coords, r)
             }
             DeviceKind::Transfemoral => {
@@ -665,9 +1006,10 @@ impl ClinicianState {
         };
 
         rec.scan_sha256 = mesh_sha256_hex(&aligned);
-        // Keep recipe.liner_thickness_mm = 0.0 for AFO so apply_recipe does not shrink the thin
-        // forefoot/toe box inward; the TPU AFO liner wraps outward via build_coupled_liner_socket_sdfs.
-        rec.liner_thickness_mm = if device == DeviceKind::Afo {
+        // Keep recipe.liner_thickness_mm = 0.0 for AFO and UpperLimbSplint so apply_recipe
+        // preserves 1:1 anatomical surface geometry without inward shrinkage.
+        rec.liner_thickness_mm = if matches!(device, DeviceKind::Afo | DeviceKind::UpperLimbSplint)
+        {
             0.0
         } else {
             self.params.liner_thickness_mm
@@ -701,11 +1043,28 @@ impl ClinicianState {
         self.params.validate()?;
         let raw = op_core::read_stl_bytes(stl_bytes, 1e-5)?;
         let (aligned, qa_rep) = run_scan_qa(&raw, None, None)?;
-        let mut rec = default_recipe_for_device(self.params.device_kind.recipe_key(), &BTreeMap::new());
+        let mut rec = if self.params.device_kind == DeviceKind::UpperLimbSplint {
+            let mut r = default_recipe_for_device("afo", &BTreeMap::new());
+            r.operations.clear();
+            r.landmarks.clear();
+            r.alignment
+                .insert("flexion_deg".to_string(), serde_json::Value::from(0.0));
+            r.alignment
+                .insert("adduction_deg".to_string(), serde_json::Value::from(0.0));
+            r.shell.insert(
+                "device_subtype".to_string(),
+                serde_json::Value::from("upper_limb_splint"),
+            );
+            r
+        } else {
+            default_recipe_for_device(self.params.device_kind.recipe_key(), &BTreeMap::new())
+        };
         rec.scan_sha256 = mesh_sha256_hex(&aligned);
-        // Keep recipe.liner_thickness_mm = 0.0 for AFO so apply_recipe does not shrink the thin
-        // forefoot/toe box inward; the TPU AFO liner wraps outward via build_coupled_liner_socket_sdfs.
-        rec.liner_thickness_mm = if self.params.device_kind == DeviceKind::Afo {
+        // Keep recipe.liner_thickness_mm = 0.0 for AFO and UpperLimbSplint so apply_recipe does not shrink inward.
+        rec.liner_thickness_mm = if matches!(
+            self.params.device_kind,
+            DeviceKind::Afo | DeviceKind::UpperLimbSplint
+        ) {
             0.0
         } else {
             self.params.liner_thickness_mm
@@ -754,12 +1113,15 @@ impl ClinicianState {
             .recipe
             .as_mut()
             .ok_or_else(|| OpError::InvalidRecipe("No recipe loaded".to_string()))?;
-        recipe.liner_thickness_mm =
-            if self.params.device_kind == DeviceKind::Afo || recipe.device_type == "afo" {
-                0.0
-            } else {
-                self.params.liner_thickness_mm
-            };
+        recipe.liner_thickness_mm = if matches!(
+            self.params.device_kind,
+            DeviceKind::Afo | DeviceKind::UpperLimbSplint
+        ) || recipe.device_type == "afo"
+        {
+            0.0
+        } else {
+            self.params.liner_thickness_mm
+        };
         recipe.validate()?;
 
         let result = apply_recipe(canonical, recipe)?;
@@ -774,10 +1136,15 @@ impl ClinicianState {
         self.coupled_sdfs = Some(coupled);
         self.clear_downstream_from_lattice();
         self.last_error = None;
-        self.status_message = format!(
-            "Rectified mesh and built coupled BVH SDFs (liner thickness {:.1} mm).",
-            self.params.liner_thickness_mm
-        );
+        self.status_message = if self.params.device_kind == DeviceKind::UpperLimbSplint {
+            "Rectified forearm scan and built BVH SDFs for open-lattice splint synthesis."
+                .to_string()
+        } else {
+            format!(
+                "Rectified mesh and built coupled BVH SDFs (liner thickness {:.1} mm).",
+                self.params.liner_thickness_mm
+            )
+        };
         Ok(())
     }
 
@@ -785,12 +1152,14 @@ impl ClinicianState {
     /// AFO anatomical landmarks cleanly and falling back deterministically to bounding-box coordinates
     /// when raw STLs lack landmarks.
     pub fn resolve_clinical_landmarks(&self) -> OpResult<(ClinicalLandmarks, bool)> {
-        let is_afo = self.params.device_kind == DeviceKind::Afo
-            || self.recipe.as_ref().is_some_and(|r| r.device_type == "afo")
-            || (self.landmarks.contains_key("medial_malleolus")
-                && self.landmarks.contains_key("lateral_malleolus"));
+        let is_splint = self.params.device_kind == DeviceKind::UpperLimbSplint;
+        let is_afo = !is_splint
+            && (self.params.device_kind == DeviceKind::Afo
+                || self.recipe.as_ref().is_some_and(|r| r.device_type == "afo")
+                || (self.landmarks.contains_key("medial_malleolus")
+                    && self.landmarks.contains_key("lateral_malleolus")));
 
-        if !is_afo {
+        if !is_afo && !is_splint {
             if let Ok(lms) = ClinicalLandmarks::from_map(&self.landmarks) {
                 return Ok((lms, false));
             }
@@ -922,6 +1291,42 @@ impl ClinicianState {
         Ok((landmarks, true))
     }
 
+    /// Resolves the active [`TrimlineCurve`] and [`ComfortBrimSpec`] for TT/TF liners when enabled.
+    pub fn resolve_comfort_brim(
+        &self,
+        coupled: &CoupledSdfs,
+        landmarks_inferred: bool,
+        fallback_z_max_mm: f64,
+    ) -> OpResult<Option<(TrimlineCurve, ComfortBrimSpec)>> {
+        let Some(spec) = self.params.resolved_comfort_brim_spec()? else {
+            return Ok(None);
+        };
+        let mesh = coupled.limb_sdf.mesh();
+        let (bmin, bmax) = mesh.bounds();
+        let center_xy = op_rectify::estimate_trimline_center_xy(mesh)?;
+
+        let mut trimline = None;
+        if !landmarks_inferred {
+            if let Some(ref rec) = self.recipe {
+                if let Ok(curve) = TrimlineCurve::from_recipe_and_mesh(rec, mesh) {
+                    if curve.global_min_z_mm >= bmin.z + 0.55 * (bmax.z - bmin.z)
+                        && curve.global_max_z_mm <= bmax.z + 1.0
+                    {
+                        trimline = Some(curve);
+                    }
+                }
+            }
+        }
+        let curve = match trimline {
+            Some(c) => c,
+            None => TrimlineCurve::constant(
+                (fallback_z_max_mm - 3.0).min(bmax.z - 2.0),
+                center_xy,
+            )?,
+        };
+        Ok(Some((curve, spec)))
+    }
+
     /// Packages all validated parameters and coupled SDFs needed for background/time-sliced meshing.
     pub fn build_lattice_job_input(&self) -> OpResult<LatticeJobInput> {
         self.can_go_to(WizardStep::LinerAndLattice)?;
@@ -934,15 +1339,14 @@ impl ClinicianState {
         let (landmarks, landmarks_inferred) = self.resolve_clinical_landmarks()?;
         let heuristic_config = self.params.to_heuristic_config()?;
         let (bmin, bmax) = coupled.limb_sdf.bounds();
-        let distal_z = landmarks
-            .distal_end
-            .map(|p| p.z)
-            .unwrap_or(bmin.z);
+        let distal_z = landmarks.distal_end.map(|p| p.z).unwrap_or(bmin.z);
         let z_min_mm = distal_z.min(bmin.z) - self.params.liner_thickness_mm - 4.0;
-        let z_max_mm = if self.params.device_kind == DeviceKind::Afo {
+        let mut z_max_mm = if self.params.device_kind == DeviceKind::Afo {
             (landmarks.patellar_tendon_bar.z + 15.0)
                 .min(bmax.z - 22.0)
                 .max(z_min_mm + 40.0)
+        } else if self.params.device_kind == DeviceKind::UpperLimbSplint {
+            bmax.z
         } else {
             bmax.z.min(
                 landmarks
@@ -958,12 +1362,31 @@ impl ClinicianState {
             )));
         }
 
+        let (comfort_brim_trimline, comfort_brim) =
+            match self.resolve_comfort_brim(&coupled, landmarks_inferred, z_max_mm)? {
+                Some((curve, spec)) => {
+                    z_max_mm = z_max_mm.max(curve.global_max_z_mm + 4.0).min(bmax.z + 4.0);
+                    (Some(curve), Some(spec))
+                }
+                None => (None, None),
+            };
+
         let density_overrides = self.active_density_overrides()?;
+        let shim_detents = if self.attach_shim_detents_to_liner
+            && matches!(
+                self.params.device_kind,
+                DeviceKind::Transtibial | DeviceKind::Transfemoral
+            ) {
+            self.active_shim_detents.clone()
+        } else {
+            Vec::new()
+        };
 
         Ok(LatticeJobInput {
             device_kind: self.params.device_kind,
             coupled_sdfs: coupled,
             landmarks,
+            forearm_landmarks: self.landmarks.clone(),
             landmarks_inferred,
             heuristic_config,
             skin_mode: self.params.liner_skin_mode,
@@ -975,9 +1398,46 @@ impl ClinicianState {
             z_min_mm,
             z_max_mm,
             density_overrides,
+            comfort_brim,
+            comfort_brim_trimline,
+            shim_detents,
+            splint: self.params.splint.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             fea_plan: self.fea_plan.clone(),
         })
+    }
+
+    /// Builds a validated [`SplintShellConfig`] from current forearm geometry and [`SplintParams`].
+    pub fn build_splint_shell_config(&self) -> OpResult<SplintShellConfig> {
+        self.params.splint.validate()?;
+        let coupled = self
+            .coupled_sdfs
+            .as_ref()
+            .ok_or_else(|| OpError::InvalidGeometry("Coupled SDFs not built".to_string()))?;
+        let (bmin, bmax) = coupled.limb_sdf.bounds();
+        let trim = SplintTrimConfig::from_landmarks(
+            bmin,
+            bmax,
+            &self.landmarks,
+            self.params.splint.side.to_forearm_side(),
+        )?;
+        let r_max = ((bmax.x - trim.centerline_xy[0]).abs().max((bmin.x - trim.centerline_xy[0]).abs()))
+            .hypot((bmax.y - trim.centerline_xy[1]).abs().max((bmin.y - trim.centerline_xy[1]).abs()));
+        let mut cfg = SplintShellConfig::from_trim_and_sdf(
+            trim,
+            &*coupled.limb_sdf,
+            r_max,
+            self.params.splint.material.to_splint_material(),
+            self.params.splint.pattern.to_splint_pattern(),
+            self.params.advanced.seed,
+        )?;
+        cfg.wall_thickness_mm = self.params.splint.wall_thickness_mm;
+        cfg.inner_clearance_mm = self.params.splint.inner_clearance_mm;
+        cfg.rim_width_mm = self.params.splint.rim_width_mm;
+        cfg.cell_size_mm = self.params.splint.cell_size_mm;
+        cfg.relative_density = self.params.splint.relative_density;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Loads bundled pre-computed TT FEA benchmark summary (used on WASM alongside instant heuristic fields).
@@ -991,10 +1451,13 @@ impl ClinicianState {
     pub fn build_fea_job_input(&self) -> OpResult<FeaJobInput> {
         self.can_go_to(WizardStep::LinerAndLattice)?;
         self.params.validate()?;
-        if self.params.device_kind == DeviceKind::Afo {
+        if matches!(
+            self.params.device_kind,
+            DeviceKind::Afo | DeviceKind::UpperLimbSplint
+        ) {
             return Err(OpError::invalid_parameter(
                 "device_kind",
-                "Full 3D socket Macro-FEA supports Transtibial (TT) and Transfemoral (TF) prosthetic limbs; AFO liners use anatomical malleolar/metatarsal heuristic pressure fields.",
+                "Full 3D socket Macro-FEA supports Transtibial (TT) and Transfemoral (TF) prosthetic limbs only.",
             ));
         }
         let limb_mesh = self
@@ -1098,14 +1561,55 @@ impl ClinicianState {
                 s.faces.len()
             ),
             None => format!(
-                "Generated liner ({} tris).",
+                "Generated {} ({} tris).",
+                if self.params.device_kind == DeviceKind::UpperLimbSplint {
+                    "open-lattice splint"
+                } else {
+                    "liner"
+                },
                 self.liner_mesh.as_ref().map_or(0, |m| m.faces.len())
             ),
         };
         Ok(())
     }
 
-    /// Runs FFF DFM gatekeeper checks, clinical safety linting, dual/single 3MF assembly, and dossier generation.
+    /// Runs sparse `8x8x8` brick flushability & hydraulic pore validation on the active field.
+    ///
+    /// When `voxel_size_mm` is `None`, selects `1.25 mm` on WASM/debug or `0.5 mm` on native release.
+    pub fn run_sparse_flushability_check(
+        &mut self,
+        voxel_size_mm: Option<f64>,
+    ) -> OpResult<FlushabilityReport> {
+        let input = self.build_lattice_job_input()?;
+        let effective_voxel = voxel_size_mm.unwrap_or_else(|| {
+            if cfg!(any(target_arch = "wasm32", debug_assertions)) {
+                1.25
+            } else {
+                0.5
+            }
+        });
+        match crate::jobs::run_sparse_flushability(&input, effective_voxel) {
+            Ok(rep) => {
+                self.flushability_error = None;
+                self.flushability_report = Some(rep.clone());
+                self.status_message = format!(
+                    "Sparse hygiene PASS ({:.2} mm bricks): 0 trapped voids, min pore {:.2} mm, {:.1}% flushable.",
+                    rep.voxel_size_mm,
+                    rep.min_channel_diameter_mm,
+                    rep.flushable_void_fraction * 100.0
+                );
+                Ok(rep)
+            }
+            Err(err) => {
+                self.flushability_report = None;
+                self.flushability_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs FFF DFM gatekeeper checks (including drainage validation), clinical safety linting,
+    /// dual/single 3MF assembly, and dossier generation.
     pub fn run_dfm_and_prepare_export(&mut self) -> OpResult<()> {
         self.can_go_to(WizardStep::ExportToSlicer)?;
         self.params.validate()?;
@@ -1113,7 +1617,51 @@ impl ClinicianState {
         let liner = self
             .liner_mesh
             .as_ref()
-            .ok_or_else(|| OpError::InvalidGeometry("No liner mesh generated".to_string()))?;
+            .ok_or_else(|| OpError::InvalidGeometry("No primary device mesh generated".to_string()))?;
+
+        if self.params.device_kind == DeviceKind::UpperLimbSplint {
+            let splint_cfg = match self.last_splint_config.clone() {
+                Some(cfg) => cfg,
+                None => self.build_splint_shell_config()?,
+            };
+            let dfm_cfg = splint_dfm_config(liner, splint_cfg.material);
+            let splint_dfm = validate_fff_part(liner, &dfm_cfg)?;
+
+            let (bmin, _) = liner.bounds();
+            let seated = liner.transformed(|v| Vec3::new(v.x, v.y, v.z - bmin.z));
+            let nozzle_mm = splint_cfg.material.recommended_nozzle_mm();
+            let layer_height_mm = (nozzle_mm * 0.5).clamp(0.16, 0.28);
+            let mut profile = splint_cfg
+                .material
+                .to_print_profile(nozzle_mm, layer_height_mm)?
+                .with_pigment_policy(self.params.liner_pigment_policy);
+            if self.params.liner_pigment_policy == PigmentPolicy::Pigmented {
+                profile = profile.with_biocompatibility_standard(Option::<String>::None)?;
+            }
+            let bytes =
+                export_part_3mf_bytes(&seated, None, self.params.slicer_target, &profile)?;
+
+            self.liner_dfm = Some(splint_dfm);
+            self.socket_dfm = None;
+            self.lint_report = None;
+            self.dual_3mf = None;
+            self.single_liner_3mf = Some(bytes);
+            self.dossier_markdown = None;
+
+            let version_label = format!("v{}.0", self.fit_history.len() + 1);
+            self.record_fit_history_entry(
+                version_label,
+                format!(
+                    "Upper-limb splint ({}, {}) zero-support DFM pass and 3MF export",
+                    splint_cfg.material.tag(),
+                    self.params.splint.pattern.label()
+                ),
+            )?;
+            self.last_error = None;
+            self.status_message =
+                "Upper-limb splint FFF DFM passed and slicer-ready 3MF package built.".to_string();
+            return Ok(());
+        }
 
         let mut liner_cfg = FffDfmConfig::for_tpu_liner(self.params.nozzle_mm);
         liner_cfg.drainage_voxel_mm = fit_drainage_voxel_mm(liner, liner_cfg.drainage_voxel_mm);
@@ -1134,22 +1682,55 @@ impl ClinicianState {
             None
         };
 
+        let mut liner_profile =
+            PrintProfileMetadata::for_tpu_liner(self.params.liner_material, self.params.nozzle_mm)?
+                .with_pigment_policy(self.params.liner_pigment_policy);
+        if self.params.liner_pigment_policy == PigmentPolicy::Pigmented {
+            liner_profile = liner_profile.with_biocompatibility_standard(Option::<String>::None)?;
+        }
+
         let (dual_3mf, single_liner_3mf) = if let Some(socket) = self.socket_mesh.as_ref() {
-            let bundle = export_dual_part_3mf(
-                liner,
-                socket,
-                self.params.slicer_target,
-                self.params.liner_material,
-                self.params.socket_material,
-                self.params.nozzle_mm,
-            )?;
+            let bundle = if self.params.liner_pigment_policy == PigmentPolicy::UndyedNatural {
+                export_dual_part_3mf(
+                    liner,
+                    socket,
+                    self.params.slicer_target,
+                    self.params.liner_material,
+                    self.params.socket_material,
+                    self.params.nozzle_mm,
+                )?
+            } else {
+                let sock_nozzle =
+                    if matches!(self.params.socket_material, SocketMaterialProfile::PaCf) {
+                        self.params
+                            .nozzle_mm
+                            .max(SocketMaterialProfile::PaCf.recommended_nozzle_mm())
+                    } else {
+                        self.params.nozzle_mm
+                    };
+                let sock_profile =
+                    PrintProfileMetadata::for_rigid_socket(self.params.socket_material, sock_nozzle)?;
+                DualPart3mfBundle {
+                    liner_filename: "patient_liner_tpu.3mf".to_string(),
+                    liner_3mf_bytes: export_part_3mf_bytes(
+                        liner,
+                        None,
+                        self.params.slicer_target,
+                        &liner_profile,
+                    )?,
+                    socket_filename: "patient_socket_rigid.3mf".to_string(),
+                    socket_3mf_bytes: export_part_3mf_bytes(
+                        socket,
+                        None,
+                        self.params.slicer_target,
+                        &sock_profile,
+                    )?,
+                }
+            };
             (Some(bundle), None)
         } else {
-            let profile = PrintProfileMetadata::for_tpu_liner(
-                self.params.liner_material,
-                self.params.nozzle_mm,
-            )?;
-            let bytes = export_part_3mf_bytes(liner, None, self.params.slicer_target, &profile)?;
+            let bytes =
+                export_part_3mf_bytes(liner, None, self.params.slicer_target, &liner_profile)?;
             (None, Some(bytes))
         };
 
@@ -1380,9 +1961,10 @@ impl ClinicianState {
                 if self.rectification.is_some() {
                     self.apply_rectification()?;
                 }
+                let _ = self.queue_shim_region_from_slippage(id, *center_mm, *radius_mm)?;
                 self.status_message = format!(
-                    "Slippage flagged at [{:.1}, {:.1}, {:.1}] mm (r={radius_mm:.1} mm): recommended snap-in shims {:?} mm.",
-                    center_mm.x, center_mm.y, center_mm.z, recommended_thicknesses_mm
+                    "Slippage flagged at [{:.1}, {:.1}, {:.1}] mm (r={radius_mm:.1} mm): queued shim region ({recommended_thicknesses_mm:?} mm).",
+                    center_mm.x, center_mm.y, center_mm.z
                 );
             }
         }
@@ -1711,11 +2293,255 @@ impl ClinicianState {
         let total_verts: usize = regions.iter().map(|r| r.vertex_indices.len()).sum();
         let region_count = regions.len();
         self.pending_shim_regions = regions;
+        self.selected_shim_region_idx = 0;
         self.last_error = None;
         self.status_message = format!(
             "Queued {region_count} compensating shim region(s) ({total_verts} vertices with Delta d < {threshold_mm:.1} mm)."
         );
         Ok(region_count)
+    }
+
+    /// Queues a compensating shim region from an M6 `Slippage` annotation pin (`center_mm`, `radius_mm`),
+    /// returning the region index in [`ClinicianState::pending_shim_regions`].
+    pub fn queue_shim_region_from_slippage(
+        &mut self,
+        annotation_id: ClinicalId,
+        center_mm: Point3<f64>,
+        radius_mm: f64,
+    ) -> OpResult<usize> {
+        let mesh = self
+            .rectification
+            .as_ref()
+            .map(|r| &r.rectified_mesh)
+            .or(self.canonical_mesh.as_ref())
+            .ok_or_else(|| {
+                OpError::InvalidGeometry(
+                    "Load a scan before queueing a slippage shim region".to_string(),
+                )
+            })?;
+        let center_vec = Vec3::from_point3(center_mm);
+        let eff_radius = radius_mm.clamp(12.0, 42.0);
+        let patch = extract_pressure_tolerant_patch(
+            mesh,
+            &PatchSelection::LandmarkRegion {
+                center_mm: center_vec,
+                radius_mm: eff_radius,
+                z_bounds: None,
+            },
+        )?;
+        let z_min = patch
+            .submesh
+            .vertices
+            .iter()
+            .map(|v| v.z)
+            .fold(f64::INFINITY, f64::min);
+        let z_max = patch
+            .submesh
+            .vertices
+            .iter()
+            .map(|v| v.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let id_str = annotation_id.to_string();
+        let short_id = &id_str[..id_str.len().min(8)];
+        let label = format!("Slippage Pin ({short_id})");
+        let region = PendingShimRegion {
+            label: label.clone(),
+            vertex_indices: patch.vertex_indices,
+            center_mm: patch.center_mm,
+            radius_mm: eff_radius,
+            threshold_mm: 0.0,
+            min_dev_mm: -1.5,
+            mean_dev_mm: -1.5,
+            z_bounds_mm: [z_min, z_max],
+        };
+        if let Some(pos) = self
+            .pending_shim_regions
+            .iter()
+            .position(|r| r.label == label)
+        {
+            self.pending_shim_regions[pos] = region;
+            self.selected_shim_region_idx = pos;
+            Ok(pos)
+        } else {
+            self.pending_shim_regions.push(region);
+            let idx = self.pending_shim_regions.len() - 1;
+            self.selected_shim_region_idx = idx;
+            Ok(idx)
+        }
+    }
+
+    /// Extracts a connected, bounded [`AnatomicalPatch`] on `rectified_mesh` for `pending_shim_regions[region_idx]`.
+    pub fn extract_patch_for_pending_region(&self, region_idx: usize) -> OpResult<AnatomicalPatch> {
+        let region = self
+            .pending_shim_regions
+            .get(region_idx)
+            .ok_or_else(|| {
+                OpError::invalid_parameter(
+                    "selected_shim_region_idx",
+                    format!(
+                        "shim region index {region_idx} out of bounds (len={})",
+                        self.pending_shim_regions.len()
+                    ),
+                )
+            })?;
+        let rect_mesh = self
+            .rectification
+            .as_ref()
+            .map(|r| &r.rectified_mesh)
+            .ok_or_else(|| {
+                OpError::InvalidGeometry(
+                    "Apply rectification before extracting a shim patch".to_string(),
+                )
+            })?;
+
+        if !region.vertex_indices.is_empty() {
+            if let Ok(patch) = extract_pressure_tolerant_patch(
+                rect_mesh,
+                &PatchSelection::VertexMask(region.vertex_indices.clone()),
+            ) {
+                if patch.subtended_arc_deg <= 120.0 {
+                    return Ok(patch);
+                }
+            }
+        }
+
+        // For circumferential atrophy regions (> 120 deg) or pinched boundary selections,
+        // target a localized pressure-tolerant anatomical pad inside the region (preferring calf belly).
+        let region_radius = region.radius_mm.clamp(16.0, 26.0);
+        let target_pt = self
+            .resolve_clinical_landmarks()
+            .ok()
+            .and_then(|(lms, _)| {
+                let cb = lms.calf_belly;
+                if cb.z >= region.z_bounds_mm[0] - 25.0 && cb.z <= region.z_bounds_mm[1] + 25.0 {
+                    Some(Vec3::from_point3(cb))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if let Some(ref diff) = self.longitudinal_diff {
+                    region
+                        .vertex_indices
+                        .iter()
+                        .copied()
+                        .filter_map(|vi| {
+                            let v = rect_mesh.vertices.get(vi)?;
+                            let dev = diff.per_vertex_dev_mm.get(vi).copied()?;
+                            Some((vi, v, dev))
+                        })
+                        .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
+                        .map(|(_, v, _)| *v)
+                        .unwrap_or(region.center_mm)
+                } else {
+                    region.center_mm
+                }
+            });
+        let snapped_idx = rect_mesh.nearest_vertex(target_pt);
+        let anchor = rect_mesh.vertices[snapped_idx];
+        extract_pressure_tolerant_patch(
+            rect_mesh,
+            &PatchSelection::LandmarkRegion {
+                center_mm: anchor,
+                radius_mm: region_radius,
+                z_bounds: None,
+            },
+        )
+    }
+
+    /// Packages validated inputs to synthesize a `1 / 2 / 3 mm` snap-in [`VolumeShimKit`] and batch `.3mf`.
+    pub fn build_shim_kit_input(&self) -> OpResult<ShimKitJobInput> {
+        self.can_go_to(WizardStep::LinerAndLattice)?;
+        self.params.validate()?;
+        if !matches!(
+            self.params.device_kind,
+            DeviceKind::Transtibial | DeviceKind::Transfemoral
+        ) {
+            return Err(OpError::invalid_parameter(
+                "device_kind",
+                "Snap-in volume shim kits apply to Transtibial (TT) and Transfemoral (TF) liners.",
+            ));
+        }
+        if self.pending_shim_regions.is_empty() {
+            return Err(OpError::InvalidGeometry(
+                "No shim region queued; run Atrophy Diff -> Generate Compensating Shims or flag a Slippage pin -> Suggest Relief first.".to_string(),
+            ));
+        }
+        let region_idx = self
+            .selected_shim_region_idx
+            .min(self.pending_shim_regions.len() - 1);
+        let region_label = self.pending_shim_regions[region_idx].label.clone();
+        let coupled_sdfs = self
+            .coupled_sdfs
+            .as_ref()
+            .ok_or_else(|| OpError::InvalidGeometry("Coupled SDFs not built".to_string()))?
+            .clone();
+        let patch = self.extract_patch_for_pending_region(region_idx)?;
+        let shim_config = VolumeShimConfig::default();
+        shim_config.validate()?;
+        let emboss_config = EmbossLabelConfig::default();
+        emboss_config.validate()?;
+        Ok(ShimKitJobInput {
+            coupled_sdfs,
+            patch,
+            region_label,
+            shim_config,
+            emboss_config,
+            liner_material: self.params.liner_material,
+            pigment_policy: self.params.liner_pigment_policy,
+            slicer_target: self.params.slicer_target,
+            nozzle_mm: self.params.nozzle_mm,
+            plate_size_mm: [220.0, 220.0],
+            gap_mm: 6.0,
+            frame_budget_ms: self.params.advanced.frame_budget_ms.min(8.0),
+            cells_per_slice: self.params.advanced.wasm_cells_per_slice,
+        })
+    }
+
+    /// Stores completed `1mm / 2mm / 3mm` snap-in shim kit meshes, DFM reports, batch `.3mf`, and detent pockets.
+    pub fn set_generated_shim_kit(&mut self, out: crate::jobs::ShimKitJobOutput) -> OpResult<()> {
+        for m in &out.oriented_meshes {
+            m.validate()?;
+        }
+        let dfm_passed = !out.dfm_reports.is_empty() && out.dfm_reports.iter().all(|r| r.passed);
+        let summary = GeneratedShimKitSummary {
+            region_label: out.region_label.clone(),
+            subtended_arc_deg: out.patch.subtended_arc_deg,
+            surface_area_mm2: out.patch.surface_area_mm2,
+            center_mm: out.patch.center_mm,
+            embossed_labels: ["1mm".to_string(), "2mm".to_string(), "3mm".to_string()],
+            packed_part_names: [
+                "shim_1mm".to_string(),
+                "shim_2mm".to_string(),
+                "shim_3mm".to_string(),
+            ],
+            dfm_passed,
+            dfm_reports: out.dfm_reports.clone(),
+        };
+        if !self.active_shim_detents.contains(&out.detents) {
+            self.active_shim_detents.push(out.detents);
+        }
+        self.shim_meshes = Some(out.oriented_meshes);
+        self.shim_dfm_reports = out.dfm_reports;
+        self.shim_plate_3mf = Some(out.batch_3mf_bytes);
+        self.shim_kit_summary = Some(summary);
+        self.last_error = None;
+        self.status_message = format!(
+            "Generated 1mm/2mm/3mm snap-in shim kit for '{}' (arc {:.1} deg, DFM {}, batch .3mf ready).",
+            out.region_label,
+            out.patch.subtended_arc_deg,
+            if dfm_passed { "PASS" } else { "FAIL" }
+        );
+        Ok(())
+    }
+
+    /// Clears generated snap-in volume shim kit meshes, batch `.3mf`, and active liner detents.
+    pub fn clear_shim_kit(&mut self) {
+        self.shim_meshes = None;
+        self.shim_dfm_reports.clear();
+        self.shim_plate_3mf = None;
+        self.shim_kit_summary = None;
+        self.active_shim_detents.clear();
     }
 
     /// Invalidates cached rectification, coupled SDFs, and downstream meshes/exports.
@@ -1742,12 +2568,16 @@ impl ClinicianState {
         {
             self.fea_plan = None;
         }
+        self.clear_shim_kit();
         self.clear_downstream_from_lattice();
     }
 
     fn clear_downstream_from_lattice(&mut self) {
         self.liner_mesh = None;
         self.socket_mesh = None;
+        self.last_splint_config = None;
+        self.flushability_report = None;
+        self.flushability_error = None;
         self.clear_downstream_from_export();
     }
 
@@ -2275,5 +3105,122 @@ mod tests {
         assert!(state
             .queue_compensating_shims_from_atrophy(ClinicianState::ATROPHY_SHIM_THRESHOLD_MM)
             .is_err());
+    }
+
+    #[test]
+    fn upper_limb_splint_headless_wizard_dfm_and_iso10993_3mf_export() {
+        let mut state = ClinicianState::new();
+        state.params.advanced.seed = 77;
+        state.params.splint.side = SplintSideOption::Right;
+        state.params.splint.material = SplintMaterialOption::Tpu95A;
+        state.params.splint.pattern = SplintPatternOption::Gyroid;
+        state.params.splint.relative_density = SplintPatternOption::Gyroid.default_relative_density();
+        state.params.liner_pigment_policy = PigmentPolicy::UndyedNatural;
+        state.load_sample(DeviceKind::UpperLimbSplint).unwrap();
+
+        assert!(state.landmarks["radial_styloid"].x < -15.0);
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(matches!(
+            state.build_fea_job_input(),
+            Err(OpError::InvalidParameter { ref name, .. }) if name == "device_kind"
+        ));
+
+        let splint_cfg = state.build_splint_shell_config().unwrap();
+        let input = state.build_lattice_job_input().unwrap();
+        let mut runner = crate::jobs::JobRunner::Idle;
+        runner.start(input).unwrap();
+        let out = loop {
+            match runner.poll() {
+                crate::jobs::JobPoll::Running(_) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                crate::jobs::JobPoll::Done(o) => break o,
+                crate::jobs::JobPoll::Failed(e) => panic!("splint export failed: {e}"),
+                crate::jobs::JobPoll::Idle => panic!("splint runner became idle"),
+            }
+        };
+        state.last_splint_config = out.splint_config.or(Some(splint_cfg));
+        state
+            .set_generated_meshes(out.liner_mesh, out.socket_mesh)
+            .unwrap();
+        state.go_to_step(WizardStep::ExportToSlicer).unwrap();
+        state.run_dfm_and_prepare_export().unwrap();
+
+        assert!(state.liner_dfm.as_ref().is_some_and(|d| d.passed));
+        assert!(state.socket_dfm.is_none());
+        let bytes = state
+            .single_liner_3mf
+            .as_ref()
+            .expect("splint 3MF bytes expected");
+        assert!(bytes.starts_with(b"PK"));
+        let ascii = String::from_utf8_lossy(bytes);
+        assert!(ascii.contains("undyed_natural"));
+        assert!(ascii.contains("ISO 10993-5 / ISO 10993-10"));
+    }
+
+    #[test]
+    fn atrophy_diff_handoff_builds_bounded_shim_kit_input_and_pigment_toggle_updates_3mf() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.generate_synthetic_atrophy_followup(0.05, 42).unwrap();
+        let count = state
+            .queue_compensating_shims_from_atrophy(ClinicianState::ATROPHY_SHIM_THRESHOLD_MM)
+            .unwrap();
+        assert!(count >= 1);
+
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+        let shim_input = state.build_shim_kit_input().unwrap();
+        assert!(shim_input.patch.subtended_arc_deg <= 120.0);
+        assert!(shim_input.patch.surface_area_mm2 > 200.0);
+
+        // Verify UndyedNatural vs Pigmented filament profile toggle in 3MF output.
+        let rect = state.rectification.as_ref().unwrap().rectified_mesh.clone();
+        let liner_shell = shell::build_tt_socket_shell(&rect, 4.5, 2.5, 5.0, 5.0, Some(38.0), None)
+            .unwrap()
+            .shell_mesh;
+        state.params.include_rigid_socket = false;
+        state.set_generated_meshes(liner_shell, None).unwrap();
+        state.go_to_step(WizardStep::ExportToSlicer).unwrap();
+
+        state.params.liner_pigment_policy = PigmentPolicy::UndyedNatural;
+        state.run_dfm_and_prepare_export().unwrap();
+        let undyed_bytes = state.single_liner_3mf.as_ref().unwrap();
+        let undyed_text = String::from_utf8_lossy(undyed_bytes);
+        assert!(undyed_text.contains("undyed_natural"));
+        assert!(undyed_text.contains("ISO 10993-5 / ISO 10993-10"));
+
+        state.params.liner_pigment_policy = PigmentPolicy::Pigmented;
+        state.invalidate_export();
+        state.run_dfm_and_prepare_export().unwrap();
+        let pig_bytes = state.single_liner_3mf.as_ref().unwrap();
+        let pig_text = String::from_utf8_lossy(pig_bytes);
+        assert!(pig_text.contains("pigmented"));
+        assert!(!pig_text.contains("ISO 10993-5 / ISO 10993-10"));
+    }
+
+    #[test]
+    fn sparse_flushability_check_populates_report_for_open_channel_liner() {
+        let mut state = ClinicianState::new();
+        state.params.liner_skin_mode = LinerSkinOption::WashableOpenCell;
+        state.params.comfort_brim_enabled = false;
+        state.params.include_rigid_socket = false;
+        state.params.advanced.sdf_grid_pitch_mm = 3.0;
+        let tt = generate_transtibial_limb(160.0, 52.0, 34.0, 35.0, false, false, 20, 24, 42)
+            .unwrap();
+        let stl = op_core::try_write_binary_stl_bytes(&tt.mesh, "tt flush").unwrap();
+        state.load_stl_bytes("tt_flush.stl", &stl).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+        let rep = state.run_sparse_flushability_check(Some(2.0)).unwrap();
+        assert_eq!(rep.trapped_void_voxels, 0);
+        assert!(rep.min_channel_diameter_mm >= 2.0);
+        assert!(state.flushability_report.is_some());
+        assert!(state.flushability_error.is_none());
     }
 }

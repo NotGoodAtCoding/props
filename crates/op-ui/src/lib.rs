@@ -15,12 +15,17 @@ pub mod viewport;
 pub use app::OpUiApp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use jobs::{FeaJobOutput, FeaJobPoll, FeaJobRunner};
-pub use jobs::{JobPoll, JobProgress, JobRunner, LatticeJobOutput, TimeSlicedRunner};
+pub use jobs::{
+    run_sparse_flushability, JobPoll, JobProgress, JobRunner, LatticeJobOutput, ShimKitJobOutput,
+    ShimKitJobRunner, ShimKitPoll, TimeSlicedRunner, TimeSlicedShimRunner,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use state::FeaJobInput;
 pub use state::{
-    AdvancedParams, ClinicalParams, ClinicianState, DeviceKind, FeaOptimizationSummary,
-    LatticeJobInput, LinerSkinOption, WizardStep,
+    AdvancedParams, ClinicalParams, ClinicianState, ComfortBrimSectorPreset, DeviceKind,
+    FeaOptimizationSummary, GeneratedShimKitSummary, LatticeJobInput, LinerSkinOption,
+    PendingShimRegion, ShimKitJobInput, SplintMaterialOption, SplintParams, SplintPatternOption,
+    SplintSideOption, WizardStep,
 };
 pub use viewport::{HeatmapMode, ViewportState};
 

@@ -17,6 +17,7 @@ nalgebra.workspace = true
 op-core = { path = "../op-core" }
 op-lattice = { path = "../op-lattice", default-features = false }
 op-mfg = { path = "../op-mfg", default-features = false }
+op-orthotics = { path = "../op-orthotics", default-features = false }
 op-rectify = { path = "../op-rectify", features = ["sdf"] }
 parry3d.workspace = true
 serde.workspace = true
@@ -37,6 +38,7 @@ op-fem-core = { path = "../op-fem-core" }
 op-lattice = { path = "../op-lattice", features = ["native"] }
 op-macro-fea = { path = "../op-macro-fea" }
 op-mfg = { path = "../op-mfg", features = ["parallel"] }
+op-orthotics = { path = "../op-orthotics", features = ["native"] }
 op-rve = { path = "../op-rve" }
 rfd = "0.17"
 

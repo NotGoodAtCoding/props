@@ -7,16 +7,21 @@ use op_core::{
     RetentionBrimSpec, SliceSummary, SymptomType, TriMesh, Vec3,
 };
 use op_mfg::{
-    CarverCamResult, DfmReport, FffDfmConfig, LinerMaterialProfile, LintReport, PartRole,
-    PrintProfileMetadata, SeamPosition, SlicerTarget, SocketMaterialProfile,
+    CarverCamResult, DfmReport, FffDfmConfig, FlushabilityConfig, FlushabilityReport,
+    LinerMaterialProfile, LintReport, PartRole, PigmentPolicy, PrintProfileMetadata, SeamPosition,
+    SlicerTarget, SocketMaterialProfile,
 };
-use op_rectify::{OpRecipe, RepairReport, ScanQaReport, SuggestedAdjustment};
+use op_rectify::{
+    BrimTargetTopology, ComfortBrimSpec, FlexionSectorTag, OpRecipe, RepairReport, ScanQaReport,
+    SuggestedAdjustment,
+};
 use utoipa::OpenApi;
 
 use crate::project_io::{ProjectManifest, ProjectSnapshot};
 use crate::state::{
-    AdvancedParams, ClinicalParams, DeviceKind, FeaOptimizationSummary, LinerSkinOption,
-    WizardStep,
+    AdvancedParams, ClinicalParams, ComfortBrimSectorPreset, DeviceKind, FeaOptimizationSummary,
+    GeneratedShimKitSummary, LinerSkinOption, PendingShimRegion, SplintMaterialOption, SplintParams,
+    SplintPatternOption, SplintSideOption, WizardStep,
 };
 
 /// OpenAPI 3.1 schema registry for `op-ui`, `op-mfg`, `op-rectify`, and `op-core` public DTOs.
@@ -28,9 +33,19 @@ use crate::state::{
         WizardStep,
         DeviceKind,
         LinerSkinOption,
+        ComfortBrimSectorPreset,
+        SplintSideOption,
+        SplintMaterialOption,
+        SplintPatternOption,
+        SplintParams,
         AdvancedParams,
         ClinicalParams,
         FeaOptimizationSummary,
+        PendingShimRegion,
+        GeneratedShimKitSummary,
+        ComfortBrimSpec,
+        BrimTargetTopology,
+        FlexionSectorTag,
         ClinicalId,
         SymptomType,
         ResolutionStatus,
@@ -54,6 +69,9 @@ use crate::state::{
         PartRole,
         FffDfmConfig,
         DfmReport,
+        FlushabilityConfig,
+        FlushabilityReport,
+        PigmentPolicy,
         SlicerTarget,
         LinerMaterialProfile,
         SocketMaterialProfile,
@@ -90,6 +108,17 @@ mod tests {
             "ProjectManifest",
             "ProjectSnapshot",
             "ClinicalParams",
+            "DeviceKind",
+            "ComfortBrimSectorPreset",
+            "ComfortBrimSpec",
+            "BrimTargetTopology",
+            "FlexionSectorTag",
+            "SplintParams",
+            "PendingShimRegion",
+            "GeneratedShimKitSummary",
+            "FlushabilityConfig",
+            "FlushabilityReport",
+            "PigmentPolicy",
             "ClinicalId",
             "SymptomType",
             "ResolutionStatus",

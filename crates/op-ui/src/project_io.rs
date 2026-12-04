@@ -7,10 +7,15 @@ use op_core::{
     read_stl_bytes, try_write_binary_stl_bytes, ClinicalAnnotation, FitHistoryEntry, OpError,
     OpResult, TriMesh, Vec3,
 };
+use op_lattice::ShimDetentField;
+use op_mfg::FlushabilityReport;
 use op_rectify::{build_coupled_liner_socket_sdfs, OpRecipe, RectificationResult, ScanQaReport};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{ClinicalParams, ClinicianState, FeaOptimizationSummary, WizardStep};
+use crate::state::{
+    ClinicalParams, ClinicianState, FeaOptimizationSummary, GeneratedShimKitSummary,
+    PendingShimRegion, WizardStep,
+};
 
 pub const OPPROJ_SCHEMA_VERSION: &str = "opproj-v1";
 
@@ -30,6 +35,12 @@ pub struct ProjectManifest {
     pub annotations: Vec<ClinicalAnnotation>,
     #[serde(default)]
     pub fit_history: Vec<FitHistoryEntry>,
+    #[serde(default)]
+    pub pending_shim_regions: Vec<PendingShimRegion>,
+    #[serde(default)]
+    pub shim_kit_summary: Option<GeneratedShimKitSummary>,
+    #[serde(default)]
+    pub flushability_report: Option<FlushabilityReport>,
     pub status_message: String,
 }
 
@@ -44,6 +55,13 @@ pub struct ProjectSnapshot {
     pub rectified_stl_bytes: Option<Vec<u8>>,
     pub liner_stl_bytes: Option<Vec<u8>>,
     pub socket_stl_bytes: Option<Vec<u8>>,
+    #[serde(default)]
+    pub shim_meshes_stl_bytes: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub shim_plate_3mf_bytes: Option<Vec<u8>>,
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<Object>))]
+    pub active_shim_detents: Vec<ShimDetentField>,
 }
 
 /// Builds a [`ProjectManifest`] from [`ClinicianState`].
@@ -55,6 +73,9 @@ pub fn build_manifest(state: &ClinicianState) -> OpResult<ProjectManifest> {
     for entry in &state.fit_history {
         entry.validate()?;
     }
+    for detent in &state.active_shim_detents {
+        detent.validate()?;
+    }
     Ok(ProjectManifest {
         schema_version: OPPROJ_SCHEMA_VERSION.to_string(),
         project_name: state.project_name.clone(),
@@ -65,6 +86,9 @@ pub fn build_manifest(state: &ClinicianState) -> OpResult<ProjectManifest> {
         fea_summary: state.fea_summary.clone(),
         annotations: state.annotations.clone(),
         fit_history: state.fit_history.clone(),
+        pending_shim_regions: state.pending_shim_regions.clone(),
+        shim_kit_summary: state.shim_kit_summary.clone(),
+        flushability_report: state.flushability_report.clone(),
         status_message: state.status_message.clone(),
     })
 }
@@ -92,6 +116,18 @@ pub fn to_snapshot(state: &ClinicianState) -> OpResult<ProjectSnapshot> {
         .as_ref()
         .map(|m| try_write_binary_stl_bytes(m, "op-ui rigid socket"))
         .transpose()?;
+    let shim_meshes_stl_bytes = if let Some(ref shims) = state.shim_meshes {
+        let mut vec = Vec::with_capacity(3);
+        for (idx, m) in shims.iter().enumerate() {
+            vec.push(try_write_binary_stl_bytes(
+                m,
+                &format!("op-ui volume shim {}mm", idx + 1),
+            )?);
+        }
+        vec
+    } else {
+        Vec::new()
+    };
 
     Ok(ProjectSnapshot {
         manifest,
@@ -101,6 +137,9 @@ pub fn to_snapshot(state: &ClinicianState) -> OpResult<ProjectSnapshot> {
         rectified_stl_bytes: rectified,
         liner_stl_bytes: liner,
         socket_stl_bytes: socket,
+        shim_meshes_stl_bytes,
+        shim_plate_3mf_bytes: state.shim_plate_3mf.clone(),
+        active_shim_detents: state.active_shim_detents.clone(),
     })
 }
 
@@ -118,6 +157,9 @@ pub fn from_snapshot(snap: ProjectSnapshot) -> OpResult<ClinicianState> {
     }
     for entry in &snap.manifest.fit_history {
         entry.validate()?;
+    }
+    for detent in &snap.active_shim_detents {
+        detent.validate()?;
     }
     if let Some(ref rec) = snap.recipe {
         rec.validate()?;
@@ -146,8 +188,20 @@ pub fn from_snapshot(snap: ProjectSnapshot) -> OpResult<ClinicianState> {
         .as_deref()
         .map(|b| read_stl_bytes(b, 1e-5))
         .transpose()?;
+    let shim_meshes = if snap.shim_meshes_stl_bytes.len() == 3 {
+        let mut parsed = Vec::with_capacity(3);
+        for bytes in &snap.shim_meshes_stl_bytes {
+            parsed.push(read_stl_bytes(bytes, 1e-5)?);
+        }
+        let arr: [TriMesh; 3] = parsed.try_into().map_err(|_| {
+            OpError::InvalidGeometry("Expected 3 shim meshes in snapshot".to_string())
+        })?;
+        Some(arr)
+    } else {
+        None
+    };
 
-    restore_state(
+    let mut state = restore_state(
         snap.manifest,
         snap.baseline_recipe,
         snap.recipe,
@@ -155,7 +209,11 @@ pub fn from_snapshot(snap: ProjectSnapshot) -> OpResult<ClinicianState> {
         rectified_mesh,
         liner_mesh,
         socket_mesh,
-    )
+    )?;
+    state.shim_meshes = shim_meshes;
+    state.shim_plate_3mf = snap.shim_plate_3mf_bytes;
+    state.active_shim_detents = snap.active_shim_detents;
+    Ok(state)
 }
 
 fn restore_state(
@@ -175,6 +233,12 @@ fn restore_state(
     state.fea_summary = manifest.fea_summary;
     state.annotations = manifest.annotations;
     state.fit_history = manifest.fit_history;
+    state.pending_shim_regions = manifest.pending_shim_regions;
+    state.shim_kit_summary = manifest.shim_kit_summary;
+    if let Some(ref sum) = state.shim_kit_summary {
+        state.shim_dfm_reports = sum.dfm_reports.clone();
+    }
+    state.flushability_report = manifest.flushability_report;
     state.selected_annotation_id = state.annotations.first().map(|a| a.id);
     state.next_annotation_seq = (state.annotations.len() + state.fit_history.len() + 1) as u64;
     state.annotations_revision = state.annotations_revision.wrapping_add(1);
@@ -234,6 +298,7 @@ pub mod native {
     use std::path::{Path, PathBuf};
 
     use op_core::{read_stl_bytes, try_write_binary_stl_bytes, OpError, OpResult, TriMesh};
+    use op_lattice::ShimDetentField;
     use op_rectify::OpRecipe;
 
     use super::{build_manifest, restore_state, ProjectManifest, OPPROJ_SCHEMA_VERSION};
@@ -282,6 +347,19 @@ pub mod native {
         if let Some(ref md) = state.dossier_markdown {
             write_bytes(&dir.join("fabrication_dossier.md"), md.as_bytes())?;
         }
+        if let Some(ref shims) = state.shim_meshes {
+            for (idx, m) in shims.iter().enumerate() {
+                let stl = try_write_binary_stl_bytes(m, &format!("op-ui volume shim {}mm", idx + 1))?;
+                write_bytes(&dir.join(format!("shim_{}mm.stl", idx + 1)), &stl)?;
+            }
+        }
+        if let Some(ref plate) = state.shim_plate_3mf {
+            write_bytes(&dir.join("patient_shim_kit_plate.3mf"), plate)?;
+        }
+        if !state.active_shim_detents.is_empty() {
+            let detents_json = serde_json::to_string_pretty(&state.active_shim_detents)?;
+            write_bytes(&dir.join("shim_detents.json"), detents_json.as_bytes())?;
+        }
 
         Ok(())
     }
@@ -318,6 +396,25 @@ pub mod native {
         let liner_3mf = read_opt_bytes(&dir.join("patient_liner_tpu.3mf"))?;
         let socket_3mf = read_opt_bytes(&dir.join("patient_socket_rigid.3mf"))?;
         let dossier_markdown = read_opt_string(&dir.join("fabrication_dossier.md"))?;
+        let shim_plate_3mf = read_opt_bytes(&dir.join("patient_shim_kit_plate.3mf"))?;
+        let active_shim_detents: Vec<ShimDetentField> =
+            match read_opt_string(&dir.join("shim_detents.json"))? {
+                Some(s) => {
+                    let parsed: Vec<ShimDetentField> = serde_json::from_str(&s)?;
+                    for d in &parsed {
+                        d.validate()?;
+                    }
+                    parsed
+                }
+                None => Vec::new(),
+            };
+        let s1 = read_opt_stl(&dir.join("shim_1mm.stl"))?;
+        let s2 = read_opt_stl(&dir.join("shim_2mm.stl"))?;
+        let s3 = read_opt_stl(&dir.join("shim_3mm.stl"))?;
+        let shim_meshes = match (s1, s2, s3) {
+            (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+            _ => None,
+        };
 
         let mut state = restore_state(
             manifest,
@@ -343,6 +440,9 @@ pub mod native {
             _ => {}
         }
         state.dossier_markdown = dossier_markdown;
+        state.shim_meshes = shim_meshes;
+        state.shim_plate_3mf = shim_plate_3mf;
+        state.active_shim_detents = active_shim_detents;
         Ok(state)
     }
 
@@ -677,5 +777,167 @@ mod tests {
         let legacy_restored = from_snapshot(legacy_snap).unwrap();
         assert!(legacy_restored.annotations.is_empty());
         assert!(legacy_restored.fit_history.is_empty());
+    }
+
+    #[test]
+    fn opproj_and_snapshot_preserve_comfort_brim_splint_shim_kit_and_flushability() {
+        let mut state = ClinicianState::new();
+        state.params.comfort_brim_enabled = true;
+        state.params.comfort_brim_sector = crate::state::ComfortBrimSectorPreset::Both;
+        state.params.comfort_brim.transition_band_mm = 27.5;
+        state.params.comfort_brim.flare_mm = 2.8;
+        state.params.comfort_brim.target_topology = op_rectify::BrimTargetTopology::Gyroid;
+        state.params.liner_pigment_policy = op_mfg::PigmentPolicy::Pigmented;
+        state.params.splint.side = crate::state::SplintSideOption::Right;
+        state.params.splint.material = crate::state::SplintMaterialOption::Tpu95A;
+        state.params.splint.pattern = crate::state::SplintPatternOption::Gyroid;
+
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+        let (lms, _) = state.resolve_clinical_landmarks().unwrap();
+        let slip_id = state
+            .add_annotation(
+                lms.calf_belly,
+                18.0,
+                op_core::SymptomType::Slippage,
+                3,
+                "Calf slippage",
+            )
+            .unwrap();
+        state.suggest_relief_for_annotation(slip_id).unwrap();
+
+        let mut shim_input = state.build_shim_kit_input().unwrap();
+        shim_input.plate_size_mm = [220.0, 220.0];
+        let mut runner = crate::jobs::ShimKitJobRunner::Idle;
+        runner.start_time_sliced(&shim_input, true).unwrap();
+        let out = loop {
+            match runner.poll() {
+                crate::jobs::ShimKitPoll::Running(_) => {}
+                crate::jobs::ShimKitPoll::Done(o) => break o,
+                crate::jobs::ShimKitPoll::Failed(e) => panic!("shim kit failed: {e}"),
+                crate::jobs::ShimKitPoll::Idle => panic!("shim kit idle"),
+            }
+        };
+        state.set_generated_shim_kit(out).unwrap();
+        state.flushability_report = Some(op_mfg::FlushabilityReport {
+            trapped_void_voxels: 0,
+            trapped_components: 0,
+            min_channel_diameter_mm: 2.5,
+            flushable_void_fraction: 0.96,
+            interior_void_voxels: 1000,
+            drained_void_voxels: 1000,
+            active_bricks: 120,
+            total_bricks: 400,
+            voxel_size_mm: 1.25,
+            elapsed_ms: 42.0,
+        });
+
+        // 1. Directory .opproj round-trip
+        let dir = std::env::temp_dir().join("op_ui_test_roundtrip_i2_016_opproj");
+        let _ = std::fs::remove_dir_all(&dir);
+        native::save_opproj_dir(&dir, &state).unwrap();
+        assert!(dir.join("patient_shim_kit_plate.3mf").exists());
+        assert!(dir.join("shim_detents.json").exists());
+        assert!(dir.join("shim_1mm.stl").exists());
+        let loaded = native::load_opproj_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let assert_shim_regions_close =
+            |actual: &[crate::state::PendingShimRegion],
+             expected: &[crate::state::PendingShimRegion]| {
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected.iter()) {
+                    assert_eq!(a.label, b.label);
+                    assert_eq!(a.vertex_indices, b.vertex_indices);
+                    assert!((a.center_mm.x - b.center_mm.x).abs() < 1e-12);
+                    assert!((a.center_mm.y - b.center_mm.y).abs() < 1e-12);
+                    assert!((a.center_mm.z - b.center_mm.z).abs() < 1e-12);
+                    assert!((a.radius_mm - b.radius_mm).abs() < 1e-12);
+                    assert!((a.threshold_mm - b.threshold_mm).abs() < 1e-12);
+                    assert!((a.min_dev_mm - b.min_dev_mm).abs() < 1e-12);
+                    assert!((a.mean_dev_mm - b.mean_dev_mm).abs() < 1e-12);
+                    assert!((a.z_bounds_mm[0] - b.z_bounds_mm[0]).abs() < 1e-12);
+                    assert!((a.z_bounds_mm[1] - b.z_bounds_mm[1]).abs() < 1e-12);
+                }
+            };
+
+        let assert_summary_close =
+            |actual: &Option<crate::state::GeneratedShimKitSummary>,
+             expected: &Option<crate::state::GeneratedShimKitSummary>| {
+                let a = actual.as_ref().expect("summary expected");
+                let b = expected.as_ref().expect("expected summary expected");
+                assert_eq!(a.region_label, b.region_label);
+                assert!((a.subtended_arc_deg - b.subtended_arc_deg).abs() < 1e-12);
+                assert!((a.surface_area_mm2 - b.surface_area_mm2).abs() < 1e-12);
+                assert!((a.center_mm.x - b.center_mm.x).abs() < 1e-12);
+                assert!((a.center_mm.y - b.center_mm.y).abs() < 1e-12);
+                assert!((a.center_mm.z - b.center_mm.z).abs() < 1e-12);
+                assert_eq!(a.embossed_labels, b.embossed_labels);
+                assert_eq!(a.packed_part_names, b.packed_part_names);
+                assert_eq!(a.dfm_passed, b.dfm_passed);
+                assert_eq!(a.dfm_reports.len(), b.dfm_reports.len());
+            };
+
+        let assert_detents_close =
+            |actual: &[op_lattice::ShimDetentField], expected: &[op_lattice::ShimDetentField]| {
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected.iter()) {
+                    assert!((a.clearance_mm() - b.clearance_mm()).abs() < 1e-12);
+                    assert_eq!(a.nubs().len(), b.nubs().len());
+                    for (na, nb) in a.nubs().iter().zip(b.nubs().iter()) {
+                        for k in 0..3 {
+                            assert!((na.center_mm[k] - nb.center_mm[k]).abs() < 1e-12);
+                        }
+                        assert!((na.outward_normal.x - nb.outward_normal.x).abs() < 1e-12);
+                        assert!((na.outward_normal.y - nb.outward_normal.y).abs() < 1e-12);
+                        assert!((na.outward_normal.z - nb.outward_normal.z).abs() < 1e-12);
+                        assert!((na.diameter_mm - nb.diameter_mm).abs() < 1e-12);
+                        assert!((na.height_mm - nb.height_mm).abs() < 1e-12);
+                        assert!((na.anchor_mm - nb.anchor_mm).abs() < 1e-12);
+                    }
+                }
+            };
+
+        assert_eq!(loaded.params, state.params);
+        assert_shim_regions_close(&loaded.pending_shim_regions, &state.pending_shim_regions);
+        assert_summary_close(&loaded.shim_kit_summary, &state.shim_kit_summary);
+        assert_eq!(loaded.shim_plate_3mf, state.shim_plate_3mf);
+        assert_detents_close(&loaded.active_shim_detents, &state.active_shim_detents);
+        assert_eq!(
+            loaded
+                .flushability_report
+                .as_ref()
+                .map(|r| (r.trapped_void_voxels, r.trapped_components)),
+            state
+                .flushability_report
+                .as_ref()
+                .map(|r| (r.trapped_void_voxels, r.trapped_components))
+        );
+        assert_eq!(loaded.shim_meshes.as_ref().map(|m| m.len()), Some(3));
+
+        // 2. WASM ProjectSnapshot JSON round-trip
+        let snap = to_snapshot(&state).unwrap();
+        let bytes = serde_json::to_vec(&snap).unwrap();
+        let decoded: ProjectSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let restored = from_snapshot(decoded).unwrap();
+
+        assert_eq!(restored.params, state.params);
+        assert_shim_regions_close(&restored.pending_shim_regions, &state.pending_shim_regions);
+        assert_summary_close(&restored.shim_kit_summary, &state.shim_kit_summary);
+        assert_eq!(restored.shim_plate_3mf, state.shim_plate_3mf);
+        assert_detents_close(&restored.active_shim_detents, &state.active_shim_detents);
+        assert_eq!(
+            restored
+                .flushability_report
+                .as_ref()
+                .map(|r| (r.trapped_void_voxels, r.trapped_components)),
+            state
+                .flushability_report
+                .as_ref()
+                .map(|r| (r.trapped_void_voxels, r.trapped_components))
+        );
+        assert_eq!(restored.shim_meshes.as_ref().map(|m| m.len()), Some(3));
     }
 }
