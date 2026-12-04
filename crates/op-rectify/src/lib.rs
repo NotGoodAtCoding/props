@@ -1,6 +1,7 @@
 //! Stage 1 clinical O&P geometry kernel: scan QA, mesh repair, non-destructive rectification,
 //! procedural anatomical generators, and watertight socket/AFO shelling.
 
+pub mod annotations;
 pub mod gait_bridge;
 pub mod metrology;
 pub mod recipe;
@@ -12,6 +13,11 @@ pub mod sdf;
 pub mod shell;
 pub mod synthetic;
 
+pub use annotations::{
+    annotation_operation_id, apply_annotation_suggestion, collect_density_overrides,
+    deterministic_modifier_id, remove_annotation_suggestion, suggest_action_for_annotation,
+    SuggestedAdjustment, RECOMMENDED_SHIM_THICKNESSES_MM,
+};
 pub use gait_bridge::{
     analyze_gait_mot, analyze_gait_mot_str, parse_opensim_mot, parse_opensim_mot_str,
     GaitClinicalSummary, GaitTable,

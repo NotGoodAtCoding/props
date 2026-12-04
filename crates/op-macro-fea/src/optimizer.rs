@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nalgebra::Point3;
-use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField};
+use op_core::{
+    validate_aabb, DensityOverrideTerm, IntervalField, OpError, OpResult, ScalarField,
+};
 use op_fem_core::NeoHookeanMaterial;
 use op_lattice::{
     invert_blended_stiffness_to_density, invert_target_stiffness_to_density, BlendLatticeSpec,
@@ -67,6 +69,9 @@ pub struct OptimizerConfig {
     pub min_required_pressure_reduction: f64,
     /// Whether to also solve `-5%` and `+5%` volume-swing verification on the final design.
     pub verify_volume_swing: bool,
+    /// Optional clinician-pinned localized relative density overrides (e.g., `-0.15` over pain pins).
+    #[serde(default)]
+    pub density_overrides: Vec<DensityOverrideTerm>,
 }
 
 impl Default for OptimizerConfig {
@@ -94,6 +99,7 @@ impl Default for OptimizerConfig {
             max_iterations: 2,
             min_required_pressure_reduction: 0.20,
             verify_volume_swing: false,
+            density_overrides: Vec::new(),
         }
     }
 }
@@ -180,6 +186,14 @@ impl OptimizerConfig {
             ));
         }
         self.blend_spec.validate()?;
+        for (i, term) in self.density_overrides.iter().enumerate() {
+            term.validate().map_err(|err| {
+                OpError::invalid_parameter(
+                    "density_overrides",
+                    format!("invalid density_overrides[{i}]: {err}"),
+                )
+            })?;
+        }
         Ok(())
     }
 }
@@ -389,6 +403,7 @@ pub struct OptimizedDensityField {
     volume_exponent: f64,
     e_min_per_topo: [f64; 3],
     e_max_per_topo: [f64; 3],
+    density_overrides: Vec<DensityOverrideTerm>,
 }
 
 impl OptimizedDensityField {
@@ -421,7 +436,45 @@ impl OptimizedDensityField {
             volume_exponent: cfg.volume_exponent,
             e_min_per_topo,
             e_max_per_topo,
+            density_overrides: cfg.density_overrides.clone(),
         })
+    }
+
+    /// Returns the clinician-pinned density override terms active on this field.
+    pub fn density_overrides(&self) -> &[DensityOverrideTerm] {
+        &self.density_overrides
+    }
+
+    /// Replaces the density override terms after validating each term.
+    pub fn with_density_overrides(mut self, overrides: Vec<DensityOverrideTerm>) -> OpResult<Self> {
+        for (i, term) in overrides.iter().enumerate() {
+            term.validate().map_err(|err| {
+                OpError::invalid_parameter(
+                    "density_overrides",
+                    format!("invalid density_overrides[{i}]: {err}"),
+                )
+            })?;
+        }
+        self.density_overrides = overrides;
+        Ok(self)
+    }
+
+    #[inline]
+    fn eval_density_override(&self, p: Point3<f64>) -> OpResult<f64> {
+        if self.density_overrides.is_empty() {
+            return Ok(0.0);
+        }
+        let mut delta = 0.0_f64;
+        for term in &self.density_overrides {
+            let d = term.eval(p);
+            if !d.is_finite() {
+                return Err(OpError::SdfError(format!(
+                    "non-finite density override contribution at {p:?}"
+                )));
+            }
+            delta += d;
+        }
+        Ok(delta)
     }
 
     #[inline]
@@ -444,13 +497,30 @@ impl OptimizedDensityField {
         let alpha = self.stiffness_demand_alpha(pn, vn);
         let e_min: f64 = (0..3).map(|i| w[i] * self.e_min_per_topo[i]).sum();
         let e_max: f64 = (0..3).map(|i| w[i] * self.e_max_per_topo[i]).sum();
-        let e_target = e_min + alpha * (e_max - e_min);
-        let rho = invert_blended_stiffness_to_density(
+        let e_target_base = e_min + alpha * (e_max - e_min);
+        let rho_base = invert_blended_stiffness_to_density(
             &self.lookup,
             w,
-            e_target,
+            e_target_base,
             self.stiffness_axis,
         )?;
+        let delta = self.eval_density_override(p)?;
+        if delta == 0.0 {
+            return Ok((rho_base, e_target_base));
+        }
+        let (bound_min, bound_max) = self.lookup.density_bounds(TopologyKind::Gyroid);
+        let rho = (rho_base + delta).clamp(bound_min, bound_max);
+        let topos = TopologyKind::all();
+        let mut e_target = 0.0_f64;
+        for (i, &topo) in topos.iter().enumerate() {
+            if w[i] > 0.0 {
+                e_target += w[i]
+                    * self
+                        .lookup
+                        .lookup_orthotropic(topo, rho)?
+                        .modulus(self.stiffness_axis);
+            }
+        }
         Ok((rho, e_target))
     }
 
@@ -540,10 +610,21 @@ impl IntervalField for OptimizedDensityField {
             return (f64::NAN, f64::NAN);
         }
 
+        let mut delta_lo = 0.0_f64;
+        let mut delta_hi = 0.0_f64;
+        for term in &self.density_overrides {
+            let (t_lo, t_hi) = term.eval_interval(min, max);
+            if !t_lo.is_finite() || !t_hi.is_finite() || t_lo > t_hi {
+                return (f64::NAN, f64::NAN);
+            }
+            delta_lo += t_lo;
+            delta_hi += t_hi;
+        }
+
         let eps = 1e-9;
         (
-            (rho_lo - eps).clamp(bound_min, bound_max),
-            (rho_hi + eps).clamp(bound_min, bound_max),
+            (rho_lo + delta_lo - eps).clamp(bound_min, bound_max),
+            (rho_hi + delta_hi + eps).clamp(bound_min, bound_max),
         )
     }
 }
@@ -607,6 +688,11 @@ impl OptimizedLinerPlan {
     /// Returns the spatial relative density field `rho(x)` (`0.15..=0.60`).
     pub fn density_field(&self) -> &OptimizedDensityField {
         &self.density_field
+    }
+
+    /// Returns the active clinician-pinned density overrides applied to this plan.
+    pub fn density_overrides(&self) -> &[DensityOverrideTerm] {
+        self.density_field.density_overrides()
     }
 
     /// Compares `(baseline_peak_mpa, optimized_peak_mpa, reduction_fraction)` near `point`.
@@ -1184,5 +1270,142 @@ mod tests {
             )
             .unwrap();
         assert!(b_lo <= blended.eval(probe) + 1e-9 && blended.eval(probe) <= b_hi + 1e-9);
+        assert!(plan.density_overrides().is_empty());
+
+        // Verify clinical DensityOverrideTerm propagates end-to-end through optimize_liner_from_load_cases.
+        let mut pin_cfg = OptimizerConfig::default();
+        pin_cfg.max_iterations = 1;
+        pin_cfg.verify_volume_swing = false;
+        pin_cfg.density_overrides = vec![DensityOverrideTerm::new(
+            Some(op_core::ClinicalId::from_seed(0xBEEF)),
+            landmarks.patellar_tendon_bar,
+            18.0,
+            -0.15,
+            op_core::RbfKernel::Gaussian,
+        )
+        .unwrap()];
+        let pin_plan = optimize_liner_from_load_cases(
+            &liner,
+            &winkler_base,
+            Arc::new(coupled.socket_inner_sdf.clone()),
+            plan.baseline_load_cases.clone(),
+            &load_cfg,
+            &pin_cfg,
+            seed,
+        )
+        .expect("optimize_liner_from_load_cases with density_overrides should converge");
+        assert_eq!(pin_plan.density_overrides().len(), 1);
+        let rho_plain_pt = plan
+            .density_field()
+            .try_eval(landmarks.patellar_tendon_bar)
+            .unwrap();
+        let rho_pin_pt = pin_plan
+            .density_field()
+            .try_eval(landmarks.patellar_tendon_bar)
+            .unwrap();
+        let expected_pin = (rho_plain_pt - 0.15).max(pin_cfg.min_relative_density);
+        assert!(
+            rho_pin_pt < rho_plain_pt && (rho_pin_pt - expected_pin).abs() < 1e-6,
+            "expected pin density override to soften patellar_tendon_bar to {expected_pin:.3} (plain={rho_plain_pt:.3}, pin={rho_pin_pt:.3})"
+        );
+    }
+
+    #[test]
+    fn optimizer_density_overrides_soften_pin_zone_and_preserve_interval_soundness() {
+        use op_core::{ClinicalId, DeterministicRng, RbfKernel};
+
+        let seed: u64 = 105;
+        let tt = generate_transtibial_limb(160.0, 50.0, 32.0, 30.0, false, false, 12, 18, seed)
+            .expect("synthetic TT limb");
+        let landmarks = ClinicalLandmarks::from_map(&tt.landmark_coords).unwrap();
+
+        let p_pts = vec![
+            landmarks.tibial_crest,
+            landmarks.fibular_head,
+            landmarks.patellar_tendon_bar,
+            landmarks.calf_belly,
+        ];
+        let p_vals = vec![1.0, 0.80, 0.12, 0.03];
+        let v_vals = vec![0.3, 0.4, 0.5, 8.0];
+
+        let p_field = Arc::new(NodalSurfaceScalarField::new(p_pts.clone(), p_vals, 28.0).unwrap());
+        let v_field = Arc::new(NodalSurfaceScalarField::new(p_pts, v_vals, 28.0).unwrap());
+
+        let base_cfg = OptimizerConfig::default();
+        let (_, base_density) =
+            build_optimized_fields_from_pv(Arc::clone(&p_field), Arc::clone(&v_field), &base_cfg)
+                .unwrap();
+
+        let ann_id = ClinicalId::from_seed(0xA110_7A7E);
+        let pin_center = landmarks.patellar_tendon_bar;
+        let mut override_cfg = base_cfg.clone();
+        override_cfg.density_overrides = vec![DensityOverrideTerm::new(
+            Some(ann_id),
+            pin_center,
+            18.0,
+            -0.15,
+            RbfKernel::Gaussian,
+        )
+        .unwrap()];
+
+        let (_, pin_density) =
+            build_optimized_fields_from_pv(p_field, v_field, &override_cfg).unwrap();
+        assert_eq!(pin_density.density_overrides().len(), 1);
+
+        let rho_base_pin = base_density.try_eval(pin_center).unwrap();
+        let rho_soft_pin = pin_density.try_eval(pin_center).unwrap();
+        assert!(
+            (rho_base_pin - rho_soft_pin - 0.15).abs() < 1e-6,
+            "expected -0.15 local density delta at pin center (base={rho_base_pin}, soft={rho_soft_pin})"
+        );
+
+        let far_pt = landmarks.calf_belly;
+        let rho_base_far = base_density.try_eval(far_pt).unwrap();
+        let rho_soft_far = pin_density.try_eval(far_pt).unwrap();
+        assert!(
+            (rho_base_far - rho_soft_far).abs() < 1e-3,
+            "distant point density should remain nearly unchanged (base={rho_base_far}, soft={rho_soft_far})"
+        );
+
+        // Verify interval soundness across 120 deterministic boxes around the limb.
+        let (bmin, bmax) = tt.mesh.bounds();
+        let mut rng = DeterministicRng::new(seed ^ 0x55AA);
+        for _ in 0..120 {
+            let cx = rng.range_f64(bmin.x, bmax.x);
+            let cy = rng.range_f64(bmin.y, bmax.y);
+            let cz = rng.range_f64(bmin.z, bmax.z);
+            let hx = rng.range_f64(1.0, 12.0);
+            let hy = rng.range_f64(1.0, 12.0);
+            let hz = rng.range_f64(1.0, 12.0);
+            let min_p = Point3::new(cx - hx, cy - hy, cz - hz);
+            let max_p = Point3::new(cx + hx, cy + hy, cz + hz);
+            let (lo, hi) = pin_density.eval_interval(min_p, max_p);
+            assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+
+            for s in 0..8 {
+                let sx = if (s & 1) == 0 { min_p.x } else { max_p.x };
+                let sy = if (s & 2) == 0 { min_p.y } else { max_p.y };
+                let sz = if (s & 4) == 0 { min_p.z } else { max_p.z };
+                let v = pin_density.eval(Point3::new(sx, sy, sz));
+                assert!(
+                    v >= lo - 1e-9 && v <= hi + 1e-9,
+                    "point density {v} outside interval [{lo}, {hi}]"
+                );
+            }
+        }
+
+        // Invalid override term in OptimizerConfig must fail loudly without silent clamping.
+        let mut bad_cfg = override_cfg;
+        bad_cfg.density_overrides.push(DensityOverrideTerm {
+            annotation_id: None,
+            center_mm: pin_center,
+            radius_mm: -5.0,
+            density_delta: -0.15,
+            kernel: RbfKernel::Gaussian,
+        });
+        assert!(matches!(
+            bad_cfg.validate(),
+            Err(OpError::InvalidParameter { .. })
+        ));
     }
 }
