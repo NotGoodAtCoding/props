@@ -17,6 +17,7 @@ use crate::bridge::smooth_min;
 use crate::comfort_brim::{ComfortBrimEnvelope, MIN_RETENTION_BRIM_OFFSET_MM};
 use crate::hygiene_skin::HygieneSkinLiner;
 use crate::mesher::BatchIntervalField;
+use crate::shims::ShimDetentField;
 
 const MATING_CORE_BLEND_MM: f64 = 0.5;
 
@@ -674,6 +675,7 @@ pub struct MatedLinerField<S, L> {
     outer_envelope: MatedEnvelope<()>,
     config: MatingFeatureConfig,
     comfort_brim: Option<ComfortBrimEnvelope<()>>,
+    shim_detents: Vec<ShimDetentField>,
 }
 
 impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
@@ -696,6 +698,7 @@ impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
             outer_envelope,
             config,
             comfort_brim: None,
+            shim_detents: Vec::new(),
         })
     }
 
@@ -770,6 +773,40 @@ impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
         self.comfort_brim.as_ref()
     }
 
+    /// Subtracts a [`ShimDetentField`] (matching `+key_clearance_mm` alignment pockets) from the
+    /// outer liner wall so snap-in [`VolumeShimField`](crate::shims::VolumeShimField) kits mate cleanly.
+    pub fn with_shim_detent(mut self, detent: ShimDetentField) -> OpResult<Self> {
+        detent.validate()?;
+        let max_depth = detent.max_pocket_depth_mm();
+        if max_depth >= self.config.liner_thickness_mm - 0.4 {
+            return Err(OpError::invalid_parameter(
+                "shim_detent",
+                format!(
+                    "shim detent pocket depth ({max_depth:.2} mm) leaves < 0.4 mm remaining wall on {:.2} mm liner",
+                    self.config.liner_thickness_mm
+                ),
+            ));
+        }
+        self.shim_detents.push(detent);
+        Ok(self)
+    }
+
+    /// Attaches multiple [`ShimDetentField`] pockets to the outer liner wall.
+    pub fn with_shim_detents(
+        mut self,
+        detents: impl IntoIterator<Item = ShimDetentField>,
+    ) -> OpResult<Self> {
+        for detent in detents {
+            self = self.with_shim_detent(detent)?;
+        }
+        Ok(self)
+    }
+
+    /// Returns all attached [`ShimDetentField`] pockets.
+    pub fn shim_detents(&self) -> &[ShimDetentField] {
+        &self.shim_detents
+    }
+
     /// Evaluates the mated liner at `p` with finite validation.
     pub fn try_eval(&self, p: Point3<f64>) -> OpResult<f64> {
         if !p.coords.iter().all(|v| v.is_finite()) {
@@ -802,6 +839,9 @@ impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
         }
         for port in &self.liner.config().drainage_ports {
             bound = bound.max(-port.eval(p));
+        }
+        for detent in &self.shim_detents {
+            bound = bound.max(-detent.eval(p));
         }
         bound
     }
@@ -891,6 +931,14 @@ impl<S: IntervalField, L: IntervalField> IntervalField for MatedLinerField<S, L>
             }
             clip_lo = clip_lo.max(-p_hi);
             clip_hi = clip_hi.max(-p_lo);
+        }
+        for detent in &self.shim_detents {
+            let (d_lo, d_hi) = detent.eval_interval(min, max);
+            if !d_lo.is_finite() || !d_hi.is_finite() {
+                return (f64::NAN, f64::NAN);
+            }
+            clip_lo = clip_lo.max(-d_hi);
+            clip_hi = clip_hi.max(-d_lo);
         }
         if clip_lo > 0.0 {
             return (clip_lo, clip_hi);

@@ -12,6 +12,7 @@ pub mod heuristic_field;
 pub mod hygiene_skin;
 pub mod mating;
 pub mod mesher;
+pub mod shims;
 pub mod socket;
 pub mod stiffness;
 pub mod unit_cells;
@@ -55,6 +56,12 @@ pub use mating::{
 pub use mesher::{
     mesh_field, mesh_interval_field, BatchIntervalField, MesherConfig, MesherJob, MesherPhase,
     MesherProgress, MesherStep, OwnedBatchAdapter, ScalarBatchAdapter,
+};
+pub use shims::{
+    build_volume_shim_kit, verify_shim_conformance, ShimConformanceReport, ShimDetentField,
+    ShimKeyNub, VolumeShimConfig, VolumeShimField, VolumeShimKit, DEFAULT_FEATHER_BORDER_MM,
+    DEFAULT_FEATHER_EDGE_MM, DEFAULT_KEY_CLEARANCE_MM, DEFAULT_KEY_NUB_DIAMETER_MM,
+    DEFAULT_KEY_NUB_HEIGHT_MM, MIN_KEY_CLEARANCE_MM, SHIM_KIT_THICKNESSES_MM,
 };
 pub use socket::{
     generate_gyroid_aligned_vents, PyramidMountSpec, RigidSocketConfig, RigidSocketField, VentPort,
