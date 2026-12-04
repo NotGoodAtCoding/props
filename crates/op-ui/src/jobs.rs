@@ -885,6 +885,32 @@ fn build_shim_kit_grid(
     build_embossed_volume_shim_kit(grid, &input.patch, input.shim_config, input.emboss_config)
 }
 
+pub(crate) fn pack_shim_kit_3mf_bytes(
+    oriented_meshes: &[TriMesh; 3],
+    liner_material: op_mfg::LinerMaterialProfile,
+    pigment_policy: PigmentPolicy,
+    slicer_target: op_mfg::SlicerTarget,
+    nozzle_mm: f64,
+    plate_size_mm: [f64; 2],
+    gap_mm: f64,
+) -> OpResult<Vec<u8>> {
+    let names = ["shim_1mm", "shim_2mm", "shim_3mm"];
+    let layer_height_mm = (nozzle_mm * 0.5).clamp(0.16, 0.28);
+    let mut batch_parts = Vec::with_capacity(3);
+    for (mesh, name) in oriented_meshes.iter().zip(names.iter()) {
+        batch_parts.push(BatchPlatePart::new(*name, mesh.clone())?);
+    }
+
+    let mut profile =
+        PrintProfileMetadata::for_volume_shim(liner_material, nozzle_mm, layer_height_mm)?
+            .with_pigment_policy(pigment_policy);
+    if pigment_policy == PigmentPolicy::Pigmented {
+        profile = profile.with_biocompatibility_standard(Option::<String>::None)?;
+    }
+
+    export_batch_plate_3mf_bytes(&batch_parts, plate_size_mm, gap_mm, slicer_target, &profile)
+}
+
 fn finalize_shim_kit(
     input: &ShimKitJobInput,
     detents: ShimDetentField,
@@ -892,43 +918,31 @@ fn finalize_shim_kit(
     total_slices: usize,
     elapsed_ms: f64,
 ) -> OpResult<ShimKitJobOutput> {
-    let names = ["shim_1mm", "shim_2mm", "shim_3mm"];
     let layer_height_mm = (input.nozzle_mm * 0.5).clamp(0.16, 0.28);
     let dfm_cfg = FffDfmConfig::for_volume_shim(input.nozzle_mm, layer_height_mm);
 
     let mut oriented_vec = Vec::with_capacity(3);
     let mut dfm_reports = Vec::with_capacity(3);
-    let mut batch_parts = Vec::with_capacity(3);
-    for (raw, name) in raw_meshes.into_iter().zip(names.iter()) {
+    for raw in raw_meshes {
         raw.ensure_watertight_manifold()?;
         let oriented = orient_shim_for_print_plate(&raw, &input.patch)?;
         let report = validate_fff_part(&oriented, &dfm_cfg)?;
-        batch_parts.push(BatchPlatePart::new(*name, oriented.clone())?);
         oriented_vec.push(oriented);
         dfm_reports.push(report);
     }
 
-    let mut profile = PrintProfileMetadata::for_volume_shim(
-        input.liner_material,
-        input.nozzle_mm,
-        layer_height_mm,
-    )?
-    .with_pigment_policy(input.pigment_policy);
-    if input.pigment_policy == PigmentPolicy::Pigmented {
-        profile = profile.with_biocompatibility_standard(Option::<String>::None)?;
-    }
-
-    let batch_3mf_bytes = export_batch_plate_3mf_bytes(
-        &batch_parts,
-        input.plate_size_mm,
-        input.gap_mm,
-        input.slicer_target,
-        &profile,
-    )?;
-
     let oriented_meshes: [TriMesh; 3] = oriented_vec.try_into().map_err(|_| {
         OpError::InvalidGeometry("Expected 3 oriented volume shim meshes".to_string())
     })?;
+    let batch_3mf_bytes = pack_shim_kit_3mf_bytes(
+        &oriented_meshes,
+        input.liner_material,
+        input.pigment_policy,
+        input.slicer_target,
+        input.nozzle_mm,
+        input.plate_size_mm,
+        input.gap_mm,
+    )?;
 
     Ok(ShimKitJobOutput {
         region_label: input.region_label.clone(),

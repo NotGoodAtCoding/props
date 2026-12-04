@@ -1788,6 +1788,7 @@ impl ClinicianState {
         self.dual_3mf = dual_3mf;
         self.single_liner_3mf = single_liner_3mf;
         self.dossier_markdown = dossier_md;
+        self.refresh_shim_plate_export()?;
 
         let version_label = format!("v{}.0", self.fit_history.len() + 1);
         let export_notes = if self.socket_mesh.is_some() {
@@ -2535,6 +2536,25 @@ impl ClinicianState {
         Ok(())
     }
 
+    /// Re-exports the single-plate `1/2/3 mm` shim kit `.3mf` using current material, pigment,
+    /// slicer, and nozzle settings if `shim_meshes` have already been generated.
+    pub fn refresh_shim_plate_export(&mut self) -> OpResult<()> {
+        let Some(ref meshes) = self.shim_meshes else {
+            return Ok(());
+        };
+        let bytes = crate::jobs::pack_shim_kit_3mf_bytes(
+            meshes,
+            self.params.liner_material,
+            self.params.liner_pigment_policy,
+            self.params.slicer_target,
+            self.params.nozzle_mm,
+            [220.0, 220.0],
+            6.0,
+        )?;
+        self.shim_plate_3mf = Some(bytes);
+        Ok(())
+    }
+
     /// Clears generated snap-in volume shim kit meshes, batch `.3mf`, and active liner detents.
     pub fn clear_shim_kit(&mut self) {
         self.shim_meshes = None;
@@ -3187,15 +3207,28 @@ mod tests {
         state.set_generated_meshes(liner_shell, None).unwrap();
         state.go_to_step(WizardStep::ExportToSlicer).unwrap();
 
+        state.shim_meshes = Some([
+            shim_input.patch.submesh.clone(),
+            shim_input.patch.submesh.clone(),
+            shim_input.patch.submesh.clone(),
+        ]);
         state.params.liner_pigment_policy = PigmentPolicy::UndyedNatural;
         state.run_dfm_and_prepare_export().unwrap();
         let undyed_bytes = state.single_liner_3mf.as_ref().unwrap();
         let undyed_text = String::from_utf8_lossy(undyed_bytes);
         assert!(undyed_text.contains("undyed_natural"));
         assert!(undyed_text.contains("ISO 10993-5 / ISO 10993-10"));
+        let undyed_plate = String::from_utf8_lossy(state.shim_plate_3mf.as_ref().unwrap());
+        assert!(undyed_plate.contains("undyed_natural"));
+        assert!(undyed_plate.contains("ISO 10993-5 / ISO 10993-10"));
 
         state.params.liner_pigment_policy = PigmentPolicy::Pigmented;
         state.invalidate_export();
+        state.refresh_shim_plate_export().unwrap();
+        let pig_plate = String::from_utf8_lossy(state.shim_plate_3mf.as_ref().unwrap());
+        assert!(pig_plate.contains("pigmented"));
+        assert!(!pig_plate.contains("ISO 10993-5 / ISO 10993-10"));
+
         state.run_dfm_and_prepare_export().unwrap();
         let pig_bytes = state.single_liner_3mf.as_ref().unwrap();
         let pig_text = String::from_utf8_lossy(pig_bytes);

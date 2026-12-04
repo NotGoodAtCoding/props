@@ -762,20 +762,39 @@ impl OpUiApp {
             ui.label(RichText::new("Open-Lattice Upper-Limb Splint Controls").strong());
             ui.horizontal(|ui| {
                 ui.label("Laterality:");
-                lattice_changed |= ui
+                let mut side_changed = false;
+                side_changed |= ui
                     .radio_value(
                         &mut self.state.params.splint.side,
                         SplintSideOption::Left,
                         SplintSideOption::Left.label(),
                     )
                     .changed();
-                lattice_changed |= ui
+                side_changed |= ui
                     .radio_value(
                         &mut self.state.params.splint.side,
                         SplintSideOption::Right,
                         SplintSideOption::Right.label(),
                     )
                     .changed();
+                if side_changed {
+                    if self.state.landmarks.contains_key("thumb_webspace") {
+                        match self
+                            .state
+                            .load_sample(DeviceKind::UpperLimbSplint)
+                            .and_then(|()| self.state.apply_rectification())
+                            .and_then(|()| self.state.go_to_step(WizardStep::LinerAndLattice))
+                        {
+                            Ok(()) => {
+                                self.reset_active_jobs();
+                                self.last_job_summary = None;
+                            }
+                            Err(err) => self.set_error(err),
+                        }
+                    } else {
+                        lattice_changed = true;
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Polymer:");
@@ -1463,41 +1482,46 @@ impl OpUiApp {
 
         if export_changed {
             self.state.invalidate_export();
+            if let Err(err) = self.state.refresh_shim_plate_export() {
+                self.set_error(err);
+            }
         }
 
-        ui.add_space(6.0);
-        ui.label(RichText::new("Sparse Hygiene & Flushability Gate").strong());
-        if let Some(ref rep) = self.state.flushability_report {
-            ui.colored_label(
-                Color32::LIGHT_GREEN,
-                format!(
-                    "PASS: {} trapped voids | min pore {:.2} mm | {:.1}% flushable ({:.2} mm bricks)",
-                    rep.trapped_void_voxels,
-                    rep.min_channel_diameter_mm,
-                    rep.flushable_void_fraction * 100.0,
-                    rep.voxel_size_mm
-                ),
-            );
-        } else if let Some(ref err) = self.state.flushability_error {
-            ui.colored_label(Color32::LIGHT_RED, format!("FAIL: {err}"));
-        } else {
-            ui.small(
-                "Sparse flushability check not yet run — click Verify Coarse (1.25 mm) or Full (0.5 mm) Hygiene.",
-            );
+        if !is_splint {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Sparse Hygiene & Flushability Gate").strong());
+            if let Some(ref rep) = self.state.flushability_report {
+                ui.colored_label(
+                    Color32::LIGHT_GREEN,
+                    format!(
+                        "PASS: {} trapped voids | min pore {:.2} mm | {:.1}% flushable ({:.2} mm bricks)",
+                        rep.trapped_void_voxels,
+                        rep.min_channel_diameter_mm,
+                        rep.flushable_void_fraction * 100.0,
+                        rep.voxel_size_mm
+                    ),
+                );
+            } else if let Some(ref err) = self.state.flushability_error {
+                ui.colored_label(Color32::LIGHT_RED, format!("FAIL: {err}"));
+            } else {
+                ui.small(
+                    "Sparse flushability check not yet run — click Verify Coarse (1.25 mm) or Full (0.5 mm) Hygiene.",
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Verify Coarse Hygiene (1.25 mm)").clicked() {
+                    if let Err(err) = self.state.run_sparse_flushability_check(Some(1.25)) {
+                        self.set_error(err);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui.button("Verify Full 0.5 mm Hygiene").clicked() {
+                    if let Err(err) = self.state.run_sparse_flushability_check(Some(0.5)) {
+                        self.set_error(err);
+                    }
+                }
+            });
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Verify Coarse Hygiene (1.25 mm)").clicked() {
-                if let Err(err) = self.state.run_sparse_flushability_check(Some(1.25)) {
-                    self.set_error(err);
-                }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if ui.button("Verify Full 0.5 mm Hygiene").clicked() {
-                if let Err(err) = self.state.run_sparse_flushability_check(Some(0.5)) {
-                    self.set_error(err);
-                }
-            }
-        });
 
         ui.add_space(6.0);
         if ui.button("Run FFF DFM & Prepare Export").clicked() {
