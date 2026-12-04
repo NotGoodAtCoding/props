@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use nalgebra::{Point3, Vector3};
 use op_core::{
-    eval_lipschitz_interval, undirected_edge_key, validate_aabb, IntervalField, OpError, OpResult,
-    ScalarField, TriMesh,
+    eval_lipschitz_interval, math3d, undirected_edge_key, validate_aabb, IntervalField, OpError,
+    OpResult, ScalarField, TriMesh, Vec3,
 };
 use parry3d::bounding_volume::BoundingVolume;
 use parry3d::partitioning::BvhNode;
@@ -190,39 +190,7 @@ impl MeshSdf {
     /// Computes exact `f64` closest point, distance, face index, and feature on the mesh
     /// via a single `parry3d` BVH best-first traversal with exact `f64` leaf refinement.
     fn closest_feature_f64(&self, p: Point3<f64>) -> (f64, Point3<f64>, usize, TriFeature) {
-        let p_f32 = Point3::new(p.x as f32, p.y as f32, p.z as f32);
-        let best = std::cell::Cell::new((f64::INFINITY, Point3::origin(), 0usize, TriFeature::Face));
-
-        let _ = self.parry_mesh.bvh().find_best(
-            f32::MAX,
-            |node: &BvhNode, best_so_far: f32| {
-                let d_aabb = node.aabb().distance_to_local_point(&p_f32, true);
-                let slack = if best_so_far.is_finite() {
-                    1e-3_f32 + best_so_far * 1e-4_f32
-                } else {
-                    0.0
-                };
-                (d_aabb - slack).max(0.0)
-            },
-            |leaf_id: u32, _best_so_far: f32| {
-                let tri_idx = leaf_id as usize;
-                let [ia, ib, ic] = self.mesh.faces[tri_idx];
-                let (q, feat) = closest_point_on_triangle_f64(
-                    p,
-                    self.mesh.vertices[ia].to_point3(),
-                    self.mesh.vertices[ib].to_point3(),
-                    self.mesh.vertices[ic].to_point3(),
-                );
-                let d2 = (p - q).norm_squared();
-                if d2 < best.get().0 {
-                    best.set((d2, q, tri_idx, feat));
-                }
-                Some(d2.sqrt() as f32)
-            },
-        );
-
-        let (best_d2, best_q, best_tri, best_feat) = best.get();
-        (best_d2.sqrt(), best_q, best_tri, best_feat)
+        bvh_closest_feature_f64(&self.mesh, &self.parry_mesh, p)
     }
 
     fn feature_pseudonormal(&self, tri_idx: usize, feat: TriFeature) -> Vector3<f64> {
@@ -232,6 +200,146 @@ impl MeshSdf {
             TriFeature::Vertex(lv) => {
                 let v_idx = self.mesh.faces[tri_idx][lv as usize];
                 self.vertex_pseudo_normals[v_idx]
+            }
+        }
+    }
+}
+
+/// BVH-accelerated closest-point and signed-distance surface query supporting both
+/// closed watertight meshes (via [`MeshSdf`]) and open-cuff surface scans.
+pub(crate) struct BvhSurfaceQuery {
+    inner: BvhSurfaceKind,
+}
+
+enum BvhSurfaceKind {
+    Watertight(MeshSdf),
+    Open {
+        mesh: TriMesh,
+        parry_mesh: ParryTriMesh,
+        face_normals: Vec<Vector3<f64>>,
+        vertex_normals: Vec<Vec3>,
+    },
+}
+
+fn bvh_closest_feature_f64(
+    mesh: &TriMesh,
+    parry_mesh: &ParryTriMesh,
+    p: Point3<f64>,
+) -> (f64, Point3<f64>, usize, TriFeature) {
+    let p_f32 = Point3::new(p.x as f32, p.y as f32, p.z as f32);
+    let best = std::cell::Cell::new((f64::INFINITY, Point3::origin(), 0usize, TriFeature::Face));
+
+    let _ = parry_mesh.bvh().find_best(
+        f32::MAX,
+        |node: &BvhNode, best_so_far: f32| {
+            let d_aabb = node.aabb().distance_to_local_point(&p_f32, true);
+            let slack = if best_so_far.is_finite() {
+                1e-3_f32 + best_so_far * 1e-4_f32
+            } else {
+                0.0
+            };
+            (d_aabb - slack).max(0.0)
+        },
+        |leaf_id: u32, _best_so_far: f32| {
+            let tri_idx = leaf_id as usize;
+            let [ia, ib, ic] = mesh.faces[tri_idx];
+            let (q, feat) = closest_point_on_triangle_f64(
+                p,
+                mesh.vertices[ia].to_point3(),
+                mesh.vertices[ib].to_point3(),
+                mesh.vertices[ic].to_point3(),
+            );
+            let d2 = (p - q).norm_squared();
+            if d2 < best.get().0 {
+                best.set((d2, q, tri_idx, feat));
+            }
+            Some(d2.sqrt() as f32)
+        },
+    );
+
+    let (best_d2, best_q, best_tri, best_feat) = best.get();
+    (best_d2.sqrt(), best_q, best_tri, best_feat)
+}
+
+impl BvhSurfaceQuery {
+    pub(crate) fn try_new(mesh: &TriMesh) -> OpResult<Self> {
+        mesh.validate()?;
+        if let Ok(sdf) = MeshSdf::try_new(mesh) {
+            return Ok(Self {
+                inner: BvhSurfaceKind::Watertight(sdf),
+            });
+        }
+
+        let parry_vertices: Vec<Point3<f32>> = mesh
+            .vertices
+            .iter()
+            .map(|v| Point3::new(v.x as f32, v.y as f32, v.z as f32))
+            .collect();
+        let parry_indices: Vec<[u32; 3]> = mesh
+            .faces
+            .iter()
+            .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
+            .collect();
+        let parry_mesh = ParryTriMesh::new(parry_vertices, parry_indices)
+            .map_err(|err| OpError::SdfError(format!("parry3d TriMesh build failed: {err}")))?;
+        let face_normals = mesh
+            .face_normals()
+            .into_iter()
+            .map(|n| n.to_vector3())
+            .collect();
+        let vertex_normals = mesh.vertex_normals();
+
+        Ok(Self {
+            inner: BvhSurfaceKind::Open {
+                mesh: mesh.clone(),
+                parry_mesh,
+                face_normals,
+                vertex_normals,
+            },
+        })
+    }
+
+    #[inline]
+    pub(crate) fn closest_point(&self, p: Vec3) -> (Vec3, Vec3, f64) {
+        let pt = p.to_point3();
+        match &self.inner {
+            BvhSurfaceKind::Watertight(sdf) => {
+                let (dist, q, tri_idx, feat) = sdf.closest_feature_f64(pt);
+                let n = sdf.feature_pseudonormal(tri_idx, feat);
+                (Vec3::from_point3(q), Vec3::from_vector3(n), dist)
+            }
+            BvhSurfaceKind::Open {
+                mesh,
+                parry_mesh,
+                face_normals,
+                vertex_normals,
+            } => {
+                let (dist, q, tri_idx, feat) = bvh_closest_feature_f64(mesh, parry_mesh, pt);
+                let n = match feat {
+                    TriFeature::Face | TriFeature::Edge(_) => {
+                        Vec3::from_vector3(face_normals[tri_idx])
+                    }
+                    TriFeature::Vertex(lv) => vertex_normals[mesh.faces[tri_idx][lv as usize]],
+                };
+                (Vec3::from_point3(q), n, dist)
+            }
+        }
+    }
+
+    /// Signed distance (`< 0` inside, `> 0` outside).
+    #[inline]
+    pub(crate) fn signed_distance(&self, p: Vec3) -> f64 {
+        match &self.inner {
+            BvhSurfaceKind::Watertight(sdf) => sdf.eval(p.to_point3()),
+            BvhSurfaceKind::Open { .. } => {
+                let (q, n, dist) = self.closest_point(p);
+                if dist <= 1e-12 {
+                    0.0
+                } else if math3d::v_dot(math3d::v_sub(p, q), n) <= 0.0 {
+                    -dist
+                } else {
+                    dist
+                }
             }
         }
     }

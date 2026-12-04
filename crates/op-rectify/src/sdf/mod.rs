@@ -9,4 +9,5 @@ pub use coupled::{
     build_coupled_liner_socket_sdfs, measure_sdf_circumferences, measure_sdf_slice_z, CoupledSdfs,
 };
 pub use grid::SdfGrid;
+pub(crate) use mesh_sdf::BvhSurfaceQuery;
 pub use mesh_sdf::{MeshSdf, OffsetSdf};

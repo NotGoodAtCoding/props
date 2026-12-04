@@ -16,7 +16,11 @@ pub use gait_bridge::{
     analyze_gait_mot, analyze_gait_mot_str, parse_opensim_mot, parse_opensim_mot_str,
     GaitClinicalSummary, GaitTable,
 };
-pub use metrology::{compare_scans, horn_rigid_transform, icp_align_scans, ScanComparisonResult};
+pub use metrology::{
+    clipped_signed_volume_mm3, compare_scans, compare_scans_longitudinal, horn_rigid_transform,
+    icp_align_scans, weighted_horn_rigid_transform, AtrophyDiffConfig, CircumferenceDeltaRow,
+    LongitudinalDiffResult, ScanComparisonResult, DEFAULT_BONY_LANDMARKS,
+};
 pub use recipe::{default_recipe_for_device, diff_recipes, mesh_sha256_hex, OpRecipe};
 pub use rectify::{apply_afo_posture, apply_recipe, taubin_smooth_mesh, RectificationResult};
 pub use repair::{repair_scan_mesh, RepairReport};
