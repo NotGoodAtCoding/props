@@ -9,7 +9,7 @@ use std::fmt;
 
 use fidget::context::Tree;
 use fidget::eval::{BulkEvaluator, Function, TracingEvaluator};
-use fidget::shape::{EzShape, ShapeTape};
+use fidget::shape::{EzShape, ShapeBulkEval, ShapeTape};
 use fidget::types::Interval;
 use fidget::vm::{VmFunction, VmShape};
 use nalgebra::Point3;
@@ -187,7 +187,7 @@ impl FidgetIntervalField {
             }
         }
 
-        let eval_with = |scratch: &mut FidgetSliceScratch| -> OpResult<()> {
+        let mut eval_with = |scratch: &mut FidgetSliceScratch| -> OpResult<()> {
             scratch.xs.clear();
             scratch.ys.clear();
             scratch.zs.clear();
@@ -212,6 +212,7 @@ impl FidgetIntervalField {
                 .eval(&self.vm_float_tape, &scratch.xs, &scratch.ys, &scratch.zs)
                 .map_err(|err| OpError::SdfError(format!("fidget VM eval failed: {err}")))?;
 
+            let slice: &[f32] = &slice;
             out.reserve(slice.len());
             for (i, &v) in slice.iter().enumerate() {
                 if !v.is_finite() {
@@ -247,9 +248,9 @@ struct FidgetSliceScratch {
     ys: Vec<f32>,
     zs: Vec<f32>,
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    eval: <JitFunction as Function>::FloatSliceEval,
+    eval: ShapeBulkEval<<JitFunction as Function>::FloatSliceEval>,
     #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-    eval: <VmFunction as Function>::FloatSliceEval,
+    eval: ShapeBulkEval<<VmFunction as Function>::FloatSliceEval>,
 }
 
 impl FidgetSliceScratch {

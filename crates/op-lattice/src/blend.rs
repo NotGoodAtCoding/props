@@ -193,7 +193,7 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
             return Ok(());
         }
 
-        let eval_with = |scratch: &mut BlendedSliceScratch| -> OpResult<()> {
+        let mut eval_with = |scratch: &mut BlendedSliceScratch| -> OpResult<()> {
             self.density.eval_slice_into(points, &mut scratch.rhos);
             if scratch.rhos.len() != points.len() {
                 return Err(OpError::SdfError(format!(

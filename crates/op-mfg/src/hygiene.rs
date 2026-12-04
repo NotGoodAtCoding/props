@@ -1137,6 +1137,8 @@ fn edt_1d(f: &[u32], out: &mut [u32], v: &mut [usize], z: &mut [f64]) {
 struct SparseEdtBuffer {
     /// Per-brick index into `data` (`u32::MAX` if brick has no EDT storage).
     edt_slots: Vec<u32>,
+    /// Inverse map from `data` slot index to brick index in `grid`.
+    slot_to_brick: Vec<usize>,
     /// Starting index in `data` for each Z-slab `0..=bz` (for disjoint mutable Z-slab parallelization).
     z_slab_offsets: Vec<usize>,
     data: Vec<[u16; BRICK_VOXELS]>,
@@ -1185,6 +1187,7 @@ impl SparseEdtBuffer {
         }
 
         let mut edt_slots = vec![u32::MAX; total];
+        let mut slot_to_brick = Vec::new();
         let mut z_slab_offsets = Vec::with_capacity(grid.bz + 1);
         let mut count = 0u32;
         let slab_bricks = grid.bx * grid.by;
@@ -1194,6 +1197,7 @@ impl SparseEdtBuffer {
             for (offset, &need) in needs_storage[start..start + slab_bricks].iter().enumerate() {
                 if need {
                     edt_slots[start + offset] = count;
+                    slot_to_brick.push(start + offset);
                     count += 1;
                 }
             }
@@ -1202,6 +1206,7 @@ impl SparseEdtBuffer {
         let data = vec![[EDT_INF as u16; BRICK_VOXELS]; count as usize];
         Self {
             edt_slots,
+            slot_to_brick,
             z_slab_offsets,
             data,
         }
@@ -1478,36 +1483,51 @@ fn evaluate_opening(
     r_core_sq: u32,
     r_dilate_sq: u32,
     max_speck_voxels: usize,
+    skip_dilation_if_isolated: bool,
 ) -> OpeningEval {
     let total = grid.total_bricks();
-    let mut core_masks = vec![[0u64; BRICK_DIM]; solid_edt.data.len()];
-    for b_idx in 0..total {
-        let e_slot = solid_edt.edt_slots[b_idx];
-        if e_slot == u32::MAX {
-            continue;
-        }
+    let compute_core_mask = |&b_idx: &usize| -> [u64; BRICK_DIM] {
+        let e_slot = solid_edt.edt_slots[b_idx] as usize;
         let void_mask = grid.void_mask_for_brick(b_idx);
-        let d2_arr = &solid_edt.data[e_slot as usize];
+        let d2_arr = &solid_edt.data[e_slot];
         let mut c_mask = [0u64; BRICK_DIM];
         for lz in 0..BRICK_DIM {
             let vw = void_mask[lz];
             if vw == 0 {
                 continue;
             }
+            let z_off = lz * BRICK_DIM * BRICK_DIM;
             let mut cw = 0u64;
             for ly in 0..BRICK_DIM {
+                let row_off = z_off + ly * BRICK_DIM;
+                let row_bits = (vw >> (ly * BRICK_DIM)) & 0xff;
+                if row_bits == 0 {
+                    continue;
+                }
                 for lx in 0..BRICK_DIM {
-                    let bit = 1u64 << (ly * BRICK_DIM + lx);
-                    if (vw & bit) != 0 && (d2_arr[edt_voxel_idx(lx, ly, lz)] as u32) >= r_core_sq
-                    {
-                        cw |= bit;
+                    if ((row_bits >> lx) & 1) != 0 && (d2_arr[row_off + lx] as u32) >= r_core_sq {
+                        cw |= 1u64 << (ly * BRICK_DIM + lx);
                     }
                 }
             }
             c_mask[lz] = cw;
         }
-        core_masks[e_slot as usize] = c_mask;
-    }
+        c_mask
+    };
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let core_masks: Vec<[u64; BRICK_DIM]> = solid_edt
+        .slot_to_brick
+        .par_iter()
+        .map(compute_core_mask)
+        .collect();
+
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    let core_masks: Vec<[u64; BRICK_DIM]> = solid_edt
+        .slot_to_brick
+        .iter()
+        .map(compute_core_mask)
+        .collect();
 
     // Flood-fill 26-connected exterior core `C_ext` seeded from ExteriorAir bricks/voxels.
     let mut core_all_reached = vec![false; total];
@@ -1715,6 +1735,12 @@ fn evaluate_opening(
                 }
                 if comp_sz > max_speck_voxels {
                     isolated_core_voxels += comp_sz;
+                    if skip_dilation_if_isolated {
+                        return OpeningEval {
+                            flushable_void_fraction: 0.0,
+                            isolated_core_voxels,
+                        };
+                    }
                 }
             }
         }
@@ -1893,6 +1919,7 @@ pub fn validate_sdf_flushability<F: IntervalField + ?Sized, S: IntervalField + ?
             req_core_sq,
             req_dilate_sq,
             config.max_isolated_speck_voxels,
+            false,
         );
 
         let passes_req = req_eval.isolated_core_voxels <= config.max_isolated_speck_voxels
@@ -1926,6 +1953,7 @@ pub fn validate_sdf_flushability<F: IntervalField + ?Sized, S: IntervalField + ?
                     c_sq,
                     d_sq,
                     config.max_isolated_speck_voxels,
+                    true,
                 );
                 if ev.isolated_core_voxels <= config.max_isolated_speck_voxels
                     && ev.flushable_void_fraction >= config.min_flushable_void_fraction
@@ -1951,6 +1979,7 @@ pub fn validate_sdf_flushability<F: IntervalField + ?Sized, S: IntervalField + ?
                         c_sq,
                         d_sq,
                         config.max_isolated_speck_voxels,
+                        true,
                     );
                     if ev.isolated_core_voxels <= config.max_isolated_speck_voxels
                         && ev.flushable_void_fraction >= config.min_flushable_void_fraction

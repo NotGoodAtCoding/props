@@ -729,7 +729,7 @@ impl<S: ScalarField, L: ScalarField> ScalarField for HygieneSkinLiner<S, L> {
             return;
         }
 
-        let eval_with = |scratch: &mut HygieneSliceScratch| {
+        let mut eval_with = |scratch: &mut HygieneSliceScratch| {
             self.limb_sdf.eval_slice_into(points, &mut scratch.limb_ds);
             scratch.active_indices.clear();
             scratch.active_points.clear();
