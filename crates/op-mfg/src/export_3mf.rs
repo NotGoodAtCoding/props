@@ -498,6 +498,19 @@ const RELS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
   <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n\
 </Relationships>\n";
 
+fn build_3mf_archive(model_xml: &str, target: SlicerTarget, cfg_xml: &str) -> OpResult<Vec<u8>> {
+    let cfg_path = match target {
+        SlicerTarget::PrusaSlicer => "Metadata/Slic3r_PE_model.config",
+        SlicerTarget::OrcaSlicer => "Metadata/model_settings.config",
+    };
+    build_stored_zip(&[
+        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+        ("_rels/.rels", RELS_XML.as_bytes()),
+        ("3D/3dmodel.model", model_xml.as_bytes()),
+        (cfg_path, cfg_xml.as_bytes()),
+    ])
+}
+
 /// Builds slicer-targeted `.3mf` archive bytes containing device shell + modifier volume.
 pub fn export_3mf_bytes(
     shell_mesh: &TriMesh,
@@ -538,23 +551,12 @@ pub fn export_3mf_bytes(
 </model>\n"
     );
 
-    let (cfg_path, cfg_xml) = match target_enum {
-        SlicerTarget::PrusaSlicer => (
-            "Metadata/Slic3r_PE_model.config",
-            prusaslicer_config(infill_pct, wall_loops),
-        ),
-        SlicerTarget::OrcaSlicer => (
-            "Metadata/model_settings.config",
-            orcaslicer_config(infill_pct, wall_loops),
-        ),
+    let cfg_xml = match target_enum {
+        SlicerTarget::PrusaSlicer => prusaslicer_config(infill_pct, wall_loops),
+        SlicerTarget::OrcaSlicer => orcaslicer_config(infill_pct, wall_loops),
     };
 
-    build_stored_zip(&[
-        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
-        ("_rels/.rels", RELS_XML.as_bytes()),
-        ("3D/3dmodel.model", model_xml.as_bytes()),
-        (cfg_path, cfg_xml.as_bytes()),
-    ])
+    build_3mf_archive(&model_xml, target_enum, &cfg_xml)
 }
 
 /// Builds a slicer-ready `.3mf` archive for a single prosthetic part (with optional modifier mesh)
@@ -606,23 +608,12 @@ pub fn export_part_3mf_bytes(
     );
 
     let has_modifier = modifier_mesh.is_some();
-    let (cfg_path, cfg_xml) = match target {
-        SlicerTarget::PrusaSlicer => (
-            "Metadata/Slic3r_PE_model.config",
-            prusaslicer_part_config(profile, has_modifier),
-        ),
-        SlicerTarget::OrcaSlicer => (
-            "Metadata/model_settings.config",
-            orcaslicer_part_config(profile, has_modifier),
-        ),
+    let cfg_xml = match target {
+        SlicerTarget::PrusaSlicer => prusaslicer_part_config(profile, has_modifier),
+        SlicerTarget::OrcaSlicer => orcaslicer_part_config(profile, has_modifier),
     };
 
-    build_stored_zip(&[
-        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
-        ("_rels/.rels", RELS_XML.as_bytes()),
-        ("3D/3dmodel.model", model_xml.as_bytes()),
-        (cfg_path, cfg_xml.as_bytes()),
-    ])
+    build_3mf_archive(&model_xml, target, &cfg_xml)
 }
 
 /// Emits separate slicer-ready `.3mf` files for a modular TPU liner (`patient_liner_tpu.3mf`)

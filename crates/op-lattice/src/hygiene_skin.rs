@@ -8,25 +8,12 @@ use std::collections::VecDeque;
 
 use nalgebra::{Point3, Vector3};
 use op_core::{
-    eval_lipschitz_interval, validate_aabb, IntervalField, OpError, OpResult, ScalarField,
+    band_interval, point3_serde, validate_aabb, CapsuleSdf, IntervalField, OpError, OpResult,
+    ScalarField,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{smooth_max, smooth_min, AxialZSlab};
-
-mod point3_serde {
-    use nalgebra::Point3;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(p: &Point3<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-        [p.x, p.y, p.z].serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Point3<f64>, D::Error> {
-        let [x, y, z] = <[f64; 3]>::deserialize(deserializer)?;
-        Ok(Point3::new(x, y, z))
-    }
-}
 
 /// Explicit cylindrical/capsule drainage port punched through liner skins and distal cup
 /// so sweat and soap flush cleanly with zero blind trapped pockets.
@@ -145,35 +132,26 @@ impl DrainagePort {
     }
 
     #[inline]
-    fn eval_distance_to_segment(&self, p: Point3<f64>) -> f64 {
-        let ab = self.end_mm - self.start_mm;
-        let ap = p - self.start_mm;
-        let ab2 = ab.norm_squared();
-        let t = if ab2 > 0.0 {
-            (ap.dot(&ab) / ab2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let closest = self.start_mm + ab * t;
-        (p - closest).norm()
+    fn capsule_sdf(&self) -> CapsuleSdf {
+        CapsuleSdf {
+            start_mm: self.start_mm,
+            end_mm: self.end_mm,
+            radius_mm: self.radius_mm,
+        }
     }
 }
 
 impl ScalarField for DrainagePort {
     #[inline]
     fn eval(&self, p: Point3<f64>) -> f64 {
-        if !p.coords.iter().all(|v| v.is_finite()) {
-            return f64::NAN;
-        }
-        self.eval_distance_to_segment(p) - self.radius_mm
+        self.capsule_sdf().eval(p)
     }
 }
 
 impl IntervalField for DrainagePort {
     #[inline]
     fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
-        // Capsule SDF has exact Lipschitz constant K = 1.0.
-        eval_lipschitz_interval(self, min, max, 1.0)
+        self.capsule_sdf().eval_interval(min, max)
     }
 }
 
@@ -571,12 +549,7 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
             if d_hi_band > d_lo_band {
                 let d_mid = 0.5 * (d_lo_band + d_hi_band);
                 let d_half = 0.5 * (d_hi_band - d_lo_band);
-                let rb_lo = if d_lo <= d_mid && d_mid <= d_hi {
-                    -d_half
-                } else {
-                    (d_lo - d_mid).abs().min((d_hi - d_mid).abs()) - d_half
-                };
-                let rb_hi = (d_lo - d_mid).abs().max((d_hi - d_mid).abs()) - d_half;
+                let (rb_lo, rb_hi) = band_interval(d_lo, d_hi, d_mid, d_half);
                 let (ray_lo, ray_hi) = radial_flute_interval(
                     min,
                     max,
@@ -648,12 +621,7 @@ impl<S: IntervalField, L: IntervalField> IntervalField for HygieneSkinLiner<S, L
 
         let t = self.config.liner_thickness_mm;
         let half_t = 0.5 * t;
-        let s_lo = if d_lo <= half_t && half_t <= d_hi {
-            -half_t
-        } else {
-            (-d_hi).max(d_lo - t)
-        };
-        let s_hi = (-d_lo).max(d_hi - t);
+        let (s_lo, s_hi) = band_interval(d_lo, d_hi, half_t, half_t);
 
         let mut env_lo = s_lo.max(z_lo);
         let mut env_hi = s_hi.max(z_hi);

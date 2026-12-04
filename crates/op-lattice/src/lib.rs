@@ -12,17 +12,22 @@ pub mod hygiene_skin;
 pub mod mating;
 pub mod mesher;
 pub mod socket;
+pub mod stiffness;
 pub mod unit_cells;
+pub mod weights;
 
 pub use afo::{
     AfoLinerConfig, AfoLinerField, AfoRigidShellConfig, AfoRigidShellField, AfoTrimConfig,
     AfoTrimEnvelope,
 };
-pub use blend::{
-    invert_blended_stiffness_to_density, invert_target_stiffness_to_density, BlendLatticeSpec,
-    BlendedLatticeField, ConstantWeights, NormalizedWeightField, OrthotropicCellEstimate,
-    OrthotropicStiffnessLookup, SoftmaxWeightField, StiffnessTargetAxis, TabulatedStiffnessLookup,
-    TargetStiffnessDensityField, TopologyWeightField,
+pub use blend::{BlendLatticeSpec, BlendedLatticeField};
+pub use stiffness::{
+    invert_blended_stiffness_to_density, invert_target_stiffness_to_density,
+    OrthotropicCellEstimate, OrthotropicStiffnessLookup, StiffnessTargetAxis,
+    TabulatedStiffnessLookup, TargetStiffnessDensityField,
+};
+pub use weights::{
+    ConstantWeights, NormalizedWeightField, SoftmaxWeightField, TopologyWeightField,
 };
 pub use bridge::{
     classify_interval, smooth_max, smooth_min, AxialZSlab, CellClass, FidgetIntervalField,

@@ -1,31 +1,22 @@
 //! Auto-generated OpenAPI 3.1 schema and endpoint specification for the Stage 1 O&P kernel
 //! (`op-core-wasm` / `OpCoreWasm` JS bridge & compatible REST payload schemas).
 
-use std::collections::BTreeMap;
-
 use op_core::{EdgeTopology, SliceSummary, TriMesh, Vec3};
 use op_mfg::{CarverCamResult, LintReport};
 use op_rectify::{OpRecipe, RepairReport, ScanQaReport};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
-use crate::session::{MeshBoundsPayload, MeshPayload};
+pub use crate::session::{
+    BuildResponse, DiffResponse, MeshBoundsPayload, MeshPayload, RectifyResponse,
+    SessionInitResponse,
+};
 
 /// Service health check payload (`GET /api/health`, `OpCoreWasm::version`).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HealthResponse {
     pub status: String,
     pub version: String,
-}
-
-/// Session initialization payload returned by `OpCoreWasm::load_sample`, `OpCoreWasm::upload_stl`,
-/// `GET /api/sample`, and `POST /api/upload`.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct SessionInitResponse {
-    pub session_id: String,
-    pub mesh: MeshPayload,
-    pub qa: ScanQaReport,
-    pub recipe: OpRecipe,
 }
 
 /// Request payload for `POST /api/upload` (in `OpCoreWasm::upload_stl`, raw STL bytes are passed directly).
@@ -43,25 +34,12 @@ pub struct RectifyRequest {
     pub recipe: OpRecipe,
 }
 
-/// Response payload for `POST /api/rectify` and `OpCoreWasm::rectify`.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct RectifyResponse {
-    pub rectified: MeshPayload,
-}
-
 /// Request payload for `POST /api/diff` and `OpCoreWasm::diff_recipe`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DiffRequest {
     #[serde(default)]
     pub session_id: String,
     pub recipe: OpRecipe,
-}
-
-/// Response payload for `POST /api/diff` and `OpCoreWasm::diff_recipe`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DiffResponse {
-    #[schema(value_type = Object)]
-    pub diff: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Request payload for `POST /api/build` and `OpCoreWasm::build`.
@@ -72,17 +50,6 @@ pub struct BuildRequest {
     pub recipe: OpRecipe,
     /// Target slicer schema (`"orcaslicer"` or `"prusaslicer"`).
     pub target: Option<String>,
-}
-
-/// Response payload for `POST /api/build` and `OpCoreWasm::build`.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct BuildResponse {
-    pub rectified: MeshPayload,
-    pub shell: MeshPayload,
-    pub lint: LintReport,
-    #[schema(value_type = Object)]
-    pub hardware_metrics: serde_json::Map<String, serde_json::Value>,
-    pub downloads: BTreeMap<String, String>,
 }
 
 /// Structured error response emitted on invalid parameters, geometry, or recipes.

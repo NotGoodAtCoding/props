@@ -207,7 +207,11 @@ pub mod native {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::*;
+    use op_core::{read_stl_bytes, try_write_binary_stl_bytes, OpError, OpResult, TriMesh};
+    use op_rectify::OpRecipe;
+
+    use super::{build_manifest, restore_state, ProjectManifest, OPPROJ_SCHEMA_VERSION};
+    use crate::state::ClinicianState;
 
     /// Saves the complete clinician project into an `.opproj` directory via `std::fs`.
     pub fn save_opproj_dir(dir: &Path, state: &ClinicianState) -> OpResult<()> {
@@ -372,7 +376,7 @@ pub mod wasm {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
-    use super::*;
+    use op_core::{OpError, OpResult};
 
     #[derive(Debug, Clone)]
     pub struct BrowserUpload {
@@ -478,8 +482,8 @@ pub mod wasm {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::state::DeviceKind;
+    use super::{from_snapshot, native, to_snapshot, ProjectSnapshot};
+    use crate::state::{ClinicianState, DeviceKind, WizardStep};
 
     #[test]
     fn opproj_directory_round_trip_preserves_state_and_meshes() {

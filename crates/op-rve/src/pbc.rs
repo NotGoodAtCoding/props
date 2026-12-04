@@ -5,13 +5,14 @@
 //! solving all 6 modes with a single sparse Cholesky factorization of the condensed stiffness matrix.
 
 use faer::linalg::solvers::Solve;
-use faer::sparse::{CreationError, SparseColMat, Triplet};
+use faer::sparse::{SparseColMat, Triplet};
 use faer::{Col, Side};
 use nalgebra::{Matrix3, SMatrix, SVector, Vector3};
 use op_core::{OpError, OpResult};
 use op_fem_core::{
-    hex8_b_matrix, hex8_full_stiffness, hex8_gauss_points, hex8_jacobian_at, hex8_sri_stiffness,
-    hex8_strain_and_stress_sri, ElementFormulation, FemElement, IsotropicMaterial,
+    hex8_b_matrix, hex8_full_stiffness, hex8_gauss_points, hex8_spatial_gradients_at,
+    hex8_sri_stiffness, hex8_strain_and_stress_sri, map_sparse_creation_error, sym_lower_matvec,
+    ElementFormulation, FemElement, IsotropicMaterial,
 };
 use serde::{Deserialize, Serialize};
 
@@ -179,7 +180,7 @@ impl PbcDofMap {
             self.num_reduced_dofs,
             &triplets,
         )
-        .map_err(|e| map_creation_error("k_red", e))
+        .map_err(|e| map_sparse_creation_error("k_red", e))
     }
 
     /// Condenses a full-DOF force/residual vector `f_full` into `f_red = P_red^T f_full`.
@@ -430,7 +431,7 @@ fn solve_pbc_linear_internal(
     }
 
     let k_red = SparseColMat::<usize, f64>::try_new_from_triplets(n_red, n_red, &triplets)
-        .map_err(|e| map_creation_error("k_red", e))?;
+        .map_err(|e| map_sparse_creation_error("k_red", e))?;
 
     let llt = k_red.sp_cholesky(Side::Lower).map_err(|err| {
         OpError::solver_did_not_converge(
@@ -707,15 +708,7 @@ fn hex_element_strain_and_stress(
             let mut stress_sum = SVector::<f64, 6>::zeros();
             let mut vol = 0.0_f64;
             for (xi, eta, zeta) in hex8_gauss_points() {
-                let (jac, det_j, ref_grads) = hex8_jacobian_at(coords, xi, eta, zeta, elem_id)?;
-                let inv_t = jac.transpose().try_inverse().ok_or(OpError::InvertedElement {
-                    element_id: elem_id,
-                    jacobian: det_j,
-                })?;
-                let mut grads = [Vector3::zeros(); 8];
-                for a in 0..8 {
-                    grads[a] = inv_t * ref_grads[a];
-                }
+                let (det_j, grads) = hex8_spatial_gradients_at(coords, xi, eta, zeta, elem_id)?;
                 let b = hex8_b_matrix(&grads);
                 let eps = b * u_elem;
                 let sig = d * eps;
@@ -726,31 +719,6 @@ fn hex_element_strain_and_stress(
             Ok((strain_sum / vol, stress_sum / vol))
         }
     }
-}
-
-/// Symmetric matrix-vector product `y = A * x` where `A` stores only the lower triangle (`row >= col`).
-fn sym_lower_matvec(mat_lower: &SparseColMat<usize, f64>, x: &[f64]) -> Vec<f64> {
-    let n = mat_lower.nrows();
-    let mut y = vec![0.0_f64; n];
-    let sym = mat_lower.symbolic();
-    for col in 0..n {
-        let x_col = x[col];
-        let rows = sym.row_idx_of_col(col);
-        let vals = mat_lower.val_of_col(col);
-        for (row, &val) in rows.zip(vals.iter()) {
-            if row == col {
-                y[row] += val * x_col;
-            } else if row > col {
-                y[row] += val * x_col;
-                y[col] += val * x[row];
-            }
-        }
-    }
-    y
-}
-
-fn map_creation_error(name: &str, err: CreationError) -> OpError {
-    OpError::invalid_parameter(name, format!("sparse matrix construction failed: {err:?}"))
 }
 
 #[cfg(test)]

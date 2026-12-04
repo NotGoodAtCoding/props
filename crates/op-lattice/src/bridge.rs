@@ -6,19 +6,18 @@
 
 use std::fmt;
 
-use fidget::{
-    context::Tree,
-    eval::{BulkEvaluator, Function, TracingEvaluator},
-    shape::{EzShape, ShapeTape},
-    types::Interval,
-    vm::{VmFunction, VmShape},
-};
+use fidget::context::Tree;
+use fidget::eval::{BulkEvaluator, Function, TracingEvaluator};
+use fidget::shape::{EzShape, ShapeTape};
+use fidget::types::Interval;
+use fidget::vm::{VmFunction, VmShape};
 use nalgebra::Point3;
-use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField};
+use op_core::{band_interval, validate_aabb, IntervalField, OpError, OpResult, ScalarField};
 
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use fidget::jit::{JitFunction, JitShape};
 
+#[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
 type VmFloatTape = ShapeTape<<<VmFunction as Function>::FloatSliceEval as BulkEvaluator>::Tape>;
 type VmIntervalTape =
     ShapeTape<<<VmFunction as Function>::IntervalEval as TracingEvaluator>::Tape>;
@@ -97,7 +96,7 @@ fn f64_to_f32_up(v: f64) -> f32 {
 /// while keeping conservative `f32`-to-`f64` interval bounds for octree pruning.
 pub struct FidgetIntervalField {
     tree: Tree,
-    #[cfg_attr(all(feature = "native", not(target_arch = "wasm32")), allow(dead_code))]
+    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
     vm_float_tape: VmFloatTape,
     vm_interval_tape: VmIntervalTape,
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -120,6 +119,7 @@ impl FidgetIntervalField {
     /// Compiles a `fidget::context::Tree` into reusable point and interval evaluation tapes.
     pub fn new(tree: Tree) -> Self {
         let vm_shape = VmShape::from(tree.clone());
+        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
         let vm_float_tape = vm_shape.ez_float_slice_tape();
         let vm_interval_tape = vm_shape.ez_interval_tape();
 
@@ -131,6 +131,7 @@ impl FidgetIntervalField {
 
         Self {
             tree,
+            #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
             vm_float_tape,
             vm_interval_tape,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -369,13 +370,7 @@ impl<F: IntervalField> IntervalField for UniformShellRegion<F> {
     fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
         let (d_lo, d_hi) = self.inner.eval_interval(min, max);
         let half_t = 0.5 * self.thickness_mm;
-        let lo = if d_lo <= half_t && half_t <= d_hi {
-            -half_t
-        } else {
-            (-d_hi).max(d_lo - self.thickness_mm)
-        };
-        let hi = (-d_lo).max(d_hi - self.thickness_mm);
-        (lo, hi)
+        band_interval(d_lo, d_hi, half_t, half_t)
     }
 }
 
@@ -421,13 +416,7 @@ impl IntervalField for AxialZSlab {
         let z1 = min.z.max(max.z);
         let z_mid = 0.5 * (self.z_min_mm + self.z_max_mm);
         let half_h = 0.5 * (self.z_max_mm - self.z_min_mm);
-        let lo = if z0 <= z_mid && z_mid <= z1 {
-            -half_h
-        } else {
-            (self.z_min_mm - z1).max(z0 - self.z_max_mm)
-        };
-        let hi = (self.z_min_mm - z0).max(z1 - self.z_max_mm);
-        (lo, hi)
+        band_interval(z0, z1, z_mid, half_h)
     }
 }
 

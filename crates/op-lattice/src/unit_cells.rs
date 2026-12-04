@@ -6,12 +6,10 @@
 
 use std::f64::consts::PI;
 
-use fidget::{
-    context::Tree,
-    shape::EzShape,
-    types::{Grad, Interval},
-    vm::VmShape,
-};
+use fidget::context::Tree;
+use fidget::shape::EzShape;
+use fidget::types::{Grad, Interval};
+use fidget::vm::VmShape;
 use nalgebra::Point3;
 use op_core::{OpError, OpResult};
 use serde::{Deserialize, Serialize};

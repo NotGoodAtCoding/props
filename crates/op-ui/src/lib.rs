@@ -25,7 +25,9 @@ pub use state::{
 pub use viewport::{HeatmapMode, ViewportState};
 
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::prelude::wasm_bindgen;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsValue;
 
 /// Browser WASM entrypoint mounting [`OpUiApp`] onto `<canvas id="op_ui_canvas">`.
 #[cfg(target_arch = "wasm32")]

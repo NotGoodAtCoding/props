@@ -251,7 +251,6 @@ impl PeriodicVoxelMesh {
             .ok_or_else(|| OpError::InvalidGeometry("no solid voxel components found".into()))?;
         let percolates = comp_percolates[largest_cid];
 
-        let mut kept_mask = vec![false; expected];
         let mut active_voxels = Vec::with_capacity(comp_sizes[largest_cid]);
         let gnx = nx + 1;
         let gny = ny + 1;
@@ -264,7 +263,6 @@ impl PeriodicVoxelMesh {
                 for ix in 0..nx {
                     let vid = vox_idx(ix, iy, iz);
                     if comp_id[vid] == largest_cid {
-                        kept_mask[vid] = true;
                         active_voxels.push([ix, iy, iz]);
                         for oz in 0..=1 {
                             for oy in 0..=1 {

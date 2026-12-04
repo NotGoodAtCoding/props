@@ -18,20 +18,6 @@ use crate::mesher::BatchIntervalField;
 
 const MATING_CORE_BLEND_MM: f64 = 0.5;
 
-mod point3_serde {
-    use nalgebra::Point3;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(p: &Point3<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-        [p.x, p.y, p.z].serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Point3<f64>, D::Error> {
-        let [x, y, z] = <[f64; 3]>::deserialize(deserializer)?;
-        Ok(Point3::new(x, y, z))
-    }
-}
-
 /// Shared geometric configuration for liner-socket mating features (distal keyway + proximal brim).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatingFeatureConfig {
@@ -40,7 +26,7 @@ pub struct MatingFeatureConfig {
     /// Nominal TPU liner wall thickness (`mm`, e.g. `6.0 mm`).
     pub liner_thickness_mm: f64,
     /// Distal residual limb apex (`mm`); keyway lobes radiate around `[x, y]`.
-    #[serde(with = "point3_serde")]
+    #[serde(with = "op_core::point3_serde")]
     pub distal_apex: Point3<f64>,
     /// Axial offset above `distal_apex.z` where the full-depth distal keyway begins (`mm`).
     pub keyway_z_offset_mm: f64,

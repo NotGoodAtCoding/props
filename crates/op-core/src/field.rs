@@ -51,6 +51,18 @@ pub fn box_center_and_half_diag(min: Point3<f64>, max: Point3<f64>) -> (Point3<f
     (center, half_diag)
 }
 
+/// Exact bounds of `|x - mid| - half_width` over an interval `x in [lo, hi]`.
+#[inline]
+pub fn band_interval(lo: f64, hi: f64, mid: f64, half_width: f64) -> (f64, f64) {
+    let min_abs = if lo <= mid && mid <= hi {
+        0.0
+    } else {
+        (lo - mid).abs().min((hi - mid).abs())
+    };
+    let max_abs = (lo - mid).abs().max((hi - mid).abs());
+    (min_abs - half_width, max_abs - half_width)
+}
+
 /// Evaluates conservative Lipschitz interval bounds for any `ScalarField` with constant `lipschitz_k`.
 #[inline]
 pub fn eval_lipschitz_interval<F: ScalarField + ?Sized>(
@@ -304,7 +316,8 @@ impl RbfKernel {
     }
 }
 
-mod point3_serde {
+/// Serde helper serializing `nalgebra::Point3<f64>` as `[f64; 3]`.
+pub mod point3_serde {
     use nalgebra::Point3;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -315,6 +328,86 @@ mod point3_serde {
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Point3<f64>, D::Error> {
         let [x, y, z] = <[f64; 3]>::deserialize(deserializer)?;
         Ok(Point3::new(x, y, z))
+    }
+}
+
+/// Exact 1-Lipschitz spherical capsule SDF (`distance_to_segment(p, start_mm, end_mm) - radius_mm`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CapsuleSdf {
+    /// Capsule segment start point (`mm`).
+    #[serde(with = "point3_serde")]
+    pub start_mm: Point3<f64>,
+    /// Capsule segment end point (`mm`).
+    #[serde(with = "point3_serde")]
+    pub end_mm: Point3<f64>,
+    /// Capsule radius (`mm`, must be finite and `> 0`).
+    pub radius_mm: f64,
+}
+
+impl CapsuleSdf {
+    /// Validates and constructs a [`CapsuleSdf`].
+    pub fn new(start_mm: Point3<f64>, end_mm: Point3<f64>, radius_mm: f64) -> OpResult<Self> {
+        let cap = Self {
+            start_mm,
+            end_mm,
+            radius_mm,
+        };
+        cap.validate()?;
+        Ok(cap)
+    }
+
+    /// Validates endpoints and positive radius.
+    pub fn validate(&self) -> OpResult<()> {
+        if !self.start_mm.coords.iter().all(|v| v.is_finite())
+            || !self.end_mm.coords.iter().all(|v| v.is_finite())
+        {
+            return Err(OpError::invalid_parameter(
+                "capsule_endpoints",
+                "capsule endpoints must be finite",
+            ));
+        }
+        if !self.radius_mm.is_finite() || self.radius_mm <= 0.0 {
+            return Err(OpError::invalid_parameter(
+                "radius_mm",
+                format!("capsule radius_mm must be finite and > 0, got {}", self.radius_mm),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes unsigned Euclidean distance (`mm`) from `p` to the core line segment.
+    #[inline]
+    pub fn distance_to_segment(&self, p: Point3<f64>) -> f64 {
+        let ab = self.end_mm - self.start_mm;
+        let ap = p - self.start_mm;
+        let ab2 = ab.norm_squared();
+        let t = if ab2 > 0.0 {
+            (ap.dot(&ab) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = self.start_mm + ab * t;
+        (p - closest).norm()
+    }
+}
+
+impl ScalarField for CapsuleSdf {
+    #[inline]
+    fn eval(&self, p: Point3<f64>) -> f64 {
+        if !p.coords.iter().all(|v| v.is_finite()) {
+            return f64::NAN;
+        }
+        self.distance_to_segment(p) - self.radius_mm
+    }
+}
+
+impl IntervalField for CapsuleSdf {
+    #[inline]
+    fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
+        if validate_aabb(min, max).is_err() {
+            return (f64::NAN, f64::NAN);
+        }
+        eval_lipschitz_interval(self, min, max, 1.0)
     }
 }
 
@@ -333,29 +426,36 @@ pub struct LandmarkRbfTerm {
 impl LandmarkRbfTerm {
     /// Creates and validates an anatomical landmark RBF term.
     pub fn new(center: Point3<f64>, radius_mm: f64, amplitude: f64) -> OpResult<Self> {
-        if !center.coords.iter().all(|v| v.is_finite()) {
+        let term = Self {
+            center,
+            radius_mm,
+            amplitude,
+        };
+        term.validate()?;
+        Ok(term)
+    }
+
+    /// Validates center finiteness, positive finite radius, and finite amplitude.
+    pub fn validate(&self) -> OpResult<()> {
+        if !self.center.coords.iter().all(|v| v.is_finite()) {
             return Err(OpError::invalid_parameter(
                 "center",
                 "landmark center coordinates must be finite",
             ));
         }
-        if !radius_mm.is_finite() || radius_mm <= 0.0 {
+        if !self.radius_mm.is_finite() || self.radius_mm <= 0.0 {
             return Err(OpError::invalid_parameter(
                 "radius_mm",
                 "landmark radius_mm must be finite and > 0",
             ));
         }
-        if !amplitude.is_finite() {
+        if !self.amplitude.is_finite() {
             return Err(OpError::invalid_parameter(
                 "amplitude",
                 "landmark amplitude must be finite",
             ));
         }
-        Ok(Self {
-            center,
-            radius_mm,
-            amplitude,
-        })
+        Ok(())
     }
 }
 
@@ -396,16 +496,12 @@ impl LandmarkRbfField {
             ));
         }
         for (i, lm) in self.landmarks.iter().enumerate() {
-            if !lm.center.coords.iter().all(|v| v.is_finite())
-                || !lm.radius_mm.is_finite()
-                || lm.radius_mm <= 0.0
-                || !lm.amplitude.is_finite()
-            {
-                return Err(OpError::invalid_parameter(
+            lm.validate().map_err(|err| {
+                OpError::invalid_parameter(
                     "landmarks",
-                    format!("invalid landmark RBF term at index {i}"),
-                ));
-            }
+                    format!("invalid landmark RBF term at index {i}: {err}"),
+                )
+            })?;
         }
         Ok(())
     }

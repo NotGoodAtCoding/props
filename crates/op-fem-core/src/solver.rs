@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::ldlt::factor::LdltRegularization;
 use faer::linalg::solvers::Solve;
-use faer::reborrow::*;
+use faer::reborrow::Reborrow;
+use faer::sparse::linalg::cholesky::supernodal::SupernodalLdltRef;
 use faer::sparse::linalg::cholesky::{
-    factorize_symbolic_cholesky, supernodal::SupernodalLdltRef, LdltRef, SymbolicCholesky,
-    SymbolicCholeskyRaw,
+    factorize_symbolic_cholesky, LdltRef, SymbolicCholesky, SymbolicCholeskyRaw,
 };
 use faer::sparse::{CreationError, SparseColMat, Triplet};
 use faer::{Col, Conj, Par, Side};
@@ -224,7 +224,7 @@ pub fn condense_dirichlet_system(
     }
 
     let k_ff = SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &ff_triplets)
-        .map_err(|e| map_creation_error("k_ff", e))?;
+        .map_err(|e| map_sparse_creation_error("k_ff", e))?;
 
     Ok(CondensedSystem {
         total_dofs,
@@ -500,9 +500,7 @@ fn extract_ldlt_pivots_into(
 ) {
     let n = symbolic.nrows();
     pivots.clear();
-    if pivots.capacity() < n {
-        pivots.reserve(n - pivots.capacity());
-    }
+    pivots.reserve(n);
     match symbolic.raw() {
         SymbolicCholeskyRaw::Simplicial(sim) => {
             let col_ptr = sim.col_ptr();
@@ -584,6 +582,28 @@ pub fn solve_linear_system_with_bcs(
     })
 }
 
-pub(crate) fn map_creation_error(name: &str, err: CreationError) -> OpError {
+/// Maps a `faer` sparse matrix construction error to a structured [`OpError`].
+pub fn map_sparse_creation_error(name: &str, err: CreationError) -> OpError {
     OpError::invalid_parameter(name, format!("sparse matrix construction failed: {err:?}"))
+}
+
+/// Computes `y = A x` where `mat` stores only the lower triangle (`Side::Lower`) of a symmetric matrix.
+pub fn sym_lower_matvec(mat: &SparseColMat<usize, f64>, x: &[f64]) -> Vec<f64> {
+    let n = mat.nrows();
+    let mut y = vec![0.0_f64; n];
+    let sym = mat.symbolic();
+    let vals = mat.val();
+    for (j, &xj) in x.iter().enumerate() {
+        let rows = sym.row_idx_of_col_raw(j);
+        let col_vals = &vals[sym.col_range(j)];
+        for (&i, &a_ij) in rows.iter().zip(col_vals.iter()) {
+            if i == j {
+                y[i] += a_ij * xj;
+            } else if i > j {
+                y[i] += a_ij * xj;
+                y[j] += a_ij * x[i];
+            }
+        }
+    }
+    y
 }

@@ -19,8 +19,8 @@ use crate::state::{DeviceKind, LatticeJobInput, LinerSkinOption};
 type BlendedField = BlendedLatticeField<Arc<dyn TopologyWeightField>, Arc<dyn IntervalField>>;
 
 enum LinerJobField {
-    Prosthetic(MatedLinerField<Arc<SdfGrid>, BlendedField>),
-    Afo(AfoLinerField<Arc<SdfGrid>, BlendedField>),
+    Prosthetic(Box<MatedLinerField<Arc<SdfGrid>, BlendedField>>),
+    Afo(Box<AfoLinerField<Arc<SdfGrid>, BlendedField>>),
 }
 
 impl ScalarField for LinerJobField {
@@ -53,7 +53,7 @@ impl op_lattice::BatchIntervalField for LinerJobField {
 }
 
 enum SocketJobField {
-    Prosthetic(RigidSocketField<Arc<SdfGrid>>),
+    Prosthetic(Box<RigidSocketField<Arc<SdfGrid>>>),
     Afo(AfoRigidShellField<Arc<SdfGrid>>),
 }
 
@@ -209,7 +209,7 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
                 skin_fillet_mm,
                 trim_cfg,
             )?
-            .with_internal_flush_flutes(12.0, 1.0)?,
+            .with_internal_flush_flutes(8.0, 1.2)?,
             LinerSkinOption::WashableOpenCell => {
                 let center_x = 0.5 * (bmin.x + bmax.x);
                 let pitch = 10.0;
@@ -228,8 +228,11 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
                 .with_outer_sagittal_wash_channels(center_x, half_span, pitch, half_w)?
             }
         };
-        let liner_field =
-            LinerJobField::Afo(AfoLinerField::new(Arc::clone(&limb_grid), afo_lattice, afo_cfg)?);
+        let liner_field = LinerJobField::Afo(Box::new(AfoLinerField::new(
+            Arc::clone(&limb_grid),
+            afo_lattice,
+            afo_cfg,
+        )?));
 
         let socket_field = if input.include_rigid_socket {
             let shell_cfg = AfoRigidShellConfig::new(
@@ -347,7 +350,10 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         distal_apex,
         input.z_max_mm,
     )?;
-    let liner_field = LinerJobField::Prosthetic(MatedLinerField::new(hygiene_liner, mating_cfg.clone())?);
+    let liner_field = LinerJobField::Prosthetic(Box::new(MatedLinerField::new(
+        hygiene_liner,
+        mating_cfg.clone(),
+    )?));
 
     let socket_field = if input.include_rigid_socket {
         let socket_cfg = RigidSocketConfig::new(mating_cfg, input.z_max_mm)?
@@ -367,7 +373,10 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             (bmax.y + socket_pad).max(distal_apex.y + socket_cfg.pyramid_mount.boss_radius_mm + 4.0),
             input.z_max_mm + 2.0,
         );
-        let field = SocketJobField::Prosthetic(RigidSocketField::new(Arc::clone(&limb_grid), socket_cfg)?);
+        let field = SocketJobField::Prosthetic(Box::new(RigidSocketField::new(
+            Arc::clone(&limb_grid),
+            socket_cfg,
+        )?));
         Some((field, sock_min, sock_max))
     } else {
         None
@@ -556,9 +565,10 @@ mod native_worker {
         mpsc, Arc, Mutex,
     };
 
-    use op_lattice::mesh_field;
+    use op_core::{OpError, OpResult};
+    use op_lattice::{mesh_field, MesherConfig};
 
-    use super::*;
+    use super::{prepare_fields, Instant, JobPoll, JobProgress, LatticeJobInput, LatticeJobOutput};
 
     pub struct NativeWorkerHandle {
         progress: Arc<Mutex<JobProgress>>,

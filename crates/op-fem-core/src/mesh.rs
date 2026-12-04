@@ -195,6 +195,32 @@ impl FemMesh {
         Ok(vol)
     }
 
+    /// Returns the 4 reference node coordinates of a `Tet4` element.
+    #[inline]
+    pub fn tet4_coords(&self, nodes: &[usize; 4]) -> [Point3<f64>; 4] {
+        [
+            self.nodes[nodes[0]],
+            self.nodes[nodes[1]],
+            self.nodes[nodes[2]],
+            self.nodes[nodes[3]],
+        ]
+    }
+
+    /// Returns the 8 reference node coordinates of a `Hex8` element.
+    #[inline]
+    pub fn hex8_coords(&self, nodes: &[usize; 8]) -> [Point3<f64>; 8] {
+        [
+            self.nodes[nodes[0]],
+            self.nodes[nodes[1]],
+            self.nodes[nodes[2]],
+            self.nodes[nodes[3]],
+            self.nodes[nodes[4]],
+            self.nodes[nodes[5]],
+            self.nodes[nodes[6]],
+            self.nodes[nodes[7]],
+        ]
+    }
+
     /// Computes the axis-aligned bounding box `(min, max)` of all nodes.
     pub fn aabb(&self) -> OpResult<(Point3<f64>, Point3<f64>)> {
         if self.nodes.is_empty() {
@@ -290,6 +316,11 @@ impl FemMesh {
     /// Generates a unit cube `[0, 1]^3` conformal 6-tet-per-cell mesh with `(nx, ny, nz)` subdivisions.
     pub fn unit_cube_tet6(nx: usize, ny: usize, nz: usize) -> OpResult<Self> {
         Self::box_tet6(Point3::origin(), Point3::new(1.0, 1.0, 1.0), nx, ny, nz)
+    }
+
+    /// Extracts the 3D displacement vector (`mm`) at `node` from a flat `[ux_0, uy_0, uz_0, ...]` slice.
+    pub fn node_displacement(&self, displacements: &[f64], node: usize) -> OpResult<Vector3<f64>> {
+        node_displacement(displacements, node)
     }
 
     /// Deterministically perturbs strictly interior nodes within `[-amplitude, amplitude]` on each axis.
@@ -453,4 +484,24 @@ fn hex8_volume(coords: &[Point3<f64>; 8], element_id: usize) -> OpResult<f64> {
         vol += det_j;
     }
     Ok(vol)
+}
+
+/// Extracts the 3D displacement vector (`mm`) at `node` from a flat `[ux_0, uy_0, uz_0, ...]` slice.
+#[inline]
+pub fn node_displacement(displacements: &[f64], node: usize) -> OpResult<Vector3<f64>> {
+    let base = 3 * node;
+    if base + 2 >= displacements.len() {
+        return Err(OpError::invalid_parameter(
+            "node",
+            format!(
+                "node index {node} out of bounds for displacement length {}",
+                displacements.len()
+            ),
+        ));
+    }
+    Ok(Vector3::new(
+        displacements[base],
+        displacements[base + 1],
+        displacements[base + 2],
+    ))
 }

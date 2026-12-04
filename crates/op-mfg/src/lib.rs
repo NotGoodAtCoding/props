@@ -9,6 +9,7 @@
 //! - [`linter`]: Pre-print safety linter and pure-Rust PDF-1.4 / Markdown / JSON fabrication dossier.
 //! - [`carver_cam`]: 4-axis rotary CNC foam-carver G-code generator and stock-removal verifier.
 
+pub(crate) mod bvh;
 pub mod carver_cam;
 pub mod dfm;
 pub mod export_3mf;
@@ -18,7 +19,7 @@ pub use carver_cam::{
     generate_4axis_gcode_and_simulate, try_generate_4axis_gcode_and_simulate, CarverCamResult,
 };
 pub use dfm::{
-    validate_fff_part, DfmReport, FffDfmConfig, PartRole,
+    fit_drainage_voxel_mm, validate_fff_part, DfmReport, FffDfmConfig, PartRole,
 };
 pub use export_3mf::{
     export_3mf_bytes, export_dual_part_3mf, export_part_3mf_bytes, DualPart3mfBundle,

@@ -30,7 +30,6 @@ pub struct OpUiApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub last_fea_progress: Option<JobProgress>,
     pub last_job_summary: Option<String>,
-    pub native_opproj_dir: String,
     #[cfg(target_arch = "wasm32")]
     wasm_upload_inbox: Rc<RefCell<Option<op_core::OpResult<BrowserUpload>>>>,
 }
@@ -67,7 +66,6 @@ impl OpUiApp {
             #[cfg(not(target_arch = "wasm32"))]
             last_fea_progress: None,
             last_job_summary: None,
-            native_opproj_dir: "patient_project.opproj".to_string(),
             #[cfg(target_arch = "wasm32")]
             wasm_upload_inbox: Rc::new(RefCell::new(None)),
         }
@@ -216,10 +214,12 @@ impl OpUiApp {
                 match res {
                     Ok(upload) => match upload.kind {
                         UploadKind::Stl => {
-                            if let Err(err) =
-                                self.state.load_stl_bytes(&upload.filename, &upload.bytes)
-                            {
-                                self.set_error(err);
+                            match self.state.load_stl_bytes(&upload.filename, &upload.bytes) {
+                                Ok(()) => {
+                                    self.reset_active_jobs();
+                                    self.last_job_summary = None;
+                                }
+                                Err(err) => self.set_error(err),
                             }
                         }
                         UploadKind::ProjectJson => {
@@ -256,8 +256,14 @@ impl OpUiApp {
                 }
                 Err(err) => self.set_error(err),
             }
-        } else if let Err(err) = self.state.load_stl_bytes(filename, bytes) {
-            self.set_error(err);
+        } else {
+            match self.state.load_stl_bytes(filename, bytes) {
+                Ok(()) => {
+                    self.reset_active_jobs();
+                    self.last_job_summary = None;
+                }
+                Err(err) => self.set_error(err),
+            }
         }
     }
 
@@ -285,7 +291,6 @@ impl OpUiApp {
                     {
                         if ui.button("Open .opproj").clicked() {
                             if let Some(dir) = project_io::native::pick_open_opproj_dir() {
-                                self.native_opproj_dir = dir.display().to_string();
                                 match project_io::native::load_opproj_dir(&dir) {
                                     Ok(loaded) => {
                                         self.state = loaded;
@@ -301,7 +306,6 @@ impl OpUiApp {
                             {
                                 match project_io::native::save_opproj_dir(&target, &self.state) {
                                     Ok(()) => {
-                                        self.native_opproj_dir = target.display().to_string();
                                         self.state.status_message =
                                             format!("Saved project to {}", target.display());
                                         self.state.last_error = None;
@@ -449,8 +453,12 @@ impl OpUiApp {
         ui.horizontal_wrapped(|ui| {
             for dev in DeviceKind::all() {
                 if ui.button(dev.label()).clicked() {
-                    if let Err(err) = self.state.load_sample(dev) {
-                        self.set_error(err);
+                    match self.state.load_sample(dev) {
+                        Ok(()) => {
+                            self.reset_active_jobs();
+                            self.last_job_summary = None;
+                        }
+                        Err(err) => self.set_error(err),
                     }
                 }
             }
@@ -468,8 +476,12 @@ impl OpUiApp {
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("scan.stl");
-                            if let Err(err) = self.state.load_stl_bytes(name, &bytes) {
-                                self.set_error(err);
+                            match self.state.load_stl_bytes(name, &bytes) {
+                                Ok(()) => {
+                                    self.reset_active_jobs();
+                                    self.last_job_summary = None;
+                                }
+                                Err(err) => self.set_error(err),
                             }
                         }
                         Err(err) => self.set_error(err),
@@ -627,51 +639,64 @@ impl OpUiApp {
 
     fn draw_step_lattice(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Clinical Liner Controls").strong());
-        ui.add(
-            egui::Slider::new(&mut self.state.params.bony_relief_softness, 0.0..=1.0)
-                .text("Bony Relief Softness")
-                .step_by(0.05),
-        );
-        ui.add(
-            egui::Slider::new(
-                &mut self.state.params.volume_swing_accommodation,
-                0.0..=1.0,
+        let mut lattice_changed = false;
+        lattice_changed |= ui
+            .add(
+                egui::Slider::new(&mut self.state.params.bony_relief_softness, 0.0..=1.0)
+                    .text("Bony Relief Softness")
+                    .step_by(0.05),
             )
-            .text("Volume-Swing Accommodation")
-            .step_by(0.05),
-        );
+            .changed();
+        lattice_changed |= ui
+            .add(
+                egui::Slider::new(
+                    &mut self.state.params.volume_swing_accommodation,
+                    0.0..=1.0,
+                )
+                .text("Volume-Swing Accommodation")
+                .step_by(0.05),
+            )
+            .changed();
 
         ui.add_space(4.0);
         ui.label("Hygiene Skin Mode:");
         ui.horizontal(|ui| {
-            ui.radio_value(
-                &mut self.state.params.liner_skin_mode,
-                LinerSkinOption::WashableOpenCell,
-                LinerSkinOption::WashableOpenCell.label(),
-            );
-            ui.radio_value(
-                &mut self.state.params.liner_skin_mode,
-                LinerSkinOption::SoftSkin,
-                LinerSkinOption::SoftSkin.label(),
-            );
+            lattice_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_skin_mode,
+                    LinerSkinOption::WashableOpenCell,
+                    LinerSkinOption::WashableOpenCell.label(),
+                )
+                .changed();
+            lattice_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_skin_mode,
+                    LinerSkinOption::SoftSkin,
+                    LinerSkinOption::SoftSkin.label(),
+                )
+                .changed();
         });
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Nozzle Size:");
             for preset in [0.4, 0.6, 0.8] {
-                ui.selectable_value(
-                    &mut self.state.params.nozzle_mm,
-                    preset,
-                    format!("{preset:.1} mm"),
-                );
+                lattice_changed |= ui
+                    .selectable_value(
+                        &mut self.state.params.nozzle_mm,
+                        preset,
+                        format!("{preset:.1} mm"),
+                    )
+                    .changed();
             }
         });
-        ui.add(
-            egui::Slider::new(&mut self.state.params.nozzle_mm, 0.25..=1.2)
-                .text("Custom Nozzle (mm)")
-                .step_by(0.05),
-        );
+        lattice_changed |= ui
+            .add(
+                egui::Slider::new(&mut self.state.params.nozzle_mm, 0.25..=1.2)
+                    .text("Custom Nozzle (mm)")
+                    .step_by(0.05),
+            )
+            .changed();
 
         let is_afo = self.state.params.device_kind == DeviceKind::Afo;
         let socket_label = if is_afo {
@@ -686,13 +711,17 @@ impl OpUiApp {
         };
 
         ui.add_space(4.0);
-        ui.checkbox(&mut self.state.params.include_rigid_socket, socket_label);
+        lattice_changed |= ui
+            .checkbox(&mut self.state.params.include_rigid_socket, socket_label)
+            .changed();
         if self.state.params.include_rigid_socket {
-            ui.add(
-                egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
-                    .text(wall_label)
-                    .step_by(0.25),
-            );
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
+                        .text(wall_label)
+                        .step_by(0.25),
+                )
+                .changed();
         }
 
         ui.add_space(6.0);
@@ -700,50 +729,69 @@ impl OpUiApp {
             .default_open(false)
             .show(ui, |ui| {
                 let adv = &mut self.state.params.advanced;
-                ui.add(
-                    egui::Slider::new(&mut adv.native_voxel_mm, 0.35..=2.5)
-                        .text("Native Mesher Voxel (mm)")
-                        .step_by(0.05),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.wasm_preview_voxel_mm, 1.2..=3.5)
-                        .text("WASM Preview Voxel (mm)")
-                        .step_by(0.1),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.sdf_grid_pitch_mm, 1.0..=4.0)
-                        .text("SdfGrid Mipmap Pitch (mm)")
-                        .step_by(0.25),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.gyroid_cell_mm, 12.0..=36.0)
-                        .text("Gyroid Cell Size (mm)")
-                        .step_by(1.0),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.diamond_cell_mm, 8.0..=24.0)
-                        .text("Offset Diamond Cell (mm)")
-                        .step_by(1.0),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.auxetic_cell_mm, 8.0..=20.0)
-                        .text("Auxetic Cell Size (mm)")
-                        .step_by(1.0),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.frame_budget_ms, 1.0..=8.0)
-                        .text("WASM Frame Budget (ms <= 8)")
-                        .step_by(0.5),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.wasm_cells_per_slice, 1..=32)
-                        .text("Cells / Time Slice"),
-                );
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.native_voxel_mm, 0.35..=2.5)
+                            .text("Native Mesher Voxel (mm)")
+                            .step_by(0.05),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.wasm_preview_voxel_mm, 1.2..=3.5)
+                            .text("WASM Preview Voxel (mm)")
+                            .step_by(0.1),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.sdf_grid_pitch_mm, 1.0..=4.0)
+                            .text("SdfGrid Mipmap Pitch (mm)")
+                            .step_by(0.25),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.gyroid_cell_mm, 12.0..=36.0)
+                            .text("Gyroid Cell Size (mm)")
+                            .step_by(1.0),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.diamond_cell_mm, 8.0..=24.0)
+                            .text("Offset Diamond Cell (mm)")
+                            .step_by(1.0),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.auxetic_cell_mm, 8.0..=20.0)
+                            .text("Auxetic Cell Size (mm)")
+                            .step_by(1.0),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.frame_budget_ms, 1.0..=8.0)
+                            .text("WASM Frame Budget (ms <= 8)")
+                            .step_by(0.5),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.wasm_cells_per_slice, 1..=32)
+                            .text("Cells / Time Slice"),
+                    )
+                    .changed();
                 ui.horizontal(|ui| {
                     ui.label("Deterministic Seed:");
-                    ui.add(egui::DragValue::new(&mut adv.seed).speed(1));
+                    lattice_changed |= ui.add(egui::DragValue::new(&mut adv.seed).speed(1)).changed();
                 });
             });
+        if lattice_changed {
+            self.state.invalidate_lattice();
+        }
 
         ui.add_space(8.0);
         ui.separator();
@@ -897,45 +945,61 @@ impl OpUiApp {
 
     fn draw_step_export(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Slicer & Filament Profiles").strong());
+        let mut export_changed = false;
         ui.horizontal(|ui| {
             ui.label("Slicer:");
-            ui.radio_value(
-                &mut self.state.params.slicer_target,
-                SlicerTarget::OrcaSlicer,
-                "OrcaSlicer",
-            );
-            ui.radio_value(
-                &mut self.state.params.slicer_target,
-                SlicerTarget::PrusaSlicer,
-                "PrusaSlicer",
-            );
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.slicer_target,
+                    SlicerTarget::OrcaSlicer,
+                    "OrcaSlicer",
+                )
+                .changed();
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.slicer_target,
+                    SlicerTarget::PrusaSlicer,
+                    "PrusaSlicer",
+                )
+                .changed();
         });
         ui.horizontal(|ui| {
             ui.label("Liner:");
-            ui.radio_value(
-                &mut self.state.params.liner_material,
-                LinerMaterialProfile::Tpu85A,
-                "TPU 85A",
-            );
-            ui.radio_value(
-                &mut self.state.params.liner_material,
-                LinerMaterialProfile::Tpu95A,
-                "TPU 95A",
-            );
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_material,
+                    LinerMaterialProfile::Tpu85A,
+                    "TPU 85A",
+                )
+                .changed();
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_material,
+                    LinerMaterialProfile::Tpu95A,
+                    "TPU 95A",
+                )
+                .changed();
         });
         ui.horizontal(|ui| {
             ui.label("Socket:");
-            ui.radio_value(
-                &mut self.state.params.socket_material,
-                SocketMaterialProfile::Petg,
-                "PETG",
-            );
-            ui.radio_value(
-                &mut self.state.params.socket_material,
-                SocketMaterialProfile::PaCf,
-                "PA-CF",
-            );
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.socket_material,
+                    SocketMaterialProfile::Petg,
+                    "PETG",
+                )
+                .changed();
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.socket_material,
+                    SocketMaterialProfile::PaCf,
+                    "PA-CF",
+                )
+                .changed();
         });
+        if export_changed {
+            self.state.invalidate_export();
+        }
 
         ui.add_space(6.0);
         if ui.button("Run FFF DFM & Prepare Export").clicked() {

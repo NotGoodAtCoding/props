@@ -6,10 +6,10 @@ license.workspace = true
 description = "Lean solid-mechanics FEM (F-bar P1 tetrahedra and Q1 SRI hexahedra) built on faer and nalgebra."
 
 [dependencies]
-faer = "0.24"
+faer.workspace = true
 nalgebra.workspace = true
 op-core = { path = "../op-core" }
 serde.workspace = true
 
 [dev-dependencies]
-approx = "0.5"
+approx.workspace = true

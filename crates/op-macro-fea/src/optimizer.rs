@@ -13,17 +13,17 @@ use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField};
 use op_fem_core::NeoHookeanMaterial;
 use op_lattice::{
     invert_blended_stiffness_to_density, invert_target_stiffness_to_density, BlendLatticeSpec,
-    BlendedLatticeField, OrthotropicCellEstimate, OrthotropicStiffnessLookup, StiffnessTargetAxis,
-    TopologyKind, TopologyWeightField, UnitCellSpec,
+    BlendedLatticeField, OrthotropicStiffnessLookup, StiffnessTargetAxis, TopologyKind,
+    TopologyWeightField, UnitCellSpec,
 };
-use op_rve::{query_tpu_rve, RveTopology, RveTpuTable, TpuFilament};
+use op_rve::{query_tpu_rve, RveFilamentLookup, RveTopology, TpuFilament};
 use serde::{Deserialize, Serialize};
 
 use crate::extruded_mesh::ExtrudedLinerMesh;
 use crate::load_cases::{
-    solve_clinical_load_cases, solve_stance_load_case, solve_uniform_clinical_load_cases,
-    solve_volume_swing_load_case, ClinicalLoadCaseKind, ClinicalLoadCasesConfig,
-    ClinicalLoadCasesResult, NodalSurfaceScalarField, SingleLoadCaseResult,
+    solve_stance_load_case, solve_uniform_clinical_load_cases, solve_volume_swing_load_case,
+    ClinicalLoadCaseKind, ClinicalLoadCasesConfig, ClinicalLoadCasesResult, NodalSurfaceScalarField,
+    SingleLoadCaseResult,
 };
 use crate::winkler_limb::WinklerFoundation;
 
@@ -181,63 +181,6 @@ impl OptimizerConfig {
         }
         self.blend_spec.validate()?;
         Ok(())
-    }
-}
-
-/// Filament- and density-bounded adapter around [`RveTpuTable::embedded()`] implementing
-/// [`op_lattice::OrthotropicStiffnessLookup`].
-#[derive(Debug, Clone, Copy)]
-struct BoundedRveLookup {
-    table: &'static RveTpuTable,
-    filament: TpuFilament,
-    rho_min: f64,
-    rho_max: f64,
-}
-
-impl BoundedRveLookup {
-    fn new(filament: TpuFilament, rho_min: f64, rho_max: f64) -> OpResult<Self> {
-        let table = RveTpuTable::embedded()?;
-        for topo in RveTopology::all() {
-            let (t_lo, t_hi) = table.density_bounds(topo, filament)?;
-            if rho_min < t_lo - 1e-12 || rho_max > t_hi + 1e-12 {
-                return Err(OpError::invalid_parameter(
-                    "relative_density",
-                    format!(
-                        "requested density bounds [{rho_min}, {rho_max}] exceed RVE table bounds [{t_lo}, {t_hi}] for ({filament:?}, {topo:?})"
-                    ),
-                ));
-            }
-        }
-        Ok(Self {
-            table,
-            filament,
-            rho_min,
-            rho_max,
-        })
-    }
-}
-
-impl OrthotropicStiffnessLookup for BoundedRveLookup {
-    #[inline]
-    fn lookup_orthotropic(
-        &self,
-        topology: TopologyKind,
-        relative_density: f64,
-    ) -> OpResult<OrthotropicCellEstimate> {
-        let props = self
-            .table
-            .query_lattice(topology, relative_density, self.filament)?;
-        Ok(OrthotropicCellEstimate {
-            e_axial_mpa: props.e_axial,
-            e_radial_mpa: props.e_radial,
-            nu_axial_radial: props.nu_axial_radial,
-            buckling_onset_strain: props.buckling_onset_strain,
-        })
-    }
-
-    #[inline]
-    fn density_bounds(&self, _topology: TopologyKind) -> (f64, f64) {
-        (self.rho_min, self.rho_max)
     }
 }
 
@@ -438,7 +381,7 @@ impl TopologyWeightField for OptimizedTopologyWeights {
 pub struct OptimizedDensityField {
     signals: NormalizedFeaSignals,
     weights: OptimizedTopologyWeights,
-    lookup: BoundedRveLookup,
+    lookup: RveFilamentLookup<'static>,
     stiffness_axis: StiffnessTargetAxis,
     bony_relief_softness: f64,
     volume_swing_accommodation: f64,
@@ -454,11 +397,8 @@ impl OptimizedDensityField {
         weights: OptimizedTopologyWeights,
         cfg: &OptimizerConfig,
     ) -> OpResult<Self> {
-        let lookup = BoundedRveLookup::new(
-            cfg.filament,
-            cfg.min_relative_density,
-            cfg.max_relative_density,
-        )?;
+        let lookup = RveFilamentLookup::embedded(cfg.filament)?
+            .with_density_bounds(cfg.min_relative_density, cfg.max_relative_density)?;
         let mut e_min_per_topo = [0.0; 3];
         let mut e_max_per_topo = [0.0; 3];
         for (i, topo) in TopologyKind::all().iter().enumerate() {
@@ -493,10 +433,14 @@ impl OptimizedDensityField {
         ((1.0 - relief) * (1.0 - swing)).clamp(0.0, 1.0)
     }
 
-    /// Evaluates the inverted target relative density `rho(x)` and target modulus (`MPa`) at `p`.
-    pub fn eval_density_and_target_modulus(&self, p: Point3<f64>) -> OpResult<(f64, f64)> {
+    /// Evaluates the inverted target relative density `rho(x)` and target modulus (`MPa`) at `p`
+    /// using precomputed topology blend weights `w`.
+    pub fn eval_density_and_target_modulus_with_weights(
+        &self,
+        p: Point3<f64>,
+        w: [f64; 3],
+    ) -> OpResult<(f64, f64)> {
         let (pn, vn) = self.signals.eval_norm(p)?;
-        let w = self.weights.try_eval_weights(p)?;
         let alpha = self.stiffness_demand_alpha(pn, vn);
         let e_min: f64 = (0..3).map(|i| w[i] * self.e_min_per_topo[i]).sum();
         let e_max: f64 = (0..3).map(|i| w[i] * self.e_max_per_topo[i]).sum();
@@ -508,6 +452,18 @@ impl OptimizedDensityField {
             self.stiffness_axis,
         )?;
         Ok((rho, e_target))
+    }
+
+    /// Evaluates the inverted target relative density `rho(x)` and target modulus (`MPa`) at `p`.
+    pub fn eval_density_and_target_modulus(&self, p: Point3<f64>) -> OpResult<(f64, f64)> {
+        let w = self.weights.try_eval_weights(p)?;
+        self.eval_density_and_target_modulus_with_weights(p, w)
+    }
+
+    /// Evaluates the inverted target relative density `rho(x)` at `p` (`mm`) using precomputed
+    /// topology blend weights `w`.
+    pub fn try_eval_with_weights(&self, p: Point3<f64>, w: [f64; 3]) -> OpResult<f64> {
+        Ok(self.eval_density_and_target_modulus_with_weights(p, w)?.0)
     }
 
     /// Evaluates the inverted target relative density `rho(x)` at `p` (`mm`).
@@ -547,8 +503,9 @@ impl IntervalField for OptimizedDensityField {
         // Since each curve E_i(rho) is strictly increasing, the blended inverse rho*(w, alpha)
         // always lies inside [min_{i: w_hi_i > 0} rho_i(alpha_lo), max_{i: w_hi_i > 0} rho_i(alpha_hi)].
         let topos = TopologyKind::all();
-        let mut rho_lo = self.lookup.rho_max;
-        let mut rho_hi = self.lookup.rho_min;
+        let (bound_min, bound_max) = self.lookup.density_bounds(TopologyKind::Gyroid);
+        let mut rho_lo = bound_max;
+        let mut rho_hi = bound_min;
         let mut any_active = false;
 
         for (i, &topo) in topos.iter().enumerate() {
@@ -585,8 +542,8 @@ impl IntervalField for OptimizedDensityField {
 
         let eps = 1e-9;
         (
-            (rho_lo - eps).clamp(self.lookup.rho_min, self.lookup.rho_max),
-            (rho_hi + eps).clamp(self.lookup.rho_min, self.lookup.rho_max),
+            (rho_lo - eps).clamp(bound_min, bound_max),
+            (rho_hi + eps).clamp(bound_min, bound_max),
         )
     }
 }
@@ -658,8 +615,11 @@ impl OptimizedLinerPlan {
         point: Point3<f64>,
         radius_mm: f64,
     ) -> OpResult<(f64, f64, f64)> {
-        let base_peak = peak_pressure_near(&self.baseline_load_cases.stance, point, radius_mm)?;
-        let opt_peak = peak_pressure_near(&self.optimized_stance, point, radius_mm)?;
+        let base_peak = self
+            .baseline_load_cases
+            .stance
+            .peak_pressure_near(point, radius_mm)?;
+        let opt_peak = self.optimized_stance.peak_pressure_near(point, radius_mm)?;
         if base_peak <= 1e-12 {
             return Err(OpError::InvalidGeometry(format!(
                 "baseline peak pressure near {point:?} is zero ({base_peak:.6} MPa)"
@@ -709,15 +669,10 @@ pub fn build_optimized_element_materials(
 
     let topos = RveTopology::all();
     let mut materials = Vec::with_capacity(liner.fem_mesh.num_elements());
-    for elem in &liner.fem_mesh.elements {
-        let node_ids = elem.nodes();
-        let sum_coords: nalgebra::Vector3<f64> = node_ids
-            .iter()
-            .map(|&nid| liner.fem_mesh.nodes[nid].coords)
-            .sum();
-        let c = Point3::from(sum_coords / (node_ids.len() as f64));
+    for elem_idx in 0..liner.fem_mesh.num_elements() {
+        let c = liner.element_centroid(elem_idx)?;
         let w = weights.try_eval_weights(c)?;
-        let rho = density.try_eval(c)?;
+        let rho = density.try_eval_with_weights(c, w)?;
 
         let mut e_eff = 0.0_f64;
         let mut nu_eff = 0.0_f64;
@@ -955,63 +910,8 @@ pub fn optimize_liner_from_load_cases(
     })
 }
 
-/// Convenience wrapper solving only the uniform-material three-case baseline when needed outside
-/// [`run_field_driven_optimization`].
-pub fn solve_baseline_uniform_cases(
-    liner: &ExtrudedLinerMesh,
-    baseline_material: NeoHookeanMaterial,
-    winkler_base: &WinklerFoundation,
-    socket_inner_sdf: Arc<dyn ScalarField>,
-    load_cases_cfg: &ClinicalLoadCasesConfig,
-    seed: u64,
-) -> OpResult<ClinicalLoadCasesResult> {
-    solve_clinical_load_cases(
-        liner,
-        &vec![baseline_material; liner.fem_mesh.num_elements()],
-        winkler_base,
-        socket_inner_sdf,
-        load_cases_cfg,
-        seed,
-    )
-}
-
-fn peak_pressure_near(
-    case: &SingleLoadCaseResult,
-    point: Point3<f64>,
-    radius_mm: f64,
-) -> OpResult<f64> {
-    if !point.coords.iter().all(|c| c.is_finite()) {
-        return Err(OpError::invalid_parameter(
-            "point",
-            "query point must be finite",
-        ));
-    }
-    if !radius_mm.is_finite() || radius_mm <= 0.0 {
-        return Err(OpError::invalid_parameter(
-            "radius_mm",
-            "radius_mm must be finite and > 0 mm",
-        ));
-    }
-    let mut peak = 0.0_f64;
-    let mut found = false;
-    for (pt, &val) in case
-        .pressure_field
-        .points()
-        .iter()
-        .zip(case.pressure_field.values())
-    {
-        if (*pt - point).norm() <= radius_mm {
-            peak = peak.max(val);
-            found = true;
-        }
-    }
-    if !found {
-        return Err(OpError::InvalidGeometry(format!(
-            "no inner liner nodes found within {radius_mm} mm of {point:?}"
-        )));
-    }
-    Ok(peak)
-}
+/// Backwards-compatible alias for [`solve_uniform_clinical_load_cases`].
+pub use crate::load_cases::solve_uniform_clinical_load_cases as solve_baseline_uniform_cases;
 
 #[cfg(test)]
 mod tests {
@@ -1250,7 +1150,9 @@ mod tests {
             load_cfg.interpolation_radius_mm,
         )
         .unwrap();
-        let uniform_crest = peak_pressure_near(&uniform_stance, landmarks.tibial_crest, 35.0).unwrap();
+        let uniform_crest = uniform_stance
+            .peak_pressure_near(landmarks.tibial_crest, 35.0)
+            .unwrap();
         let red_crest_vs_uniform_35 = (uniform_crest - crest_opt) / uniform_crest;
         println!(
             "[TASK-019 optimizer vs uniform 35% Gyroid] peak: {:.4} -> {:.4} MPa | crest: {:.4} -> {:.4} ({:.1}% red)",

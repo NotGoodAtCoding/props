@@ -6,7 +6,7 @@ license.workspace = true
 description = "Macroscopic prosthetic liner FEA: radial-extruded tetrahedral meshing, Winkler soft-tissue limb foundation, rigid socket contact, clinical load cases, and field-driven optimizer."
 
 [dependencies]
-faer = "0.24"
+faer.workspace = true
 nalgebra.workspace = true
 op-core = { path = "../op-core" }
 op-fem-core = { path = "../op-fem-core" }
@@ -16,4 +16,4 @@ op-rve = { path = "../op-rve" }
 serde.workspace = true
 
 [dev-dependencies]
-approx = "0.5"
+approx.workspace = true

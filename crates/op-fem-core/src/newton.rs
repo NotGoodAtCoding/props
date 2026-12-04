@@ -7,12 +7,12 @@ use op_core::{OpError, OpResult};
 use serde::{Deserialize, Serialize};
 
 use crate::elements::ElementFormulation;
-use crate::mesh::FemMesh;
+use crate::mesh::{node_displacement, FemMesh};
 use crate::neo_hookean::{
     recover_neo_hookean_element_states, NeoHookeanElementState, NeoHookeanMaterial,
     NeoHookeanScratch, PreparedNeoHookeanMesh,
 };
-use crate::solver::{map_creation_error, validate_and_collect_bcs, DirichletBc, SparseLdlt};
+use crate::solver::{map_sparse_creation_error, validate_and_collect_bcs, DirichletBc, SparseLdlt};
 
 /// Configuration for incremental load-stepping damped Newton-Raphson.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -311,18 +311,7 @@ pub struct HyperelasticSolution {
 impl HyperelasticSolution {
     /// Returns the 3D displacement vector (`mm`) at `node`.
     pub fn node_displacement(&self, node: usize) -> OpResult<Vector3<f64>> {
-        let base = 3 * node;
-        if base + 2 >= self.displacements.len() {
-            return Err(OpError::invalid_parameter(
-                "node",
-                format!("node index {node} out of bounds"),
-            ));
-        }
-        Ok(Vector3::new(
-            self.displacements[base],
-            self.displacements[base + 1],
-            self.displacements[base + 2],
-        ))
+        node_displacement(&self.displacements, node)
     }
 
     /// Recovers Neo-Hookean PK1 and Cauchy stresses per element for a uniform material.
@@ -448,7 +437,7 @@ fn extract_free_submatrix(
         }
     }
     SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &triplets)
-        .map_err(|e| map_creation_error("k_ff", e))
+        .map_err(|e| map_sparse_creation_error("k_ff", e))
 }
 
 /// Solves a Neo-Hookean hyperelastic BVP on `mesh` with incremental damped Newton-Raphson.

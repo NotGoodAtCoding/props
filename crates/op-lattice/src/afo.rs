@@ -6,11 +6,11 @@
 //! Sign convention: `< 0` inside solid, `0` on surface, `> 0` outside/void.
 
 use nalgebra::Point3;
-use op_core::{math3d, validate_aabb, IntervalField, OpError, OpResult, ScalarField};
+use op_core::{band_interval, math3d, validate_aabb, IntervalField, OpError, OpResult, ScalarField};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{smooth_max, smooth_min, AxialZSlab};
-use crate::mesher::{BatchIntervalField, ScalarBatchAdapter};
+use crate::mesher::BatchIntervalField;
 
 /// Geometric trimline specification for posterior-leaf AFO liners and outer shells.
 ///
@@ -203,11 +203,7 @@ impl IntervalField for AfoTrimEnvelope {
     }
 }
 
-impl BatchIntervalField for AfoTrimEnvelope {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(self).eval_batch_into(points, out)
-    }
-}
+impl BatchIntervalField for AfoTrimEnvelope {}
 
 /// Exact 1-Lipschitz distance to orthogonal vertical planes `x = k*pitch` or `y = k*pitch`,
 /// offset by `-half_width_mm` (`<= 0` inside vertical ribs/flutes; `0 deg` FFF overhang).
@@ -530,7 +526,7 @@ impl<S: IntervalField, L: IntervalField> AfoLinerField<S, L> {
             core = smooth_min(core, border_sdf, 0.75_f64.min(k));
         }
         if self.config.flush_flute_half_width_mm > 0.0 && self.config.outer_skin_mm > 0.0 {
-            let d_lo = (self.config.inner_skin_mm + 1.4).min(t - self.config.outer_skin_mm - 0.5);
+            let d_lo = (self.config.inner_skin_mm + 0.10).min(t - self.config.outer_skin_mm - 0.5);
             let d_hi = t - self.config.outer_skin_mm;
             if d_hi > d_lo {
                 let d_mid = 0.5 * (d_lo + d_hi);
@@ -546,7 +542,7 @@ impl<S: IntervalField, L: IntervalField> AfoLinerField<S, L> {
             }
         }
         if self.config.outer_wash_channel_half_width_mm > 0.0 {
-            let d_lo = (self.config.inner_skin_mm + 1.4).min(t - self.config.outer_skin_mm - 0.5);
+            let d_lo = (self.config.inner_skin_mm + 0.10).min(t - self.config.outer_skin_mm - 0.5);
             let ch_grid = eval_sagittal_channels(
                 p,
                 self.config.outer_wash_channel_center_x_mm,
@@ -599,12 +595,7 @@ impl<S: IntervalField, L: IntervalField> IntervalField for AfoLinerField<S, L> {
 
         let t = self.config.liner_thickness_mm;
         let half_t = 0.5 * t;
-        let s_lo = if d_lo <= half_t && half_t <= d_hi {
-            -half_t
-        } else {
-            (-d_hi).max(d_lo - t)
-        };
-        let s_hi = (-d_lo).max(d_hi - t);
+        let (s_lo, s_hi) = band_interval(d_lo, d_hi, half_t, half_t);
         let env_lo = s_lo.max(t_lo);
         let env_hi = s_hi.max(t_hi);
         if env_lo > 0.0 {
@@ -635,17 +626,12 @@ impl<S: IntervalField, L: IntervalField> IntervalField for AfoLinerField<S, L> {
         }
         if self.config.flush_flute_half_width_mm > 0.0 && self.config.outer_skin_mm > 0.0 {
             let d_lo_band =
-                (self.config.inner_skin_mm + 1.4).min(t - self.config.outer_skin_mm - 0.5);
+                (self.config.inner_skin_mm + 0.10).min(t - self.config.outer_skin_mm - 0.5);
             let d_hi_band = t - self.config.outer_skin_mm;
             if d_hi_band > d_lo_band {
                 let d_mid = 0.5 * (d_lo_band + d_hi_band);
                 let d_half = 0.5 * (d_hi_band - d_lo_band);
-                let rb_lo = if d_lo <= d_mid && d_mid <= d_hi {
-                    -d_half
-                } else {
-                    (d_lo - d_mid).abs().min((d_hi - d_mid).abs()) - d_half
-                };
-                let rb_hi = (d_lo - d_mid).abs().max((d_hi - d_mid).abs()) - d_half;
+                let (rb_lo, rb_hi) = band_interval(d_lo, d_hi, d_mid, d_half);
                 let (g_lo, g_hi) = eval_vertical_xy_grid_interval(
                     min,
                     max,
@@ -660,7 +646,7 @@ impl<S: IntervalField, L: IntervalField> IntervalField for AfoLinerField<S, L> {
         }
         if self.config.outer_wash_channel_half_width_mm > 0.0 {
             let d_lo_band =
-                (self.config.inner_skin_mm + 1.4).min(t - self.config.outer_skin_mm - 0.5);
+                (self.config.inner_skin_mm + 0.10).min(t - self.config.outer_skin_mm - 0.5);
             let (g_lo, g_hi) = eval_sagittal_channels_interval(
                 min,
                 max,
@@ -854,21 +840,12 @@ impl<S: IntervalField> IntervalField for AfoRigidShellField<S> {
         let mid = 0.5 * (r0 + r1);
         let half_w = 0.5 * self.config.wall_thickness_mm;
 
-        let s_lo = if d_lo <= mid && mid <= d_hi {
-            -half_w
-        } else {
-            (r0 - d_hi).max(d_lo - r1)
-        };
-        let s_hi = (r0 - d_lo).max(d_hi - r1);
+        let (s_lo, s_hi) = band_interval(d_lo, d_hi, mid, half_w);
         (s_lo.max(t_lo), s_hi.max(t_hi))
     }
 }
 
-impl<S: IntervalField> BatchIntervalField for AfoRigidShellField<S> {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(self).eval_batch_into(points, out)
-    }
-}
+impl<S: IntervalField> BatchIntervalField for AfoRigidShellField<S> {}
 
 #[cfg(test)]
 mod tests {

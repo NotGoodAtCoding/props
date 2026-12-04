@@ -1,6 +1,6 @@
 //! Chairside mobile scan QA, artifact triage, canonical alignment, and girth slicing.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use op_core::{math3d, OpError, OpResult, SliceSummary, TriMesh, Vec3};
 use serde::{Deserialize, Serialize};
@@ -78,8 +78,11 @@ pub fn prune_floaters(mesh: &TriMesh, distance_margin_mm: f64) -> OpResult<(TriM
     Ok((pruned, removed))
 }
 
+/// Partition of boundary vertex loops into `(proximal_cuff_loops, internal_tear_loops)`.
+pub type BoundaryLoopPartition = (Vec<Vec<usize>>, Vec<Vec<usize>>);
+
 /// Classifies boundary loops into intended proximal open cuff(s) vs internal scan tears.
-pub fn classify_boundary_loops(mesh: &TriMesh) -> OpResult<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
+pub fn classify_boundary_loops(mesh: &TriMesh) -> OpResult<BoundaryLoopPartition> {
     mesh.validate()?;
     let loops = mesh.boundary_loops();
     if loops.is_empty() {
@@ -496,4 +499,22 @@ pub fn run_scan_qa(
             slices,
         },
     ))
+}
+
+/// Maps named mesh vertex indices from `original` onto `aligned`, falling back to `fallback`
+/// if canonical alignment modified vertex count.
+pub fn remap_landmarks(
+    indices: &BTreeMap<String, usize>,
+    original: &TriMesh,
+    aligned: &TriMesh,
+    fallback: &BTreeMap<String, Vec3>,
+) -> BTreeMap<String, Vec3> {
+    if aligned.vertices.len() == original.vertices.len() {
+        indices
+            .iter()
+            .map(|(k, &idx)| (k.clone(), aligned.vertices[idx]))
+            .collect()
+    } else {
+        fallback.clone()
+    }
 }

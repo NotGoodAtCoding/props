@@ -116,15 +116,23 @@ impl OpRecipe {
                 "liner_thickness_mm out of clinical bounds [0, 12]".to_string(),
             ));
         }
+        const SUPPORTED_OPS: [&str; 6] = [
+            "afo_posture",
+            "global_compression",
+            "zoned_compression",
+            "landmark_relief",
+            "sculpt_stroke",
+            "smooth",
+        ];
         for (i, op) in self.operations.iter().enumerate() {
-            if op
-                .get("op")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
+            let Some(kind) = op.get("op").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 return Err(OpError::InvalidRecipe(format!(
                     "Operation index {i} missing required non-empty 'op' key"
+                )));
+            };
+            if !SUPPORTED_OPS.contains(&kind) {
+                return Err(OpError::InvalidRecipe(format!(
+                    "Operation index {i} has unsupported op {kind:?}"
                 )));
             }
         }
@@ -294,7 +302,7 @@ pub fn sha256_hex(msg: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

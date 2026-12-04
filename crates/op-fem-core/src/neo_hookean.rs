@@ -15,15 +15,15 @@
 use std::collections::BTreeMap;
 
 use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
-use nalgebra::{Matrix3, Point3, SVector, Vector3};
+use nalgebra::{Matrix3, SVector, Vector3};
 use op_core::{OpError, OpResult};
 use serde::{Deserialize, Serialize};
 
 use crate::elements::{
-    tet4_volume_and_grads, ElementFormulation, IsotropicMaterial,
+    hex8_spatial_gradients_at, tet4_volume_and_grads, ElementFormulation, IsotropicMaterial,
 };
-use crate::mesh::{hex8_gauss_points, hex8_jacobian_at, FemElement, FemMesh};
-use crate::solver::map_creation_error;
+use crate::mesh::{hex8_gauss_points, FemElement, FemMesh};
+use crate::solver::map_sparse_creation_error;
 
 /// Compressible Neo-Hookean material parameterized by Young's modulus (`MPa`) and Poisson's ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -262,24 +262,40 @@ fn eval_point_kinematics<const N: usize>(
     })
 }
 
+/// Volumetric Neo-Hookean `F-bar` weighting terms (`phi = J_bar^(2/3)`, `U(J_bar)`, and derivatives).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FBarVolumetricTerms {
+    pub phi: f64,
+    pub phi_p: f64,
+    pub phi_pp: f64,
+    pub u_val: f64,
+    pub u_p: f64,
+    pub u_pp: f64,
+}
+
+/// Evaluates [`FBarVolumetricTerms`] at volumetric Jacobian ratio `j_bar > 0`.
+///
+/// Here `mu_vol` and `lambda_vol` are already integrated over the reference volume (`V_ref * mu`,
+/// `V_ref * lambda`).
 #[inline]
-fn hex8_ref_spatial_gradients(
-    coords: &[Point3<f64>; 8],
-    xi: f64,
-    eta: f64,
-    zeta: f64,
-    element_id: usize,
-) -> OpResult<(f64, [Vector3<f64>; 8])> {
-    let (jac, det_j, ref_grads) = hex8_jacobian_at(coords, xi, eta, zeta, element_id)?;
-    let inv_t = jac.transpose().try_inverse().ok_or(OpError::InvertedElement {
-        element_id,
-        jacobian: det_j,
-    })?;
-    let mut spatial = [Vector3::zeros(); 8];
-    for a in 0..8 {
-        spatial[a] = inv_t * ref_grads[a];
+pub fn eval_fbar_volumetric(j_bar: f64, mu_vol: f64, lambda_vol: f64) -> FBarVolumetricTerms {
+    let ln_j_bar = j_bar.ln();
+    let phi = j_bar.powf(2.0 / 3.0);
+    let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
+    let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+
+    let u_val = -1.5 * mu_vol - mu_vol * ln_j_bar + 0.5 * lambda_vol * ln_j_bar * ln_j_bar;
+    let u_p = (-mu_vol + lambda_vol * ln_j_bar) / j_bar;
+    let u_pp = (lambda_vol + mu_vol - lambda_vol * ln_j_bar) / (j_bar * j_bar);
+
+    FBarVolumetricTerms {
+        phi,
+        phi_p,
+        phi_pp,
+        u_val,
+        u_p,
+        u_pp,
     }
-    Ok((det_j, spatial))
 }
 
 #[inline]
@@ -511,7 +527,7 @@ pub fn assemble_neo_hookean_per_element(
     let n_dofs = mesh.num_dofs();
     let triplets = core.triplets.unwrap_or_default();
     let tangent = SparseColMat::<usize, f64>::try_new_from_triplets(n_dofs, n_dofs, &triplets)
-        .map_err(|e| map_creation_error("k_tangent", e))?;
+        .map_err(|e| map_sparse_creation_error("k_tangent", e))?;
 
     Ok(NeoHookeanAssembly {
         strain_energy: core.strain_energy,
@@ -706,7 +722,7 @@ fn assemble_core(
                 let mut q_kins = Vec::with_capacity(8);
                 for &(xi, eta, zeta) in &gauss {
                     let (det_j0, grads) =
-                        hex8_ref_spatial_gradients(&coords, xi, eta, zeta, elem_id)?;
+                        hex8_spatial_gradients_at(&coords, xi, eta, zeta, elem_id)?;
                     let kin = eval_point_kinematics(n, grads, det_j0, displacements, elem_id)?;
                     min_jacobian = min_jacobian.min(kin.j);
                     q_kins.push(kin);
@@ -764,28 +780,21 @@ fn assemble_core(
 
                         let j_bar = vol_def / vol_ref;
                         b_vec /= vol_ref;
-                        let ln_j_bar = j_bar.ln();
-                        let phi = j_bar.powf(2.0 / 3.0);
-                        let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
-                        let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+                        let vol_terms = eval_fbar_volumetric(j_bar, vol_ref * mu, vol_ref * lambda);
 
-                        let u_val = -1.5 * mu - mu * ln_j_bar + 0.5 * lambda * ln_j_bar * ln_j_bar;
-                        let u_p = (-mu + lambda * ln_j_bar) / j_bar;
-                        let u_pp = (lambda + mu - lambda * ln_j_bar) / (j_bar * j_bar);
+                        total_energy += vol_terms.phi * s_iso + vol_terms.u_val;
 
-                        total_energy += phi * s_iso + vol_ref * u_val;
-
-                        let b_scale = phi_p * s_iso + vol_ref * u_p;
+                        let b_scale = vol_terms.phi_p * s_iso + vol_terms.u_p;
                         for (a, &nid) in n.iter().enumerate() {
                             let c = 3 * a;
                             let base = 3 * nid;
-                            forces[base] += b_scale * b_vec[c] + phi * s_vec[c];
-                            forces[base + 1] += b_scale * b_vec[c + 1] + phi * s_vec[c + 1];
-                            forces[base + 2] += b_scale * b_vec[c + 2] + phi * s_vec[c + 2];
+                            forces[base] += b_scale * b_vec[c] + vol_terms.phi * s_vec[c];
+                            forces[base + 1] += b_scale * b_vec[c + 1] + vol_terms.phi * s_vec[c + 1];
+                            forces[base + 2] += b_scale * b_vec[c + 2] + vol_terms.phi * s_vec[c + 2];
                         }
 
                         if let Some(ref mut tris) = triplets {
-                            let bb_coeff = phi_pp * s_iso + vol_ref * u_pp;
+                            let bb_coeff = vol_terms.phi_pp * s_iso + vol_terms.u_pp;
                             for (a, &na) in n.iter().enumerate() {
                                 for (b, &nb) in n.iter().enumerate() {
                                     let ca = 3 * a;
@@ -795,7 +804,7 @@ fn assemble_core(
                                     for r in 0..3 {
                                         for c in 0..3 {
                                             let val = bb_coeff * b_vec[ca + r] * b_vec[cb + c]
-                                                + phi_p
+                                                + vol_terms.phi_p
                                                     * (b_vec[ca + r] * s_vec[cb + c]
                                                         + s_vec[ca + r] * b_vec[cb + c]);
                                             if val != 0.0 {
@@ -806,9 +815,14 @@ fn assemble_core(
                                 }
                             }
 
-                            let j_hess_scale = (phi_p * s_iso) / vol_ref + u_p;
+                            let j_hess_scale = (vol_terms.phi_p * s_iso + vol_terms.u_p) / vol_ref;
                             for kin in &q_kins {
-                                add_iso_point_hessian(n, kin, 0.5 * mu * kin.weight * phi, tris);
+                                add_iso_point_hessian(
+                                    n,
+                                    kin,
+                                    0.5 * mu * kin.weight * vol_terms.phi,
+                                    tris,
+                                );
                                 add_vol_point_hessian(n, kin, j_hess_scale * kin.weight, tris);
                             }
                         }
@@ -834,21 +848,13 @@ fn assemble_core(
                     jacobian: j_bar,
                 });
             }
-            let ln_j_bar = j_bar.ln();
-            let phi = j_bar.powf(2.0 / 3.0);
-            let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
-            let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+            let vol_terms = eval_fbar_volumetric(j_bar, acc.mu_vol, acc.lambda_vol);
 
-            let u_vol_val = -1.5 * acc.mu_vol - acc.mu_vol * ln_j_bar
-                + 0.5 * acc.lambda_vol * ln_j_bar * ln_j_bar;
-            let u_vol_p = (-acc.mu_vol + acc.lambda_vol * ln_j_bar) / j_bar;
-            let u_vol_pp = (acc.lambda_vol + acc.mu_vol - acc.lambda_vol * ln_j_bar) / (j_bar * j_bar);
-
-            total_energy += phi * acc.iso_energy_sum + u_vol_val;
-            nodal_phi[node_idx] = phi;
+            total_energy += vol_terms.phi * acc.iso_energy_sum + vol_terms.u_val;
+            nodal_phi[node_idx] = vol_terms.phi;
 
             let inv_v = 1.0 / acc.vol_ref;
-            let b_scale = (phi_p * acc.iso_energy_sum + u_vol_p) * inv_v;
+            let b_scale = (vol_terms.phi_p * acc.iso_energy_sum + vol_terms.u_p) * inv_v;
             nodal_j_hess_weight[node_idx] = b_scale;
 
             for (&nid, &[bx, by, bz]) in &acc.b_weights {
@@ -859,14 +865,15 @@ fn assemble_core(
             }
             for (&nid, &[sx, sy, sz]) in &acc.s_weights {
                 let base = 3 * nid;
-                forces[base] += phi * sx;
-                forces[base + 1] += phi * sy;
-                forces[base + 2] += phi * sz;
+                forces[base] += vol_terms.phi * sx;
+                forces[base + 1] += vol_terms.phi * sy;
+                forces[base + 2] += vol_terms.phi * sz;
             }
 
             if let Some(ref mut tris) = triplets {
-                let bb_coeff = (phi_pp * acc.iso_energy_sum + u_vol_pp) * (inv_v * inv_v);
-                let bs_coeff = phi_p * inv_v;
+                let bb_coeff =
+                    (vol_terms.phi_pp * acc.iso_energy_sum + vol_terms.u_pp) * (inv_v * inv_v);
+                let bs_coeff = vol_terms.phi_p * inv_v;
 
                 // Both b_weights and s_weights share the exact same star node keys.
                 let mut dof_b = Vec::with_capacity(3 * acc.b_weights.len());
@@ -1003,7 +1010,7 @@ pub fn recover_neo_hookean_element_states(
                     mesh.nodes[n[7]],
                 ];
                 let (_, center_grads) =
-                    hex8_ref_spatial_gradients(&coords, 0.0, 0.0, 0.0, elem_id)?;
+                    hex8_spatial_gradients_at(&coords, 0.0, 0.0, 0.0, elem_id)?;
                 let center_kin =
                     eval_point_kinematics(n, center_grads, 1.0, displacements, elem_id)?;
 
@@ -1014,7 +1021,7 @@ pub fn recover_neo_hookean_element_states(
                         let mut vol_def = 0.0;
                         for (xi, eta, zeta) in hex8_gauss_points() {
                             let (det_j0, grads) =
-                                hex8_ref_spatial_gradients(&coords, xi, eta, zeta, elem_id)?;
+                                hex8_spatial_gradients_at(&coords, xi, eta, zeta, elem_id)?;
                             let kin = eval_point_kinematics(n, grads, det_j0, displacements, elem_id)?;
                             vol_ref += det_j0;
                             vol_def += det_j0 * kin.j;
@@ -1067,8 +1074,15 @@ struct PreparedHexElem {
 }
 
 enum PreparedElem {
-    Tet4(PreparedTetElem),
-    Hex8(PreparedHexElem),
+    Tet4(Box<PreparedTetElem>),
+    Hex8(Box<PreparedHexElem>),
+}
+
+struct PreparedAssemblyOutput {
+    energy: f64,
+    forces: Vec<f64>,
+    min_jacobian: f64,
+    hessian_values: Option<Vec<f64>>,
 }
 
 #[derive(Clone)]
@@ -1254,14 +1268,14 @@ impl PreparedNeoHookeanMesh {
                             }
                         }
                     }
-                    elems.push(PreparedElem::Tet4(PreparedTetElem {
+                    elems.push(PreparedElem::Tet4(Box::new(PreparedTetElem {
                         elem_id,
                         nodes: *n,
                         vol,
                         grads,
                         block_base,
                         star_slots,
-                    }));
+                    })));
                 }
                 FemElement::Hex8(n) => {
                     let coords = [
@@ -1277,7 +1291,7 @@ impl PreparedNeoHookeanMesh {
                     let mut gauss = [(0.0, [Vector3::zeros(); 8]); 8];
                     for (gp_idx, &(xi, eta, zeta)) in gauss_pts.iter().enumerate() {
                         gauss[gp_idx] =
-                            hex8_ref_spatial_gradients(&coords, xi, eta, zeta, elem_id)?;
+                            hex8_spatial_gradients_at(&coords, xi, eta, zeta, elem_id)?;
                     }
                     let mut block_base = [[0usize; 8]; 8];
                     for a in 0..8 {
@@ -1285,12 +1299,12 @@ impl PreparedNeoHookeanMesh {
                             block_base[a][b] = block_base_of(n[a], n[b]);
                         }
                     }
-                    elems.push(PreparedElem::Hex8(PreparedHexElem {
+                    elems.push(PreparedElem::Hex8(Box::new(PreparedHexElem {
                         elem_id,
                         nodes: *n,
                         gauss,
                         block_base,
-                    }));
+                    })));
                 }
             }
         }
@@ -1401,9 +1415,8 @@ impl PreparedNeoHookeanMesh {
         displacements: &[f64],
         scratch: &mut NeoHookeanScratch,
     ) -> OpResult<(f64, Vec<f64>, f64)> {
-        let (energy, forces, min_j, _) =
-            self.assemble_core(materials, displacements, scratch, false)?;
-        Ok((energy, forces, min_j))
+        let out = self.assemble_core(materials, displacements, scratch, false)?;
+        Ok((out.energy, out.forces, out.min_jacobian))
     }
 
     /// Evaluates elastic energy, internal forces, minimum Jacobian, and flat CSC tangent values.
@@ -1413,9 +1426,13 @@ impl PreparedNeoHookeanMesh {
         displacements: &[f64],
         scratch: &mut NeoHookeanScratch,
     ) -> OpResult<(f64, Vec<f64>, f64, Vec<f64>)> {
-        let (energy, forces, min_j, vals) =
-            self.assemble_core(materials, displacements, scratch, true)?;
-        Ok((energy, forces, min_j, vals.expect("tangent values built")))
+        let out = self.assemble_core(materials, displacements, scratch, true)?;
+        Ok((
+            out.energy,
+            out.forces,
+            out.min_jacobian,
+            out.hessian_values.expect("tangent values built"),
+        ))
     }
 
     fn assemble_core(
@@ -1424,7 +1441,7 @@ impl PreparedNeoHookeanMesh {
         displacements: &[f64],
         scratch: &mut NeoHookeanScratch,
         need_tangent: bool,
-    ) -> OpResult<(f64, Vec<f64>, f64, Option<Vec<f64>>)> {
+    ) -> OpResult<PreparedAssemblyOutput> {
         validate_materials_and_displacements(
             self.n_elements,
             self.n_dofs,
@@ -1623,29 +1640,24 @@ impl PreparedNeoHookeanMesh {
 
                             let j_bar = vol_def / vol_ref;
                             b_vec /= vol_ref;
-                            let ln_j_bar = j_bar.ln();
-                            let phi = j_bar.powf(2.0 / 3.0);
-                            let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
-                            let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+                            let vol_terms =
+                                eval_fbar_volumetric(j_bar, vol_ref * mu, vol_ref * lambda);
 
-                            let u_val =
-                                -1.5 * mu - mu * ln_j_bar + 0.5 * lambda * ln_j_bar * ln_j_bar;
-                            let u_p = (-mu + lambda * ln_j_bar) / j_bar;
-                            let u_pp = (lambda + mu - lambda * ln_j_bar) / (j_bar * j_bar);
+                            total_energy += vol_terms.phi * s_iso + vol_terms.u_val;
 
-                            total_energy += phi * s_iso + vol_ref * u_val;
-
-                            let b_scale = phi_p * s_iso + vol_ref * u_p;
+                            let b_scale = vol_terms.phi_p * s_iso + vol_terms.u_p;
                             for (a, &nid) in h.nodes.iter().enumerate() {
                                 let c = 3 * a;
                                 let base = 3 * nid;
-                                forces[base] += b_scale * b_vec[c] + phi * s_vec[c];
-                                forces[base + 1] += b_scale * b_vec[c + 1] + phi * s_vec[c + 1];
-                                forces[base + 2] += b_scale * b_vec[c + 2] + phi * s_vec[c + 2];
+                                forces[base] += b_scale * b_vec[c] + vol_terms.phi * s_vec[c];
+                                forces[base + 1] +=
+                                    b_scale * b_vec[c + 1] + vol_terms.phi * s_vec[c + 1];
+                                forces[base + 2] +=
+                                    b_scale * b_vec[c + 2] + vol_terms.phi * s_vec[c + 2];
                             }
 
                             if let Some(ref mut v) = vals {
-                                let bb_coeff = phi_pp * s_iso + vol_ref * u_pp;
+                                let bb_coeff = vol_terms.phi_pp * s_iso + vol_terms.u_pp;
                                 for a in 0..8 {
                                     let ca = 3 * a;
                                     for (b, &nb) in h.nodes.iter().enumerate() {
@@ -1658,7 +1670,7 @@ impl PreparedNeoHookeanMesh {
                                             let s_c = s_vec[cb + c];
                                             for r in 0..3 {
                                                 let val = bb_coeff * b_vec[ca + r] * b_c
-                                                    + phi_p
+                                                    + vol_terms.phi_p
                                                         * (b_vec[ca + r] * s_c
                                                             + s_vec[ca + r] * b_c);
                                                 v[col_base + r] += val;
@@ -1667,14 +1679,15 @@ impl PreparedNeoHookeanMesh {
                                     }
                                 }
 
-                                let j_hess_scale = (phi_p * s_iso) / vol_ref + u_p;
+                                let j_hess_scale =
+                                    (vol_terms.phi_p * s_iso + vol_terms.u_p) / vol_ref;
                                 for kin in &q_kins {
                                     add_iso_point_hessian_direct(
                                         &h.nodes,
                                         &h.block_base,
                                         &self.node_col_deg3,
                                         kin,
-                                        0.5 * mu * kin.weight * phi,
+                                        0.5 * mu * kin.weight * vol_terms.phi,
                                         v,
                                     );
                                     add_vol_point_hessian_direct(
@@ -1711,21 +1724,13 @@ impl PreparedNeoHookeanMesh {
                 let lambda_vol = scratch.tet_lambda_vol[node_idx];
                 let iso_sum = scratch.tet_iso_energy_sum[node_idx];
 
-                let ln_j_bar = j_bar.ln();
-                let phi = j_bar.powf(2.0 / 3.0);
-                let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
-                let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+                let vol_terms = eval_fbar_volumetric(j_bar, mu_vol, lambda_vol);
 
-                let u_vol_val =
-                    -1.5 * mu_vol - mu_vol * ln_j_bar + 0.5 * lambda_vol * ln_j_bar * ln_j_bar;
-                let u_vol_p = (-mu_vol + lambda_vol * ln_j_bar) / j_bar;
-                let u_vol_pp = (lambda_vol + mu_vol - lambda_vol * ln_j_bar) / (j_bar * j_bar);
-
-                total_energy += phi * iso_sum + u_vol_val;
-                scratch.tet_nodal_phi[node_idx] = phi;
+                total_energy += vol_terms.phi * iso_sum + vol_terms.u_val;
+                scratch.tet_nodal_phi[node_idx] = vol_terms.phi;
 
                 let inv_v = 1.0 / vol_ref;
-                let b_scale = (phi_p * iso_sum + u_vol_p) * inv_v;
+                let b_scale = (vol_terms.phi_p * iso_sum + vol_terms.u_p) * inv_v;
                 scratch.tet_nodal_j_hess_weight[node_idx] = b_scale;
 
                 let s0 = self.star_offsets[node_idx];
@@ -1735,14 +1740,14 @@ impl PreparedNeoHookeanMesh {
                     let [bx, by, bz] = scratch.tet_b_weights[k];
                     let [sx, sy, sz] = scratch.tet_s_weights[k];
                     let base = 3 * nid;
-                    forces[base] += b_scale * bx + phi * sx;
-                    forces[base + 1] += b_scale * by + phi * sy;
-                    forces[base + 2] += b_scale * bz + phi * sz;
+                    forces[base] += b_scale * bx + vol_terms.phi * sx;
+                    forces[base + 1] += b_scale * by + vol_terms.phi * sy;
+                    forces[base + 2] += b_scale * bz + vol_terms.phi * sz;
                 }
 
                 if let Some(ref mut v) = vals {
-                    let bb_coeff = (phi_pp * iso_sum + u_vol_pp) * (inv_v * inv_v);
-                    let bs_coeff = phi_p * inv_v;
+                    let bb_coeff = (vol_terms.phi_pp * iso_sum + vol_terms.u_pp) * (inv_v * inv_v);
+                    let bs_coeff = vol_terms.phi_p * inv_v;
                     let m = s1 - s0;
                     let pair_start = self.star_pair_offsets[node_idx];
                     for j in 0..m {
@@ -1803,6 +1808,11 @@ impl PreparedNeoHookeanMesh {
             }
         }
 
-        Ok((total_energy, forces, min_jacobian, vals))
+        Ok(PreparedAssemblyOutput {
+            energy: total_energy,
+            forces,
+            min_jacobian,
+            hessian_values: vals,
+        })
     }
 }
