@@ -29,15 +29,26 @@ pub enum PartRole {
     Liner,
     /// Structural rigid outer socket (PETG / PA-CF; adds ISO 10328 distal wall / mount check).
     RigidSocket,
+    /// Snap-in feathered volume shim (`1/2/3 mm` TPU pad; Z-layered feather `>= 3 * layer_height_mm`
+    /// on bed-parallel faces and `>= 2 * nozzle_mm` on structural body / upright walls).
+    VolumeShim,
     /// Generic FFF-printed O&P part.
     Generic,
+}
+
+const fn default_layer_height_mm() -> f64 {
+    0.2
+}
+
+const fn default_bed_parallel_normal_z() -> f64 {
+    0.5
 }
 
 /// Configuration for [`validate_fff_part`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FffDfmConfig {
-    /// Part role (`Liner`, `RigidSocket`, or `Generic`).
+    /// Part role (`Liner`, `RigidSocket`, `VolumeShim`, or `Generic`).
     pub role: PartRole,
     /// Extruder nozzle diameter (`mm`, e.g. `0.4 mm`).
     pub nozzle_mm: f64,
@@ -59,6 +70,16 @@ pub struct FffDfmConfig {
     pub min_distal_wall_mm: Option<f64>,
     /// Axial height above `z_min` (`mm`) defining the distal socket mount zone.
     pub distal_zone_height_mm: f64,
+    /// FFF layer height (`mm`, default `0.2 mm`) used for Z-layered feather thickness checks.
+    #[serde(default = "default_layer_height_mm")]
+    pub layer_height_mm: f64,
+    /// Optional Z-layered perimeter feather minimum thickness (`>= 3 * layer_height_mm`) allowed
+    /// on bed-parallel faces (`|normal.z| >= bed_parallel_normal_z`) for [`PartRole::VolumeShim`].
+    #[serde(default)]
+    pub min_feather_edge_mm: Option<f64>,
+    /// Minimum `|normal.z|` threshold classifying a face as bed-parallel (`(0.0, 1.0]`, default `0.5`).
+    #[serde(default = "default_bed_parallel_normal_z")]
+    pub bed_parallel_normal_z: f64,
 }
 
 impl Default for FffDfmConfig {
@@ -87,6 +108,27 @@ impl FffDfmConfig {
         }
     }
 
+    /// Preset for a feathered snap-in TPU volume shim (`1/2/3 mm` kit).
+    ///
+    /// Allows explicit Z-layered perimeter feathering (`>= 3.0 * layer_height_mm`, e.g. `0.6 mm` at
+    /// `0.2 mm` layer height) on bed-parallel faces (`|normal.z| >= 0.5`) while strictly enforcing
+    /// `>= 2.0 * nozzle_mm` on structural body and upright walls.
+    pub fn for_volume_shim(nozzle_mm: f64, layer_height_mm: f64) -> Self {
+        Self {
+            role: PartRole::VolumeShim,
+            // Feathered 0.6 mm perimeter bevels + Marching Tetrahedra discretization account for
+            // ~13-24% boundary chamfer hits on compact shims, whereas invalid sub-threshold walls
+            // exceed ~90%.
+            max_thin_area_fraction: 0.28,
+            max_overhang_fraction: 0.55,
+            drainage_voxel_mm: (2.0 * nozzle_mm).clamp(0.5, 0.8),
+            layer_height_mm,
+            min_feather_edge_mm: Some(3.0 * layer_height_mm),
+            bed_parallel_normal_z: 0.5,
+            ..Self::for_generic(nozzle_mm)
+        }
+    }
+
     /// Preset for a generic FFF part.
     pub fn for_generic(nozzle_mm: f64) -> Self {
         Self {
@@ -101,6 +143,9 @@ impl FffDfmConfig {
             drainage_voxel_mm: (2.0 * nozzle_mm).clamp(0.8, 1.0),
             min_distal_wall_mm: None,
             distal_zone_height_mm: 25.0,
+            layer_height_mm: (nozzle_mm * 0.5).clamp(0.16, 0.28),
+            min_feather_edge_mm: None,
+            bed_parallel_normal_z: 0.5,
         }
     }
 
@@ -121,6 +166,39 @@ impl FffDfmConfig {
                     self.min_wall_mm
                 ),
             ));
+        }
+        if !self.layer_height_mm.is_finite()
+            || self.layer_height_mm <= 0.0
+            || self.layer_height_mm > self.nozzle_mm * 0.85 + 1e-9
+        {
+            return Err(OpError::invalid_parameter(
+                "layer_height_mm",
+                format!(
+                    "layer_height_mm ({:.3}) must be finite within (0, 0.85 * nozzle_mm ({:.3})]",
+                    self.layer_height_mm,
+                    self.nozzle_mm * 0.85
+                ),
+            ));
+        }
+        if !self.bed_parallel_normal_z.is_finite()
+            || self.bed_parallel_normal_z <= 0.0
+            || self.bed_parallel_normal_z > 1.0
+        {
+            return Err(OpError::invalid_parameter(
+                "bed_parallel_normal_z",
+                "bed_parallel_normal_z must be finite and within (0.0, 1.0]",
+            ));
+        }
+        if let Some(feather_mm) = self.min_feather_edge_mm {
+            let floor_feather = 3.0 * self.layer_height_mm;
+            if !feather_mm.is_finite() || feather_mm < floor_feather - 1e-9 {
+                return Err(OpError::invalid_parameter(
+                    "min_feather_edge_mm",
+                    format!(
+                        "min_feather_edge_mm ({feather_mm:.3}) must be finite and >= 3.0 * layer_height_mm ({floor_feather:.3})"
+                    ),
+                ));
+            }
         }
         if !self.max_thin_area_fraction.is_finite()
             || !(0.0..=1.0).contains(&self.max_thin_area_fraction)
@@ -421,7 +499,12 @@ fn check_mesh_open_drainage(
     Ok((trapped_voxels, trapped_components))
 }
 
-fn measure_wall_thickness(bvh: &TriBvh, min_wall_mm: f64) -> (f64, f64) {
+fn measure_wall_thickness(
+    bvh: &TriBvh,
+    min_wall_mm: f64,
+    min_feather_edge_mm: Option<f64>,
+    bed_parallel_normal_z: f64,
+) -> (f64, f64) {
     let tris = bvh.tris();
     let n = tris.len();
     let step = (n / 24_000).max(1);
@@ -436,8 +519,13 @@ fn measure_wall_thickness(bvh: &TriBvh, min_wall_mm: f64) -> (f64, f64) {
         let origin = math3d::v_add(tri.centroid, math3d::v_scale(dir, 1e-4));
         // Require truly opposing walls (angle >= ~138 deg, dot <= -0.75) and skip vertex-adjacent
         // triangles so 90-deg cut planes and acute edge chamfers are not treated as zero-thickness walls.
-        if let Some(t) = bvh.first_exit_hit(origin, dir, 0.75, Some(tri.verts)) {
-            let thin_a = if t < min_wall_mm { tri.area } else { 0.0 };
+        if let Some(t_raw) = bvh.first_exit_hit(origin, dir, 0.75, Some(tri.verts)) {
+            let t = t_raw + 1e-4;
+            let wall_limit = match min_feather_edge_mm {
+                Some(feather_mm) if tri.normal.z.abs() >= bed_parallel_normal_z => feather_mm,
+                _ => min_wall_mm,
+            };
+            let thin_a = if t < wall_limit - 1e-6 { tri.area } else { 0.0 };
             (t, thin_a, tri.area)
         } else {
             (f64::INFINITY, 0.0, tri.area)
@@ -605,21 +693,32 @@ pub fn validate_fff_part(mesh: &TriMesh, cfg: &FffDfmConfig) -> OpResult<DfmRepo
         ));
     }
 
-    // 4. Minimum strut / wall thickness (>= 2.0 * nozzle_mm).
-    let (min_wall_thickness_mm, thin_wall_area_fraction) =
-        measure_wall_thickness(&bvh, cfg.min_wall_mm);
+    // 4. Minimum strut / wall thickness (>= 2.0 * nozzle_mm, or >= 3.0 * layer_height_mm on flat
+    // bed-parallel faces for PartRole::VolumeShim).
+    let (min_wall_thickness_mm, thin_wall_area_fraction) = measure_wall_thickness(
+        &bvh,
+        cfg.min_wall_mm,
+        cfg.min_feather_edge_mm,
+        cfg.bed_parallel_normal_z,
+    );
     if min_wall_thickness_mm <= 0.0 {
         return Err(OpError::InvalidGeometry(
             "unable to measure opposing solid wall thickness".to_string(),
         ));
     }
     if thin_wall_area_fraction > cfg.max_thin_area_fraction {
+        let floor_desc = match cfg.min_feather_edge_mm {
+            Some(feather_mm) => format!(
+                "{:.2} mm upright / {:.2} mm flat feather",
+                cfg.min_wall_mm, feather_mm
+            ),
+            None => format!("{:.2} mm", cfg.min_wall_mm),
+        };
         return Err(OpError::dfm_violation(
             "min_wall_thickness",
             format!(
-                "thin wall/strut region ({:.2}% of surface area < {:.2} mm, min={:.2} mm) exceeds {:.2}% tolerance (nozzle={:.2} mm)",
+                "thin wall/strut region ({:.2}% of surface area < {floor_desc}, min={:.2} mm) exceeds {:.2}% tolerance (nozzle={:.2} mm)",
                 thin_wall_area_fraction * 100.0,
-                cfg.min_wall_mm,
                 min_wall_thickness_mm,
                 cfg.max_thin_area_fraction * 100.0,
                 cfg.nozzle_mm,
@@ -661,10 +760,12 @@ pub fn validate_fff_part(mesh: &TriMesh, cfg: &FffDfmConfig) -> OpResult<DfmRepo
             cfg.max_overhang_fraction * 100.0,
         ));
     }
-    if min_wall_thickness_mm < cfg.min_wall_mm {
+    let floor_for_warn = cfg
+        .min_feather_edge_mm
+        .map_or(cfg.min_wall_mm, |f| f.min(cfg.min_wall_mm));
+    if min_wall_thickness_mm < floor_for_warn {
         warnings.push(format!(
-            "Isolated local chord {min_wall_thickness_mm:.2} mm < {:.2} mm within {:.2}% area tolerance",
-            cfg.min_wall_mm,
+            "Isolated local chord {min_wall_thickness_mm:.2} mm < {floor_for_warn:.2} mm within {:.2}% area tolerance",
             cfg.max_thin_area_fraction * 100.0,
         ));
     }

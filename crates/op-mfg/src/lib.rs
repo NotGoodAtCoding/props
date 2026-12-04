@@ -25,9 +25,11 @@ pub use dfm::{
     fit_drainage_voxel_mm, validate_fff_part, DfmReport, FffDfmConfig, PartRole,
 };
 pub use export_3mf::{
-    export_3mf_bytes, export_dual_part_3mf, export_part_3mf_bytes, DualPart3mfBundle,
-    LinerMaterialProfile, PigmentPolicy, PrintProfileMetadata, SeamPosition, SlicerTarget,
-    SocketMaterialProfile, DEFAULT_SKIN_SAFE_BIOCOMPATIBILITY_STANDARD,
+    export_3mf_bytes, export_batch_plate_3mf_bytes, export_dual_part_3mf, export_part_3mf_bytes,
+    orient_shim_for_print_plate, orient_shim_with_normal, pack_parts_on_plate, BatchPlatePart,
+    DualPart3mfBundle, LinerMaterialProfile, PackedPlatePart, PigmentPolicy, PrintProfileMetadata,
+    SeamPosition, SlicerTarget, SocketMaterialProfile, DEFAULT_SKIN_SAFE_BIOCOMPATIBILITY_STANDARD,
+    SUBTENDED_ARC_CONVEX_DOWN_MAX_DEG,
 };
 pub use hygiene::{validate_sdf_flushability, FlushabilityConfig, FlushabilityReport};
 pub use linter::{
