@@ -840,7 +840,7 @@ fn e2e_m1_sparse_flushability_and_iso10993_profiles() {
         }
     }
 
-    // 3. Undyed ISO 10993 skin-safe TPU profile metadata.
+    // 3. Undyed ISO 10993 skin-safe TPU profile metadata & .3mf embedding.
     let profile = PrintProfileMetadata::for_tpu_liner(LinerMaterialProfile::Tpu85A, NOZZLE_MM)
         .expect("skin-safe TPU profile");
     assert_eq!(profile.pigment_policy, PigmentPolicy::UndyedNatural);
@@ -849,6 +849,13 @@ fn e2e_m1_sparse_flushability_and_iso10993_profiles() {
         .as_deref()
         .unwrap_or("")
         .contains("ISO 10993"));
+    let liner_3mf =
+        op_mfg::export_part_3mf_bytes(&tt.mesh, None, SlicerTarget::OrcaSlicer, &profile)
+            .expect("export skin-safe TPU 3MF");
+    assert_valid_3mf_zip(&liner_3mf, "Metadata/model_settings.config");
+    let liner_3mf_text = String::from_utf8_lossy(&liner_3mf);
+    assert!(liner_3mf_text.contains("op:colorant\">undyed_natural<"));
+    assert!(liner_3mf_text.contains("op:biocompatibility\">ISO 10993"));
 }
 
 /// M2: Comfort brim exhibits C2-continuous smoothstep5 density gradient, boosts flexion-sector
