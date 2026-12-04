@@ -503,7 +503,21 @@ impl<S, L> HygieneSkinLiner<S, L> {
         limb_d: f64,
         lattice_val: f64,
     ) -> f64 {
+        self.eval_core_with_limb_lattice_and_flare(p, limb_d, lattice_val, 0.0)
+    }
+
+    /// Evaluates the hygiene skin + lattice + flush-flute core with an outer flare excursion
+    /// `flare_offset_mm >= 0`, keeping outer membrane thickness constant across the comfort brim.
+    #[inline]
+    pub(crate) fn eval_core_with_limb_lattice_and_flare(
+        &self,
+        p: Point3<f64>,
+        limb_d: f64,
+        lattice_val: f64,
+        flare_offset_mm: f64,
+    ) -> f64 {
         let t = self.config.liner_thickness_mm;
+        let outer_t = t + flare_offset_mm;
         let k = self.config.skin_fillet_mm;
 
         let mut core = lattice_val;
@@ -513,16 +527,14 @@ impl<S, L> HygieneSkinLiner<S, L> {
         }
         let eff_outer = self.config.effective_outer_skin_mm();
         if eff_outer > 0.0 {
-            let outer_hs = (t - eff_outer) - limb_d;
+            let outer_hs = (outer_t - eff_outer) - limb_d;
             core = smooth_min(core, outer_hs, k.min(0.75));
         }
         if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
             let d_lo = (self.config.inner_skin_mm + 0.8).min(t - eff_outer - 0.5);
-            let d_hi = t - eff_outer;
+            let d_hi = outer_t - eff_outer;
             if d_hi > d_lo {
-                let d_mid = 0.5 * (d_lo + d_hi);
-                let d_half = 0.5 * (d_hi - d_lo);
-                let radial_band = (limb_d - d_mid).abs() - d_half;
+                let radial_band = (d_lo - limb_d).max(limb_d - d_hi);
                 let ray_sdf = tiered_radial_flute_sdf(
                     p,
                     self.config.flush_axis_xy,
@@ -604,6 +616,20 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
         d_lo: f64,
         d_hi: f64,
     ) -> (f64, f64) {
+        self.eval_core_interval_with_d_and_flare(min, max, d_lo, d_hi, 0.0, 0.0)
+    }
+
+    /// Evaluates conservative `(c_lo, c_hi)` bounds for the hygiene skin + lattice + flush-flute core
+    /// under an outer comfort-brim flare interval `[flare_lo_mm, flare_hi_mm]`.
+    pub(crate) fn eval_core_interval_with_d_and_flare(
+        &self,
+        min: Point3<f64>,
+        max: Point3<f64>,
+        d_lo: f64,
+        d_hi: f64,
+        flare_lo_mm: f64,
+        flare_hi_mm: f64,
+    ) -> (f64, f64) {
         let t = self.config.liner_thickness_mm;
         let (mut c_lo, mut c_hi) = self.lattice.eval_interval(min, max);
         if !c_lo.is_finite() || !c_hi.is_finite() {
@@ -619,19 +645,19 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
             c_hi = smooth_min(c_hi, in_hi, k);
         }
         if eff_outer > 0.0 {
-            let out_lo = (t - eff_outer) - d_hi;
-            let out_hi = (t - eff_outer) - d_lo;
+            let out_lo = (t + flare_lo_mm - eff_outer) - d_hi;
+            let out_hi = (t + flare_hi_mm - eff_outer) - d_lo;
             let k_out = k.min(0.75);
             c_lo = smooth_min(c_lo, out_lo, k_out);
             c_hi = smooth_min(c_hi, out_hi, k_out);
         }
         if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
             let d_lo_band = (self.config.inner_skin_mm + 0.8).min(t - eff_outer - 0.5);
-            let d_hi_band = t - eff_outer;
-            if d_hi_band > d_lo_band {
-                let d_mid = 0.5 * (d_lo_band + d_hi_band);
-                let d_half = 0.5 * (d_hi_band - d_lo_band);
-                let (rb_lo, rb_hi) = band_interval(d_lo, d_hi, d_mid, d_half);
+            let d_hi_lo = t + flare_lo_mm - eff_outer;
+            let d_hi_hi = t + flare_hi_mm - eff_outer;
+            if d_hi_hi > d_lo_band {
+                let rb_lo = (d_lo_band - d_hi).max(d_lo - d_hi_hi);
+                let rb_hi = (d_lo_band - d_lo).max(d_hi - d_hi_lo);
                 let (ray_lo, ray_hi) = radial_flute_interval(
                     min,
                     max,

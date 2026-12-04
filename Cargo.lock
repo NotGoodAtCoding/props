@@ -3389,6 +3389,7 @@ dependencies = [
  "fidget",
  "nalgebra",
  "op-core",
+ "op-mfg",
  "op-rectify",
  "rayon",
  "serde",

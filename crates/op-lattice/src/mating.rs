@@ -10,9 +10,11 @@ use op_core::{
     box_center_and_half_diag, lipschitz_interval, IntervalField, KeywaySpec, LinerSocketInterface,
     OpError, OpResult, RetentionBrimSpec, ScalarField, TriMesh,
 };
+use op_rectify::{BrimDistanceField, ComfortBrimSpec, TrimlineCurve};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::smooth_min;
+use crate::comfort_brim::{ComfortBrimEnvelope, MIN_RETENTION_BRIM_OFFSET_MM};
 use crate::hygiene_skin::HygieneSkinLiner;
 use crate::mesher::BatchIntervalField;
 
@@ -80,6 +82,22 @@ impl MatingFeatureConfig {
         }
         let brim_z_mm = proximal_trim_z_mm - 0.5 * interface.retention_brim.lip_height_mm - 3.0;
         Self::new(interface, liner_thickness_mm, distal_apex, brim_z_mm)
+    }
+
+    /// Places the mechanical retention brim safely below a proximal [`BrimDistanceField`]
+    /// (`brim_z_mm <= z_trim_min - 8.0 mm`, leaving room above the retention lip for a
+    /// `<= 42 deg` outward comfort flare ramp).
+    pub fn for_comfort_brim(
+        interface: LinerSocketInterface,
+        liner_thickness_mm: f64,
+        distal_apex: Point3<f64>,
+        brim: &BrimDistanceField,
+    ) -> OpResult<Self> {
+        let max_brim_z = ComfortBrimEnvelope::<()>::recommended_max_retention_brim_z_mm(
+            brim,
+            &interface.retention_brim,
+        )?;
+        Self::new(interface, liner_thickness_mm, distal_apex, max_brim_z - 1.0)
     }
 
     /// Minimum guaranteed mating clearance (`mm`) across nominal wall, keyway, and retention brim.
@@ -561,14 +579,42 @@ impl<S> MatedEnvelope<S> {
         self.brim.eval_with_d(p, limb_d)
     }
 
+    /// Evaluates the mated envelope using precomputed `limb_d = limb_sdf.eval(p)` and an
+    /// explicit base outer wall SDF `base_sdf` (allowing comfort-brim outward flare offsets).
+    #[inline]
+    pub fn eval_with_base_and_d(&self, p: Point3<f64>, limb_d: f64, base_sdf: f64) -> f64 {
+        let kw = self.keyway.eval_with_d(p, limb_d);
+        let br = self.brim.eval_with_d(p, limb_d);
+        let with_kw = smooth_min(base_sdf, kw, self.keyway_fillet_mm);
+        smooth_min(with_kw, br, self.brim_fillet_mm)
+    }
+
     /// Evaluates the mated envelope using precomputed `limb_d = limb_sdf.eval(p)`.
     #[inline]
     pub fn eval_with_d(&self, p: Point3<f64>, limb_d: f64) -> f64 {
-        let base = limb_d - self.base_offset_mm;
-        let kw = self.keyway.eval_with_d(p, limb_d);
-        let br = self.brim.eval_with_d(p, limb_d);
-        let with_kw = smooth_min(base, kw, self.keyway_fillet_mm);
-        smooth_min(with_kw, br, self.brim_fillet_mm)
+        self.eval_with_base_and_d(p, limb_d, limb_d - self.base_offset_mm)
+    }
+
+    /// Evaluates conservative envelope bounds using precomputed `(d_lo, d_hi)` of `limb_sdf`
+    /// and `(base_lo, base_hi)` of the base outer wall SDF.
+    #[inline]
+    pub fn eval_interval_with_base_and_d(
+        &self,
+        min: Point3<f64>,
+        max: Point3<f64>,
+        d_lo: f64,
+        d_hi: f64,
+        base_lo: f64,
+        base_hi: f64,
+    ) -> (f64, f64) {
+        let (kw_lo, kw_hi) = self.keyway.eval_interval_with_d(min, max, d_lo, d_hi);
+        let (br_lo, br_hi) = self.brim.eval_interval_with_d(min, max, d_lo, d_hi);
+        let with_kw_lo = smooth_min(base_lo, kw_lo, self.keyway_fillet_mm);
+        let with_kw_hi = smooth_min(base_hi, kw_hi, self.keyway_fillet_mm);
+        (
+            smooth_min(with_kw_lo, br_lo, self.brim_fillet_mm),
+            smooth_min(with_kw_hi, br_hi, self.brim_fillet_mm),
+        )
     }
 
     /// Evaluates conservative envelope bounds using precomputed `(d_lo, d_hi)` of `limb_sdf`.
@@ -580,15 +626,13 @@ impl<S> MatedEnvelope<S> {
         d_lo: f64,
         d_hi: f64,
     ) -> (f64, f64) {
-        let base_lo = d_lo - self.base_offset_mm;
-        let base_hi = d_hi - self.base_offset_mm;
-        let (kw_lo, kw_hi) = self.keyway.eval_interval_with_d(min, max, d_lo, d_hi);
-        let (br_lo, br_hi) = self.brim.eval_interval_with_d(min, max, d_lo, d_hi);
-        let with_kw_lo = smooth_min(base_lo, kw_lo, self.keyway_fillet_mm);
-        let with_kw_hi = smooth_min(base_hi, kw_hi, self.keyway_fillet_mm);
-        (
-            smooth_min(with_kw_lo, br_lo, self.brim_fillet_mm),
-            smooth_min(with_kw_hi, br_hi, self.brim_fillet_mm),
+        self.eval_interval_with_base_and_d(
+            min,
+            max,
+            d_lo,
+            d_hi,
+            d_lo - self.base_offset_mm,
+            d_hi - self.base_offset_mm,
         )
     }
 }
@@ -618,16 +662,18 @@ impl<S: IntervalField> IntervalField for MatedEnvelope<S> {
     }
 }
 
-/// Complete washable TPU liner coupled with male distal anti-rotation keyway lugs
-/// and male proximal retention brim lip.
+/// Complete washable TPU liner coupled with male distal anti-rotation keyway lugs,
+/// male proximal retention brim lip, and optional multi-posture proximal comfort brim flare.
 ///
-/// Guarantees `MatedLinerField(p) >= MatedEnvelope::liner_outer(p)` everywhere so radial/axial
-/// clearance against the female [`RigidSocketField`](crate::socket::RigidSocketField) is preserved.
+/// Guarantees `MatedLinerField(p) >= MatedEnvelope::liner_outer(p)` everywhere below the comfort
+/// brim flare floor so radial/axial clearance against the female [`RigidSocketField`](crate::socket::RigidSocketField)
+/// is preserved.
 #[derive(Debug, Clone)]
 pub struct MatedLinerField<S, L> {
     liner: HygieneSkinLiner<S, L>,
     outer_envelope: MatedEnvelope<()>,
     config: MatingFeatureConfig,
+    comfort_brim: Option<ComfortBrimEnvelope<()>>,
 }
 
 impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
@@ -649,7 +695,66 @@ impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
             liner,
             outer_envelope,
             config,
+            comfort_brim: None,
         })
+    }
+
+    /// Wraps a [`HygieneSkinLiner`] with mating features and a self-supporting `<= 42 deg`
+    /// proximal comfort brim envelope above [`RetentionBrimField`].
+    pub fn new_with_comfort_brim(
+        liner: HygieneSkinLiner<S, L>,
+        config: MatingFeatureConfig,
+        brim: BrimDistanceField,
+    ) -> OpResult<Self> {
+        Self::new(liner, config)?.with_comfort_brim(brim)
+    }
+
+    /// Attaches a proximal comfort brim [`BrimDistanceField`] (`<= 42 deg` outward flare and
+    /// rounded proximal edge) above [`RetentionBrimField`], validating `brim_z_mm <= z_trim_min - 8.0 mm`.
+    pub fn with_comfort_brim(mut self, brim: BrimDistanceField) -> OpResult<Self> {
+        brim.trimline().validate()?;
+        brim.spec().validate()?;
+        let z_trim_min = brim.trimline().global_min_z_mm;
+        if self.config.brim_z_mm > z_trim_min - MIN_RETENTION_BRIM_OFFSET_MM + 1e-9 {
+            return Err(OpError::invalid_parameter(
+                "brim_z_mm",
+                format!(
+                    "retention brim_z_mm ({:.2} mm) must sit <= z_trim_min - {MIN_RETENTION_BRIM_OFFSET_MM:.1} mm ({:.2} mm) below the proximal comfort brim",
+                    self.config.brim_z_mm,
+                    z_trim_min - MIN_RETENTION_BRIM_OFFSET_MM
+                ),
+            ));
+        }
+        if let Some(slab) = self.liner.z_slab() {
+            if slab.z_max_mm() < z_trim_min - 1e-9 {
+                return Err(OpError::invalid_parameter(
+                    "z_bounds_mm",
+                    format!(
+                        "HygieneSkinLiner z_max_mm ({:.2} mm) is below proximal trimline minimum ({z_trim_min:.2} mm)",
+                        slab.z_max_mm()
+                    ),
+                ));
+            }
+        }
+        let (_, retention_top_z) = self.config.brim_z_range();
+        let envelope = ComfortBrimEnvelope::with_retention_brim_clearance(
+            (),
+            brim,
+            self.config.liner_thickness_mm,
+            retention_top_z,
+        )?;
+        self.comfort_brim = Some(envelope);
+        Ok(self)
+    }
+
+    /// Convenience helper attaching a comfort brim from a [`TrimlineCurve`] and [`ComfortBrimSpec`].
+    pub fn with_comfort_brim_spec(
+        self,
+        trimline: TrimlineCurve,
+        spec: ComfortBrimSpec,
+    ) -> OpResult<Self> {
+        let brim = BrimDistanceField::new(trimline, spec)?;
+        self.with_comfort_brim(brim)
     }
 
     pub fn hygiene_liner(&self) -> &HygieneSkinLiner<S, L> {
@@ -658,6 +763,11 @@ impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
 
     pub const fn mating_config(&self) -> &MatingFeatureConfig {
         &self.config
+    }
+
+    /// Returns the attached [`ComfortBrimEnvelope`], if configured.
+    pub const fn comfort_brim(&self) -> Option<&ComfortBrimEnvelope<()>> {
+        self.comfort_brim.as_ref()
     }
 
     /// Evaluates the mated liner at `p` with finite validation.
@@ -678,7 +788,15 @@ impl<S: IntervalField, L: IntervalField> MatedLinerField<S, L> {
 
     #[inline]
     fn quick_clip_bound(&self, p: Point3<f64>, limb_d: f64) -> f64 {
-        let mut bound = (-limb_d).max(self.outer_envelope.eval_with_d(p, limb_d));
+        let mut bound = match &self.comfort_brim {
+            Some(cb) => {
+                let delta_out = cb.delta_out_at_p(p);
+                let base_sdf = limb_d - (self.config.liner_thickness_mm + delta_out);
+                let outer_sdf = self.outer_envelope.eval_with_base_and_d(p, limb_d, base_sdf);
+                cb.eval_with_outer_and_d(p, limb_d, outer_sdf)
+            }
+            None => (-limb_d).max(self.outer_envelope.eval_with_d(p, limb_d)),
+        };
         if let Some(slab) = self.liner.z_slab() {
             bound = bound.max(slab.eval(p));
         }
@@ -705,7 +823,7 @@ impl<S: IntervalField, L: IntervalField> ScalarField for MatedLinerField<S, L> {
             return f64::NAN;
         }
         let clip = self.quick_clip_bound(p, d);
-        if clip > 0.0 {
+        if clip > 0.0 || !clip.is_finite() {
             return clip;
         }
         let ms = self.eval_mating_solid_with_d(p, d);
@@ -716,7 +834,13 @@ impl<S: IntervalField, L: IntervalField> ScalarField for MatedLinerField<S, L> {
         if !lat.is_finite() {
             return f64::NAN;
         }
-        let core = self.liner.eval_core_with_limb_and_lattice(p, d, lat);
+        let delta_out = self
+            .comfort_brim
+            .as_ref()
+            .map_or(0.0, |cb| cb.delta_out_at_p(p));
+        let core = self
+            .liner
+            .eval_core_with_limb_lattice_and_flare(p, d, lat, delta_out);
         clip.max(smooth_min(core, ms, MATING_CORE_BLEND_MM))
     }
 }
@@ -736,9 +860,29 @@ impl<S: IntervalField, L: IntervalField> IntervalField for MatedLinerField<S, L>
             return (f64::NAN, f64::NAN);
         }
 
-        let (out_lo, out_hi) = self.outer_envelope.eval_interval_with_d(min, max, d_lo, d_hi);
-        let mut clip_lo = (-d_hi).max(out_lo).max(z_lo);
-        let mut clip_hi = (-d_lo).max(out_hi).max(z_hi);
+        let (do_lo, do_hi, mut clip_lo, mut clip_hi) = match &self.comfort_brim {
+            Some(cb) => {
+                let (do_lo, do_hi) = cb.delta_out_interval(min, max);
+                if !do_lo.is_finite() || !do_hi.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let base_lo = d_lo - (self.config.liner_thickness_mm + do_hi);
+                let base_hi = d_hi - (self.config.liner_thickness_mm + do_lo);
+                let (out_lo, out_hi) = self
+                    .outer_envelope
+                    .eval_interval_with_base_and_d(min, max, d_lo, d_hi, base_lo, base_hi);
+                let (env_lo, env_hi) =
+                    cb.eval_interval_with_outer_and_d(min, max, d_lo, d_hi, out_lo, out_hi);
+                if !env_lo.is_finite() || !env_hi.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
+                (do_lo, do_hi, env_lo.max(z_lo), env_hi.max(z_hi))
+            }
+            None => {
+                let (out_lo, out_hi) = self.outer_envelope.eval_interval_with_d(min, max, d_lo, d_hi);
+                (0.0, 0.0, (-d_hi).max(out_lo).max(z_lo), (-d_lo).max(out_hi).max(z_hi))
+            }
+        };
 
         for port in &self.liner.config().drainage_ports {
             let (p_lo, p_hi) = port.eval_interval(min, max);
@@ -769,7 +913,9 @@ impl<S: IntervalField, L: IntervalField> IntervalField for MatedLinerField<S, L>
             return (clip_lo, clip_hi);
         }
 
-        let (core_lo, core_hi) = self.liner.eval_core_interval_with_d(min, max, d_lo, d_hi);
+        let (core_lo, core_hi) = self
+            .liner
+            .eval_core_interval_with_d_and_flare(min, max, d_lo, d_hi, do_lo, do_hi);
         if !core_lo.is_finite() || !core_hi.is_finite() {
             return (f64::NAN, f64::NAN);
         }
@@ -789,6 +935,7 @@ impl<S: IntervalField, L: BatchIntervalField> BatchIntervalField for MatedLinerF
         let mut active_d = Vec::new();
         let mut active_clip = Vec::new();
         let mut active_ms = Vec::new();
+        let mut active_delta_out = Vec::new();
 
         for (i, &p) in points.iter().enumerate() {
             let d = self.liner.limb_sdf().eval(p);
@@ -798,6 +945,11 @@ impl<S: IntervalField, L: BatchIntervalField> BatchIntervalField for MatedLinerF
                 )));
             }
             let clip = self.quick_clip_bound(p, d);
+            if !clip.is_finite() {
+                return Err(OpError::SdfError(format!(
+                    "non-finite clip bound in MatedLinerField at {p:?}"
+                )));
+            }
             if clip > 0.0 {
                 out[i] = clip;
                 continue;
@@ -807,11 +959,16 @@ impl<S: IntervalField, L: BatchIntervalField> BatchIntervalField for MatedLinerF
                 out[i] = clip;
                 continue;
             }
+            let delta_out = self
+                .comfort_brim
+                .as_ref()
+                .map_or(0.0, |cb| cb.delta_out_at_p(p));
             active_indices.push(i);
             active_points.push(p);
             active_d.push(d);
             active_clip.push(clip);
             active_ms.push(ms);
+            active_delta_out.push(delta_out);
         }
 
         if !active_points.is_empty() {
@@ -819,15 +976,16 @@ impl<S: IntervalField, L: BatchIntervalField> BatchIntervalField for MatedLinerF
             self.liner
                 .lattice()
                 .eval_batch_into(&active_points, &mut lat_vals)?;
-            for (((idx, d), (clip, ms)), lat) in active_indices
+            for ((((idx, d), (clip, ms)), delta_out), lat) in active_indices
                 .into_iter()
                 .zip(active_d)
                 .zip(active_clip.into_iter().zip(active_ms))
+                .zip(active_delta_out)
                 .zip(lat_vals)
             {
                 let core = self
                     .liner
-                    .eval_core_with_limb_and_lattice(points[idx], d, lat);
+                    .eval_core_with_limb_lattice_and_flare(points[idx], d, lat, delta_out);
                 out[idx] = clip.max(smooth_min(core, ms, MATING_CORE_BLEND_MM));
             }
         }

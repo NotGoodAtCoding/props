@@ -7,6 +7,7 @@
 pub mod afo;
 pub mod blend;
 pub mod bridge;
+pub mod comfort_brim;
 pub mod heuristic_field;
 pub mod hygiene_skin;
 pub mod mating;
@@ -21,6 +22,11 @@ pub use afo::{
     AfoTrimEnvelope,
 };
 pub use blend::{BlendLatticeSpec, BlendedLatticeField};
+pub use comfort_brim::{
+    build_comfort_brim_lattice, ComfortBrimDensityField, ComfortBrimEnvelope,
+    ComfortBrimTopologyWeights, MAX_BRIM_FLARE_ANGLE_DEG, MIN_RETENTION_BRIM_OFFSET_MM,
+    SAFE_BRIM_RAMP_ANGLE_DEG, SMOOTHSTEP5_MAX_SLOPE,
+};
 pub use stiffness::{
     invert_blended_stiffness_to_density, invert_target_stiffness_to_density,
     OrthotropicCellEstimate, OrthotropicStiffnessLookup, StiffnessTargetAxis,
