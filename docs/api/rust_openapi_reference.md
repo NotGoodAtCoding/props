@@ -286,6 +286,12 @@ Solver and mesher tolerances tucked inside the collapsible "Advanced" drawer.
 | `wasm_cells_per_slice` | `integer` | Yes | Work units per `MesherJob::step_budget` slice in WASM time-sliced mode. |
 | `wasm_preview_voxel_mm` | `number (double)` | Yes | Browser WASM preview meshing resolution (`mm`). |
 
+#### `BrimTargetTopology`
+
+Target compliant unit-cell family for the proximal comfort brim transition zone.
+
+Enum values: `ReEntrantAuxetic`, `Gyroid`
+
 #### `CarverCamResult`
 
 Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.
@@ -302,6 +308,29 @@ Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.
 | `stock_radius_mm` | `number (double)` | Yes | — |
 | `warnings` | `array<string>` | Yes | — |
 
+#### `ClinicalAnnotation`
+
+Clinician-pinned 3D anatomical symptom annotation mapped onto the limb/liner surface.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `ClinicalId` | Yes | Unique deterministic annotation identifier. |
+| `linked_export_version` | `string \| null` | No | Optional liner/socket export version tag associated with this pin. |
+| `linked_modifier_id` | `null \| ClinicalId` | No | — |
+| `notes` | `string` | No | Free-text clinical notes. |
+| `position_mm` | `array<number (double)>` | Yes | 3D anatomical surface coordinate (`mm`, right-handed Z-up). |
+| `radius_mm` | `number (double)` | Yes | Affected influence radius around `position_mm` (`mm`, strictly `> 0`). |
+| `severity` | `integer (int32)` | Yes | Subjective/clinical severity score in `1..=5`. |
+| `status` | `ResolutionStatus` | No | Follow-up symptom resolution tracking status. |
+| `symptom` | `SymptomType` | Yes | Clinical symptom classification. |
+| `timestamp` | `string` | Yes | ISO-8601 timestamp string recording when the symptom was logged. |
+
+#### `ClinicalId`
+
+Pure-Rust deterministic 128-bit clinical identifier serialized as an RFC 4122 UUID string. Generated deterministically from [`DeterministicRng`] without OS entropy or `uuid`/`getrandom` dependencies so tests, benchmarks, and `wasm32-unknown-unknown` builds remain reproducible.
+
+Schema type: `string (uuid)`
+
 #### `ClinicalParams`
 
 Clinician-facing parameters exposed across Steps 2-4.
@@ -310,22 +339,58 @@ Clinician-facing parameters exposed across Steps 2-4.
 | :--- | :--- | :--- | :--- |
 | `advanced` | `AdvancedParams` | Yes | Collapsible advanced tolerances. |
 | `bony_relief_softness` | `number (double)` | Yes | Relief softness over bony prominences (`0.0..=1.0`). |
+| `comfort_brim` | `ComfortBrimSpec` | No | Multi-posture proximal comfort brim parameters (`transition_band_mm`, `flare_mm`, `target_topology`). |
+| `comfort_brim_enabled` | `boolean` | No | Enables C^2 smoothstep5 proximal comfort brim & `<= 42 deg` flare on TT/TF liners. |
+| `comfort_brim_sector` | `ComfortBrimSectorPreset` | No | High-flexion sector preset applied to [`Self::comfort_brim`]. |
 | `device_kind` | `DeviceKind` | Yes | — |
 | `include_rigid_socket` | `boolean` | Yes | Whether to synthesize the coupled rigid outer socket alongside the TPU liner. |
 | `liner_material` | `LinerMaterialProfile` | Yes | TPU filament profile for the liner. |
+| `liner_pigment_policy` | `PigmentPolicy` | No | Skin-contact filament pigment policy (`UndyedNatural` ISO 10993 vs `Pigmented`). |
 | `liner_skin_mode` | `LinerSkinOption` | Yes | Open-cell washable channels vs. dual soft-skin membrane with distal drainage. |
 | `liner_thickness_mm` | `number (double)` | Yes | Compliant liner radial wall thickness (`mm`). |
 | `nozzle_mm` | `number (double)` | Yes | Desktop FFF extruder nozzle diameter (`mm`). |
 | `slicer_target` | `SlicerTarget` | Yes | Target desktop slicer schema (`OrcaSlicer` or `PrusaSlicer`). |
 | `socket_material` | `SocketMaterialProfile` | Yes | Structural filament profile for the rigid outer socket. |
 | `socket_wall_mm` | `number (double)` | Yes | Structural rigid outer socket wall thickness (`mm`). |
+| `splint` | `SplintParams` | No | Open-lattice upper-limb splint configuration (`op-orthotics`). |
 | `volume_swing_accommodation` | `number (double)` | Yes | Posterior calf volume-swing accommodation (`0.0..=1.0`). |
+
+#### `ComfortBrimSectorPreset`
+
+High-flexion proximal sector preset for [`ComfortBrimSpec`].
+
+Enum values: `AutoByDevice`, `PosteriorPopliteal`, `AnteriorMedialGroin`, `Both`, `None`
+
+#### `ComfortBrimSpec`
+
+Validated specification for a multi-posture proximal comfort brim (`I2-008` / `I2-009`).
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `flare_mm` | `number (double)` | No | Outward proximal edge flare radial excursion (`mm`, in `[1.5, 3.0]`). |
+| `flexion_sectors` | `array<FlexionSectorTag>` | No | Tagged anatomical high-flexion sectors receiving boosted compliance/topology shift. |
+| `min_density` | `number (double)` | No | Minimum relative lattice density at the proximal edge (`[0.15, 0.35]`). |
+| `sector_boost` | `number (double)` | No | Extra compliance/topology shift boost in tagged high-flexion sectors (`[0.0, 1.0]`). |
+| `target_topology` | `BrimTargetTopology` | No | Target compliant unit-cell topology in the comfort brim band. |
+| `transition_band_mm` | `number (double)` | No | Axial transition band downward from the trimline (`mm`, in `[20.0, 30.0]`). |
+
+#### `DensityOverrideTerm`
+
+Localized radial relative-density override term (`IntervalField`-sound) driven by a clinical pin. Evaluates `density_delta * kernel(\|\|p - center_mm\|\|, radius_mm)` so negative `density_delta` softens the liner locally (e.g., `-0.15` over a `BonyPain` pin) while preserving conservative interval bounds for `fidget` and FEA density queries.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `annotation_id` | `null \| ClinicalId` | No | — |
+| `center_mm` | `array<number (double)>` | Yes | Override center in millimeters (`mm`, right-handed Z-up). |
+| `density_delta` | `number (double)` | Yes | Relative lattice density delta in `[-1.0, 1.0]` (e.g., `-0.15` for `-15%` local density). |
+| `kernel` | `RbfKernel` | No | Monotonically non-increasing radial falloff kernel. |
+| `radius_mm` | `number (double)` | Yes | Characteristic influence radius (`mm`, strictly `> 0`). |
 
 #### `DeviceKind`
 
 Supported prosthetic/orthotic device archetypes.
 
-Enum values: `Transtibial`, `Transfemoral`, `Afo`
+Enum values: `Transtibial`, `Transfemoral`, `Afo`, `UpperLimbSplint`
 
 #### `DfmReport`
 
@@ -389,16 +454,88 @@ Configuration for [`validate_fff_part`].
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `bed_contact_tol_mm` | `number (double)` | Yes | Vertical tolerance above `z_min` (`mm`) for faces resting flat on the build plate. |
+| `bed_parallel_normal_z` | `number (double)` | No | Minimum `\|normal.z\|` threshold classifying a face as bed-parallel (`(0.0, 1.0]`, default `0.5`). |
 | `check_open_drainage` | `boolean` | Yes | Whether to run 3D void-connectivity open-drainage verification (`true` by default). |
 | `distal_zone_height_mm` | `number (double)` | Yes | Axial height above `z_min` (`mm`) defining the distal socket mount zone. |
 | `drainage_voxel_mm` | `number (double)` | Yes | Voxel pitch (`mm`) for open-drainage flood-fill (<= `min_wall_mm` prevents diagonal tunneling). |
+| `layer_height_mm` | `number (double)` | No | FFF layer height (`mm`, default `0.2 mm`) used for Z-layered feather thickness checks. |
 | `max_overhang_deg` | `number (double)` | Yes | Maximum self-supporting overhang angle from vertical `+Z` (`deg`, e.g. `50.0 deg`). |
 | `max_overhang_fraction` | `number (double)` | Yes | Maximum allowed non-bed surface-area fraction exceeding `max_overhang_deg` (`[0.0, 1.0]`). |
 | `max_thin_area_fraction` | `number (double)` | Yes | Maximum allowed surface-area fraction below `min_wall_mm` (`[0.0, 1.0]`). |
 | `min_distal_wall_mm` | `number \| null` | No | Optional minimum solid distal wall / pyramid-mount ligament thickness (`mm`, ISO 10328). |
+| `min_feather_edge_mm` | `number \| null` | No | Optional Z-layered perimeter feather minimum thickness (`>= 3 * layer_height_mm`) allowed on bed-parallel faces (`\|normal.z\| >= bed_parallel_normal_z`) for [`PartRole::VolumeShim`]. |
 | `min_wall_mm` | `number (double)` | Yes | Minimum required wall/strut thickness (`mm`; must be `>= 2.0 * nozzle_mm`). |
 | `nozzle_mm` | `number (double)` | Yes | Extruder nozzle diameter (`mm`, e.g. `0.4 mm`). |
-| `role` | `PartRole` | Yes | Part role (`Liner`, `RigidSocket`, or `Generic`). |
+| `role` | `PartRole` | Yes | Part role (`Liner`, `RigidSocket`, `VolumeShim`, or `Generic`). |
+
+#### `FitHistoryEntry`
+
+Versioned liner/socket export record linking exported revisions to clinical annotations.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `annotation_ids` | `array<ClinicalId>` | No | Annotations addressed or observed during this fit iteration. |
+| `export_version` | `string` | Yes | Human-readable export version label (e.g., `"v1.0"`, `"liner-r2"`). |
+| `id` | `ClinicalId` | Yes | Unique deterministic fit-history entry identifier. |
+| `notes` | `string` | No | Summary clinical notes for this revision. |
+| `recipe_hash` | `string \| null` | No | Optional deterministic recipe hash or revision digest for traceability. |
+| `timestamp` | `string` | Yes | ISO-8601 timestamp string when the export/fit iteration was recorded. |
+
+#### `FlexionSectorTag`
+
+Anatomical high-flexion sector tag around the proximal trimline circumference.
+
+Union variants:
+
+- `'PosteriorPopliteal'`
+- `'AnteriorMedialGroin'`
+- `object`
+
+#### `FlushabilityConfig`
+
+Configuration for [`validate_sdf_flushability`].
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `bounds_max` | `array<number (double)>` | Yes | Maximum bounding box corner (`mm`). |
+| `bounds_min` | `array<number (double)>` | Yes | Minimum bounding box corner (`mm`). |
+| `liner_thickness_mm` | `number (double)` | Yes | Target liner shell thickness (`mm`, e.g. `6.0 mm`). Voxels with `0 <= limb_sdf(p) <= liner_thickness_mm` belong to the shell envelope. |
+| `max_isolated_speck_voxels` | `integer` | Yes | Maximum isolated blind void component size ignored as sub-voxel surface staircase noise (default `2`; cavities strictly larger than this fail with [`OpError::TrappedVoidDetected`]). |
+| `min_flushable_void_fraction` | `number (double)` | Yes | Minimum fraction (`[0.0, 1.0]`) of interior shell void reachable via channels of diameter `>= min_hydraulic_pore_mm` (default `0.85`). |
+| `min_hydraulic_pore_mm` | `number (double)` | Yes | Minimum required effective hydraulic pore diameter (`mm`, default `2.0 mm`). |
+| `voxel_size_mm` | `number (double)` | Yes | Voxel sampling pitch (`mm`; default `0.5 mm` native, `1.2-1.5 mm` coarse WASM). |
+
+#### `FlushabilityReport`
+
+Quantitative flushability & hydraulic pore report returned by [`validate_sdf_flushability`].
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `active_bricks` | `integer` | Yes | Number of mixed `8x8x8` bit-packed bricks evaluated voxel-by-voxel. |
+| `drained_void_voxels` | `integer` | Yes | Interior shell void voxels reachable from the exterior (6-connected). |
+| `elapsed_ms` | `number (double)` | Yes | Wall-clock validation elapsed time (`ms`, `0.0` on `wasm32`). |
+| `flushable_void_fraction` | `number (double)` | Yes | Fraction (`[0.0, 1.0]`) of interior shell void voxels reachable via `>= min_hydraulic_pore_mm` pathways. |
+| `interior_void_voxels` | `integer` | Yes | Total void voxels inside the shell envelope (`0 <= limb_sdf <= liner_thickness_mm`). |
+| `min_channel_diameter_mm` | `number (double)` | Yes | Minimum measured effective hydraulic pore/channel diameter (`mm`). |
+| `total_bricks` | `integer` | Yes | Total `8x8x8` bricks spanning the padded grid. |
+| `trapped_components` | `integer` | Yes | Number of disconnected blind trapped cavity components. |
+| `trapped_void_voxels` | `integer` | Yes | Trapped blind-pocket void voxels exceeding `max_isolated_speck_voxels`. |
+| `voxel_size_mm` | `number (double)` | Yes | Sampling voxel pitch (`mm`). |
+
+#### `GeneratedShimKitSummary`
+
+Summary of a synthesized `1mm / 2mm / 3mm` snap-in volume shim kit and single-plate `.3mf` export.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `center_mm` | `Vec3` | Yes | — |
+| `dfm_passed` | `boolean` | Yes | — |
+| `dfm_reports` | `array<DfmReport>` | Yes | — |
+| `embossed_labels` | `array<string>` | Yes | — |
+| `packed_part_names` | `array<string>` | Yes | — |
+| `region_label` | `string` | Yes | — |
+| `subtended_arc_deg` | `number (double)` | Yes | — |
+| `surface_area_mm2` | `number (double)` | Yes | — |
 
 #### `KeywaySpec`
 
@@ -490,7 +627,28 @@ Portable, deterministic O&P modification recipe (`.oprecipe.json` v0.1).
 
 Target O&P part role determining DFM rule thresholds.
 
-Enum values: `Liner`, `RigidSocket`, `Generic`
+Enum values: `Liner`, `RigidSocket`, `VolumeShim`, `Generic`
+
+#### `PendingShimRegion`
+
+Candidate compensating snap-in volume-shim region queued by longitudinal atrophy diffing (`Delta d < -1.5 mm`) or slippage pins for Step 3/4 shim-kit generation.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `center_mm` | `Vec3` | Yes | Geometric centroid of the patch vertices (`mm`). |
+| `label` | `string` | Yes | — |
+| `mean_dev_mm` | `number (double)` | Yes | Mean signed surface deviation across the patch (`mm`). |
+| `min_dev_mm` | `number (double)` | Yes | Most negative signed surface deviation inside the patch (`mm`). |
+| `radius_mm` | `number (double)` | Yes | Bounding radius from `center_mm` across patch vertices (`mm`). |
+| `threshold_mm` | `number (double)` | Yes | Signed deviation threshold (`mm`, e.g. `-1.5`) used to extract this patch. |
+| `vertex_indices` | `array<integer>` | Yes | Baseline mesh vertex indices belonging to this connected compensating patch. |
+| `z_bounds_mm` | `array<number (double)>` | Yes | Axial Z span `[z_min, z_max]` (`mm`). |
+
+#### `PigmentPolicy`
+
+Filament pigment / colorant policy for skin-contact O&P devices.
+
+Enum values: `UndyedNatural`, `Pigmented`
 
 #### `PrintProfileMetadata`
 
@@ -498,12 +656,14 @@ Slicer print profile metadata embedded into exported `.3mf` archives.
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
+| `biocompatibility_standard` | `string \| null` | No | Optional biocompatibility standard identifier (e.g. `"ISO 10993-5 / ISO 10993-10"`). |
 | `infill_pct` | `integer (int32)` | Yes | Sparse infill percentage (`0..=100`). |
 | `layer_height_mm` | `number (double)` | Yes | Recommended layer height (`mm`). |
 | `material_tag` | `string` | Yes | Material profile tag (`"TPU 85A"`, `"TPU 95A"`, `"PETG"`, `"PA-CF"`). |
 | `nozzle_mm` | `number (double)` | Yes | Recommended nozzle diameter (`mm`). |
 | `part_name` | `string` | Yes | Logical object/part name inside the `.3mf` assembly. |
 | `perimeters` | `integer (int32)` | Yes | Wall perimeters / loops count. |
+| `pigment_policy` | `PigmentPolicy` | No | Filament pigment policy (`UndyedNatural` by default for skin-contact TPU). |
 | `seam_position` | `SeamPosition` | Yes | Z-seam placement policy. |
 | `support_enabled` | `boolean` | Yes | Whether slicer auto-supports are enabled (default `false` for self-supporting FFF). |
 
@@ -513,12 +673,17 @@ Portable JSON manifest persisted inside `.opproj/project.json` and WASM snapshot
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
+| `annotations` | `array<ClinicalAnnotation>` | No | — |
 | `fea_summary` | `null \| FeaOptimizationSummary` | No | — |
+| `fit_history` | `array<FitHistoryEntry>` | No | — |
+| `flushability_report` | `null \| FlushabilityReport` | No | — |
 | `landmarks` | `map<string, Vec3>` | Yes | — |
 | `params` | `ClinicalParams` | Yes | — |
+| `pending_shim_regions` | `array<PendingShimRegion>` | No | — |
 | `project_name` | `string` | Yes | — |
 | `qa_report` | `null \| ScanQaReport` | No | — |
 | `schema_version` | `string` | Yes | — |
+| `shim_kit_summary` | `null \| GeneratedShimKitSummary` | No | — |
 | `status_message` | `string` | Yes | — |
 | `step` | `WizardStep` | Yes | — |
 
@@ -528,13 +693,22 @@ Self-contained JSON-serializable snapshot used for portable export/import on WAS
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
+| `active_shim_detents` | `array<object>` | No | — |
 | `baseline_recipe` | `null \| OpRecipe` | No | — |
 | `canonical_stl_b64_or_bytes` | `array \| null` | No | — |
 | `liner_stl_bytes` | `array \| null` | No | — |
 | `manifest` | `ProjectManifest` | Yes | — |
 | `recipe` | `null \| OpRecipe` | No | — |
 | `rectified_stl_bytes` | `array \| null` | No | — |
+| `shim_meshes_stl_bytes` | `array<array<integer (int32)>>` | No | — |
+| `shim_plate_3mf_bytes` | `array \| null` | No | — |
 | `socket_stl_bytes` | `array \| null` | No | — |
+
+#### `RbfKernel`
+
+Radial basis kernel shape for anatomical landmark fields.
+
+Enum values: `Gaussian`, `CompactWendlandC2`
 
 #### `RepairReport`
 
@@ -548,6 +722,12 @@ Summary of automated mesh cleanup and topological repairs.
 | `holes_filled` | `integer` | Yes | — |
 | `warnings` | `array<string>` | Yes | — |
 | `welded_vertices_removed` | `integer` | Yes | — |
+
+#### `ResolutionStatus`
+
+Resolution lifecycle status for a [`ClinicalAnnotation`].
+
+Enum values: `Open`, `Improved`, `Resolved`
 
 #### `RetentionBrimSpec`
 
@@ -606,6 +786,54 @@ Enum values: `OrcaSlicer`, `PrusaSlicer`
 Structural rigid outer socket filament profile tag.
 
 Enum values: `Petg`, `PaCf`
+
+#### `SplintMaterialOption`
+
+FFF polymer profile for [`DeviceKind::UpperLimbSplint`].
+
+Enum values: `Petg`, `Tpu95A`
+
+#### `SplintParams`
+
+Clinician parameters for open-lattice upper-limb splints (`op-orthotics`).
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `cell_size_mm` | `number (double)` | Yes | — |
+| `inner_clearance_mm` | `number (double)` | Yes | — |
+| `material` | `SplintMaterialOption` | Yes | — |
+| `pattern` | `SplintPatternOption` | Yes | — |
+| `relative_density` | `number (double)` | Yes | — |
+| `rim_width_mm` | `number (double)` | Yes | — |
+| `side` | `SplintSideOption` | Yes | — |
+| `wall_thickness_mm` | `number (double)` | Yes | — |
+
+#### `SplintPatternOption`
+
+Open-lattice perforation topology for [`DeviceKind::UpperLimbSplint`].
+
+Enum values: `Gyroid`, `DiamondVoronoi`
+
+#### `SplintSideOption`
+
+Laterality for [`DeviceKind::UpperLimbSplint`].
+
+Enum values: `Left`, `Right`
+
+#### `SuggestedAdjustment`
+
+Non-destructive CAD/CAM adjustment suggested for a [`ClinicalAnnotation`].
+
+Union variants:
+
+- `object`
+- `object`
+
+#### `SymptomType`
+
+Patient-reported or clinician-observed socket/liner fit symptom category.
+
+Enum values: `Redness`, `Blister`, `BonyPain`, `Pinching`, `Slippage`
 
 #### `TriMesh`
 

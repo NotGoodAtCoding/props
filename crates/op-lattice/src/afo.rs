@@ -576,6 +576,54 @@ impl<S: IntervalField, L: IntervalField> ScalarField for AfoLinerField<S, L> {
         }
         env.max(self.eval_core(p, d, trim_val, lat))
     }
+
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        out.clear();
+        out.resize(points.len(), 0.0);
+
+        let mut active_indices = Vec::new();
+        let mut active_points = Vec::new();
+        let mut active_d = Vec::new();
+        let mut active_trim = Vec::new();
+        let mut active_env = Vec::new();
+
+        for (i, &p) in points.iter().enumerate() {
+            let d = self.limb_sdf.eval(p);
+            if !d.is_finite() {
+                out[i] = f64::NAN;
+                continue;
+            }
+            let trim_val = self.trim.eval(p);
+            let shell = (-d).max(d - self.config.liner_thickness_mm);
+            let env = shell.max(trim_val);
+            if !env.is_finite() || env > 0.0 {
+                out[i] = env;
+                continue;
+            }
+            active_indices.push(i);
+            active_points.push(p);
+            active_d.push(d);
+            active_trim.push(trim_val);
+            active_env.push(env);
+        }
+
+        if !active_points.is_empty() {
+            let mut lat_vals = Vec::with_capacity(active_points.len());
+            self.lattice.eval_slice_into(&active_points, &mut lat_vals);
+            for (((idx, d), (trim_val, env)), lat) in active_indices
+                .into_iter()
+                .zip(active_d)
+                .zip(active_trim.into_iter().zip(active_env))
+                .zip(lat_vals)
+            {
+                if !lat.is_finite() {
+                    out[idx] = f64::NAN;
+                } else {
+                    out[idx] = env.max(self.eval_core(points[idx], d, trim_val, lat));
+                }
+            }
+        }
+    }
 }
 
 impl<S: IntervalField, L: IntervalField> IntervalField for AfoLinerField<S, L> {

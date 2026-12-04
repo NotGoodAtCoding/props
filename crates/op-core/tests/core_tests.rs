@@ -422,3 +422,76 @@ fn density_override_term_interval_soundness_and_validation() {
         Err(OpError::InvalidParameter { .. })
     ));
 }
+
+#[test]
+fn edge_topology_csr_matches_exact_manifold_boundary_winding_and_degenerate_counts() {
+    let cube = unit_cube_mesh(10.0);
+    let cube_topo = cube.edge_topology();
+    assert_eq!(cube_topo.boundary_edges, 0);
+    assert_eq!(cube_topo.non_manifold_edges, 0);
+    assert_eq!(cube_topo.winding_mismatches, 0);
+    assert_eq!(cube_topo.degenerate_faces, 0);
+
+    // Single open triangle has 3 boundary edges.
+    let single_tri = TriMesh::try_new(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.0),
+        ],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let single_topo = single_tri.edge_topology();
+    assert_eq!(single_topo.boundary_edges, 3);
+    assert_eq!(single_topo.non_manifold_edges, 0);
+    assert_eq!(single_topo.winding_mismatches, 0);
+    assert_eq!(single_topo.degenerate_faces, 0);
+
+    // Two triangles sharing an edge with opposite orientation -> manifold open quad (4 boundary edges).
+    let quad_verts = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(10.0, 10.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+    ];
+    let quad_consistent = TriMesh::try_new(quad_verts.clone(), vec![[0, 1, 2], [0, 2, 3]]).unwrap();
+    let qc_topo = quad_consistent.edge_topology();
+    assert_eq!(qc_topo.boundary_edges, 4);
+    assert_eq!(qc_topo.non_manifold_edges, 0);
+    assert_eq!(qc_topo.winding_mismatches, 0);
+    assert_eq!(qc_topo.degenerate_faces, 0);
+
+    // Same winding on shared edge (0 -> 2 in both faces) -> 1 winding mismatch, 4 boundary edges.
+    let quad_flipped = TriMesh::try_new(quad_verts.clone(), vec![[0, 1, 2], [0, 3, 2]]).unwrap();
+    let qf_topo = quad_flipped.edge_topology();
+    assert_eq!(qf_topo.boundary_edges, 4);
+    assert_eq!(qf_topo.non_manifold_edges, 0);
+    assert_eq!(qf_topo.winding_mismatches, 1);
+    assert_eq!(qf_topo.degenerate_faces, 0);
+
+    // Three triangles sharing edge (0, 1) -> 1 non-manifold edge.
+    let fan_verts = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::new(0.0, -10.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+    ];
+    let fan = TriMesh::try_new(fan_verts, vec![[0, 1, 2], [1, 0, 3], [0, 1, 4]]).unwrap();
+    let fan_topo = fan.edge_topology();
+    assert_eq!(fan_topo.non_manifold_edges, 1);
+
+    // Degenerate zero-area & repeated-vertex triangles.
+    let degen = TriMesh::try_new(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ],
+        vec![[0, 1, 2], [0, 0, 1]],
+    )
+    .unwrap();
+    let degen_topo = degen.edge_topology();
+    assert_eq!(degen_topo.degenerate_faces, 2);
+}

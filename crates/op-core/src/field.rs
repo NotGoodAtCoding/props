@@ -13,6 +13,18 @@ use crate::error::{OpError, OpResult};
 pub trait ScalarField: Send + Sync {
     /// Evaluates the field at point `p` (`mm`).
     fn eval(&self, p: Point3<f64>) -> f64;
+
+    /// Evaluates the field at every point in `points`, overwriting `out`.
+    ///
+    /// Default implementation calls [`ScalarField::eval`] pointwise; fields backed by SIMD/JIT
+    /// evaluators override this for high-throughput batch evaluation.
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        out.clear();
+        out.reserve(points.len());
+        for &p in points {
+            out.push(self.eval(p));
+        }
+    }
 }
 
 /// Scalar field with conservative axis-aligned bounding-box interval evaluation.
@@ -97,6 +109,11 @@ impl<T: ScalarField + ?Sized> ScalarField for Arc<T> {
     fn eval(&self, p: Point3<f64>) -> f64 {
         (**self).eval(p)
     }
+
+    #[inline]
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        (**self).eval_slice_into(points, out);
+    }
 }
 
 impl<T: IntervalField + ?Sized> IntervalField for Arc<T> {
@@ -110,6 +127,11 @@ impl<T: ScalarField + ?Sized> ScalarField for Box<T> {
     #[inline]
     fn eval(&self, p: Point3<f64>) -> f64 {
         (**self).eval(p)
+    }
+
+    #[inline]
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        (**self).eval_slice_into(points, out);
     }
 }
 
@@ -154,6 +176,11 @@ impl<F: ScalarField> ScalarField for LipschitzIntervalField<F> {
     #[inline]
     fn eval(&self, p: Point3<f64>) -> f64 {
         self.field.eval(p)
+    }
+
+    #[inline]
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        self.inner().eval_slice_into(points, out);
     }
 }
 

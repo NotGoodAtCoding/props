@@ -13,12 +13,14 @@ This file defines mandatory engineering rules, compilation gates, and verificati
 └── crates/
     ├── op-core/           # Units (mm, N, MPa), OpError, ScalarField, IntervalField, LinerSocketInterface, TriMesh
     ├── op-rectify/        # Stage 1 kernel + optional `sdf` feature (parry3d BVH & 1-Lipschitz SDFs)
-    ├── op-lattice/        # fidget implicit unit cells, SDF interval bridge, modular liner & rigid socket
-    ├── op-mfg/            # Desktop FFF DFM gatekeeper, drainage & ISO 10328 distal wall checks, 3MF/STL, carver CAM
+    ├── op-lattice/        # fidget implicit unit cells, SDF interval bridge, modular liner, comfort brim & volume shims
+    ├── op-mfg/            # Desktop FFF DFM gatekeeper, sparse 0.5 mm hygiene flood-fill, ISO 10328/10993, 3MF/STL, carver CAM
+    ├── op-orthotics/      # Upper-limb open-lattice splints, synthetic forearm fixture, Gothic-arch trimlines & strap slots
     ├── op-fem-core/       # Lean FEM (F-bar P1 tet & Q1 SRI hex; linear elastic & Neo-Hookean) on faer + nalgebra
     ├── op-rve/            # Periodic voxel RVE homogenization & pre-baked orthotropic lookup table
     ├── op-macro-fea/      # Radial-extruded liner FEA, Winkler soft-tissue limb, rigid socket contact & optimizer
     ├── op-ui/             # Dual-target eframe/egui + wgpu 3D clinician wizard (native + wasm32-unknown-unknown)
+    ├── op-cli/            # Headless CLI pipelines (qa, rectify, compare, build, hygiene, shims, splint)
     └── op-core-wasm/      # Preserved thin wasm-bindgen Stage 1 facade (`sdf` disabled; < 1.2 MB .wasm)
 ```
 
@@ -39,10 +41,10 @@ This file defines mandatory engineering rules, compilation gates, and verificati
 - Do not rely on non-deterministic OS entropy (`rand::thread_rng()` / `OsRng`) or iteration over randomized `HashMap` ordering in geometry, FEM, or regression outputs.
 
 ### 3.3 Dual-Target Compilation Gates (Native + WASM)
-Any change touching dual-target crates (`op-core`, `op-rectify`, `op-lattice`, `op-mfg`, `op-ui`, `op-core-wasm`) must pass both native tests and `wasm32-unknown-unknown` compilation checks:
+Any change touching dual-target crates (`op-core`, `op-rectify`, `op-lattice`, `op-mfg`, `op-orthotics`, `op-ui`, `op-core-wasm`) must pass both native tests and `wasm32-unknown-unknown` compilation checks:
 - `op-core`, `op-mfg`: Pure Rust, `wasm32-unknown-unknown`-clean by default; gate `rayon` behind native-only `#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]`.
 - `op-rectify`: Gate `parry3d` behind the `sdf` feature (without `simd-nightly`); `op-core-wasm` must depend on `op-rectify` with `default-features = false`.
-- `op-lattice`: Gate `fidget::jit` and `rayon` behind `native`; `--no-default-features` must build cleanly on `wasm32-unknown-unknown` using `fidget::vm` single-threaded (no `SharedArrayBuffer` or COOP/COEP headers required).
+- `op-lattice`, `op-orthotics`: Gate `fidget::jit` and `rayon` behind `native`; `--no-default-features` must build cleanly on `wasm32-unknown-unknown` using `fidget::vm` single-threaded (no `SharedArrayBuffer` or COOP/COEP headers required).
 - `op-rve`: Must compile under `--no-default-features --target wasm32-unknown-unknown` exposing the embedded pre-baked lookup table (`include_bytes!`).
 - `op-ui`: Must compile for native desktop and `wasm32-unknown-unknown` (`wgpu` with WebGL2-compatible vertex/normal/scalar attribute buffers—no compute/storage buffers). All browser lattice meshing must run via a frame-budgeted time-sliced job runner (`<= 8 ms/frame`).
 

@@ -75,6 +75,14 @@
           }
         }
       },
+      "BrimTargetTopology": {
+        "type": "string",
+        "description": "Target compliant unit-cell family for the proximal comfort brim transition zone.",
+        "enum": [
+          "ReEntrantAuxetic",
+          "Gyroid"
+        ]
+      },
       "CarverCamResult": {
         "type": "object",
         "description": "Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.",
@@ -129,6 +137,83 @@
           }
         }
       },
+      "ClinicalAnnotation": {
+        "type": "object",
+        "description": "Clinician-pinned 3D anatomical symptom annotation mapped onto the limb/liner surface.",
+        "required": [
+          "id",
+          "timestamp",
+          "position_mm",
+          "radius_mm",
+          "symptom",
+          "severity"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/ClinicalId",
+            "description": "Unique deterministic annotation identifier."
+          },
+          "linked_export_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional liner/socket export version tag associated with this pin."
+          },
+          "linked_modifier_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClinicalId",
+                "description": "Optional linked non-destructive recipe modifier identifier generated for this pin."
+              }
+            ]
+          },
+          "notes": {
+            "type": "string",
+            "description": "Free-text clinical notes."
+          },
+          "position_mm": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "3D anatomical surface coordinate (`mm`, right-handed Z-up)."
+          },
+          "radius_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Affected influence radius around `position_mm` (`mm`, strictly `> 0`)."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Subjective/clinical severity score in `1..=5`.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/ResolutionStatus",
+            "description": "Follow-up symptom resolution tracking status."
+          },
+          "symptom": {
+            "$ref": "#/components/schemas/SymptomType",
+            "description": "Clinical symptom classification."
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "ISO-8601 timestamp string recording when the symptom was logged."
+          }
+        }
+      },
+      "ClinicalId": {
+        "type": "string",
+        "format": "uuid",
+        "description": "Pure-Rust deterministic 128-bit clinical identifier serialized as an RFC 4122 UUID string.\n\nGenerated deterministically from [`DeterministicRng`] without OS entropy or `uuid`/`getrandom`\ndependencies so tests, benchmarks, and `wasm32-unknown-unknown` builds remain reproducible.",
+        "example": "550e8400-e29b-41d4-a716-446655440000"
+      },
       "ClinicalParams": {
         "type": "object",
         "description": "Clinician-facing parameters exposed across Steps 2-4.",
@@ -156,6 +241,18 @@
             "format": "double",
             "description": "Relief softness over bony prominences (`0.0..=1.0`)."
           },
+          "comfort_brim": {
+            "$ref": "#/components/schemas/ComfortBrimSpec",
+            "description": "Multi-posture proximal comfort brim parameters (`transition_band_mm`, `flare_mm`, `target_topology`)."
+          },
+          "comfort_brim_enabled": {
+            "type": "boolean",
+            "description": "Enables C^2 smoothstep5 proximal comfort brim & `<= 42 deg` flare on TT/TF liners."
+          },
+          "comfort_brim_sector": {
+            "$ref": "#/components/schemas/ComfortBrimSectorPreset",
+            "description": "High-flexion sector preset applied to [`Self::comfort_brim`]."
+          },
           "device_kind": {
             "$ref": "#/components/schemas/DeviceKind"
           },
@@ -166,6 +263,10 @@
           "liner_material": {
             "$ref": "#/components/schemas/LinerMaterialProfile",
             "description": "TPU filament profile for the liner."
+          },
+          "liner_pigment_policy": {
+            "$ref": "#/components/schemas/PigmentPolicy",
+            "description": "Skin-contact filament pigment policy (`UndyedNatural` ISO 10993 vs `Pigmented`)."
           },
           "liner_skin_mode": {
             "$ref": "#/components/schemas/LinerSkinOption",
@@ -194,10 +295,106 @@
             "format": "double",
             "description": "Structural rigid outer socket wall thickness (`mm`)."
           },
+          "splint": {
+            "$ref": "#/components/schemas/SplintParams",
+            "description": "Open-lattice upper-limb splint configuration (`op-orthotics`)."
+          },
           "volume_swing_accommodation": {
             "type": "number",
             "format": "double",
             "description": "Posterior calf volume-swing accommodation (`0.0..=1.0`)."
+          }
+        }
+      },
+      "ComfortBrimSectorPreset": {
+        "type": "string",
+        "description": "High-flexion proximal sector preset for [`ComfortBrimSpec`].",
+        "enum": [
+          "AutoByDevice",
+          "PosteriorPopliteal",
+          "AnteriorMedialGroin",
+          "Both",
+          "None"
+        ]
+      },
+      "ComfortBrimSpec": {
+        "type": "object",
+        "description": "Validated specification for a multi-posture proximal comfort brim (`I2-008` / `I2-009`).",
+        "properties": {
+          "flare_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Outward proximal edge flare radial excursion (`mm`, in `[1.5, 3.0]`)."
+          },
+          "flexion_sectors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlexionSectorTag"
+            },
+            "description": "Tagged anatomical high-flexion sectors receiving boosted compliance/topology shift."
+          },
+          "min_density": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum relative lattice density at the proximal edge (`[0.15, 0.35]`)."
+          },
+          "sector_boost": {
+            "type": "number",
+            "format": "double",
+            "description": "Extra compliance/topology shift boost in tagged high-flexion sectors (`[0.0, 1.0]`)."
+          },
+          "target_topology": {
+            "$ref": "#/components/schemas/BrimTargetTopology",
+            "description": "Target compliant unit-cell topology in the comfort brim band."
+          },
+          "transition_band_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Axial transition band downward from the trimline (`mm`, in `[20.0, 30.0]`)."
+          }
+        }
+      },
+      "DensityOverrideTerm": {
+        "type": "object",
+        "description": "Localized radial relative-density override term (`IntervalField`-sound) driven by a clinical pin.\n\nEvaluates `density_delta * kernel(||p - center_mm||, radius_mm)` so negative `density_delta`\nsoftens the liner locally (e.g., `-0.15` over a `BonyPain` pin) while preserving conservative\ninterval bounds for `fidget` and FEA density queries.",
+        "required": [
+          "center_mm",
+          "radius_mm",
+          "density_delta"
+        ],
+        "properties": {
+          "annotation_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClinicalId",
+                "description": "Optional originating clinical annotation ID."
+              }
+            ]
+          },
+          "center_mm": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Override center in millimeters (`mm`, right-handed Z-up)."
+          },
+          "density_delta": {
+            "type": "number",
+            "format": "double",
+            "description": "Relative lattice density delta in `[-1.0, 1.0]` (e.g., `-0.15` for `-15%` local density)."
+          },
+          "kernel": {
+            "$ref": "#/components/schemas/RbfKernel",
+            "description": "Monotonically non-increasing radial falloff kernel."
+          },
+          "radius_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Characteristic influence radius (`mm`, strictly `> 0`)."
           }
         }
       },
@@ -207,7 +404,8 @@
         "enum": [
           "Transtibial",
           "Transfemoral",
-          "Afo"
+          "Afo",
+          "UpperLimbSplint"
         ]
       },
       "DfmReport": {
@@ -424,6 +622,11 @@
             "format": "double",
             "description": "Vertical tolerance above `z_min` (`mm`) for faces resting flat on the build plate."
           },
+          "bed_parallel_normal_z": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum `|normal.z|` threshold classifying a face as bed-parallel (`(0.0, 1.0]`, default `0.5`)."
+          },
           "check_open_drainage": {
             "type": "boolean",
             "description": "Whether to run 3D void-connectivity open-drainage verification (`true` by default)."
@@ -437,6 +640,11 @@
             "type": "number",
             "format": "double",
             "description": "Voxel pitch (`mm`) for open-drainage flood-fill (<= `min_wall_mm` prevents diagonal tunneling)."
+          },
+          "layer_height_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "FFF layer height (`mm`, default `0.2 mm`) used for Z-layered feather thickness checks."
           },
           "max_overhang_deg": {
             "type": "number",
@@ -461,6 +669,14 @@
             "format": "double",
             "description": "Optional minimum solid distal wall / pyramid-mount ligament thickness (`mm`, ISO 10328)."
           },
+          "min_feather_edge_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Optional Z-layered perimeter feather minimum thickness (`>= 3 * layer_height_mm`) allowed\non bed-parallel faces (`|normal.z| >= bed_parallel_normal_z`) for [`PartRole::VolumeShim`]."
+          },
           "min_wall_mm": {
             "type": "number",
             "format": "double",
@@ -473,7 +689,277 @@
           },
           "role": {
             "$ref": "#/components/schemas/PartRole",
-            "description": "Part role (`Liner`, `RigidSocket`, or `Generic`)."
+            "description": "Part role (`Liner`, `RigidSocket`, `VolumeShim`, or `Generic`)."
+          }
+        }
+      },
+      "FitHistoryEntry": {
+        "type": "object",
+        "description": "Versioned liner/socket export record linking exported revisions to clinical annotations.",
+        "required": [
+          "id",
+          "export_version",
+          "timestamp"
+        ],
+        "properties": {
+          "annotation_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClinicalId"
+            },
+            "description": "Annotations addressed or observed during this fit iteration."
+          },
+          "export_version": {
+            "type": "string",
+            "description": "Human-readable export version label (e.g., `\"v1.0\"`, `\"liner-r2\"`)."
+          },
+          "id": {
+            "$ref": "#/components/schemas/ClinicalId",
+            "description": "Unique deterministic fit-history entry identifier."
+          },
+          "notes": {
+            "type": "string",
+            "description": "Summary clinical notes for this revision."
+          },
+          "recipe_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional deterministic recipe hash or revision digest for traceability."
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "ISO-8601 timestamp string when the export/fit iteration was recorded."
+          }
+        }
+      },
+      "FlexionSectorTag": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Posterior popliteal crease for transtibial (TT) liners (`-Y`, azimuth `-90 deg`, half-width `45 deg`).",
+            "enum": [
+              "PosteriorPopliteal"
+            ]
+          },
+          {
+            "type": "string",
+            "description": "Anterior-medial groin / Scarpa-ischial zone for transfemoral (TF) liners (`(-X, +Y)`, azimuth `+135 deg`, half-width `50 deg`).",
+            "enum": [
+              "AnteriorMedialGroin"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "Custom azimuthal flexion sector.",
+            "required": [
+              "Custom"
+            ],
+            "properties": {
+              "Custom": {
+                "type": "object",
+                "description": "Custom azimuthal flexion sector.",
+                "required": [
+                  "center_azimuth_deg",
+                  "half_width_deg",
+                  "weight"
+                ],
+                "properties": {
+                  "center_azimuth_deg": {
+                    "type": "number",
+                    "format": "double",
+                    "description": "Sector center azimuth around `+Z` (`deg`, `0` = `+X` lateral, `+90` = `+Y` anterior, `-90` = `-Y` posterior, `180` = `-X` medial)."
+                  },
+                  "half_width_deg": {
+                    "type": "number",
+                    "format": "double",
+                    "description": "Angular half-width (`deg`, in `(0, 180]`) over which weight tapers to `0`."
+                  },
+                  "weight": {
+                    "type": "number",
+                    "format": "double",
+                    "description": "Peak sector weight in `[0.0, 1.0]`."
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "Anatomical high-flexion sector tag around the proximal trimline circumference."
+      },
+      "FlushabilityConfig": {
+        "type": "object",
+        "description": "Configuration for [`validate_sdf_flushability`].",
+        "required": [
+          "liner_thickness_mm",
+          "voxel_size_mm",
+          "min_hydraulic_pore_mm",
+          "min_flushable_void_fraction",
+          "max_isolated_speck_voxels",
+          "bounds_min",
+          "bounds_max"
+        ],
+        "properties": {
+          "bounds_max": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Maximum bounding box corner (`mm`)."
+          },
+          "bounds_min": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Minimum bounding box corner (`mm`)."
+          },
+          "liner_thickness_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Target liner shell thickness (`mm`, e.g. `6.0 mm`).\nVoxels with `0 <= limb_sdf(p) <= liner_thickness_mm` belong to the shell envelope."
+          },
+          "max_isolated_speck_voxels": {
+            "type": "integer",
+            "description": "Maximum isolated blind void component size ignored as sub-voxel surface staircase noise\n(default `2`; cavities strictly larger than this fail with [`OpError::TrappedVoidDetected`]).",
+            "minimum": 0
+          },
+          "min_flushable_void_fraction": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum fraction (`[0.0, 1.0]`) of interior shell void reachable via channels of\ndiameter `>= min_hydraulic_pore_mm` (default `0.85`)."
+          },
+          "min_hydraulic_pore_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum required effective hydraulic pore diameter (`mm`, default `2.0 mm`)."
+          },
+          "voxel_size_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Voxel sampling pitch (`mm`; default `0.5 mm` native, `1.2-1.5 mm` coarse WASM)."
+          }
+        }
+      },
+      "FlushabilityReport": {
+        "type": "object",
+        "description": "Quantitative flushability & hydraulic pore report returned by [`validate_sdf_flushability`].",
+        "required": [
+          "trapped_void_voxels",
+          "trapped_components",
+          "min_channel_diameter_mm",
+          "flushable_void_fraction",
+          "interior_void_voxels",
+          "drained_void_voxels",
+          "active_bricks",
+          "total_bricks",
+          "voxel_size_mm",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "active_bricks": {
+            "type": "integer",
+            "description": "Number of mixed `8x8x8` bit-packed bricks evaluated voxel-by-voxel.",
+            "minimum": 0
+          },
+          "drained_void_voxels": {
+            "type": "integer",
+            "description": "Interior shell void voxels reachable from the exterior (6-connected).",
+            "minimum": 0
+          },
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double",
+            "description": "Wall-clock validation elapsed time (`ms`, `0.0` on `wasm32`)."
+          },
+          "flushable_void_fraction": {
+            "type": "number",
+            "format": "double",
+            "description": "Fraction (`[0.0, 1.0]`) of interior shell void voxels reachable via `>= min_hydraulic_pore_mm` pathways."
+          },
+          "interior_void_voxels": {
+            "type": "integer",
+            "description": "Total void voxels inside the shell envelope (`0 <= limb_sdf <= liner_thickness_mm`).",
+            "minimum": 0
+          },
+          "min_channel_diameter_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum measured effective hydraulic pore/channel diameter (`mm`)."
+          },
+          "total_bricks": {
+            "type": "integer",
+            "description": "Total `8x8x8` bricks spanning the padded grid.",
+            "minimum": 0
+          },
+          "trapped_components": {
+            "type": "integer",
+            "description": "Number of disconnected blind trapped cavity components.",
+            "minimum": 0
+          },
+          "trapped_void_voxels": {
+            "type": "integer",
+            "description": "Trapped blind-pocket void voxels exceeding `max_isolated_speck_voxels`.",
+            "minimum": 0
+          },
+          "voxel_size_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Sampling voxel pitch (`mm`)."
+          }
+        }
+      },
+      "GeneratedShimKitSummary": {
+        "type": "object",
+        "description": "Summary of a synthesized `1mm / 2mm / 3mm` snap-in volume shim kit and single-plate `.3mf` export.",
+        "required": [
+          "region_label",
+          "subtended_arc_deg",
+          "surface_area_mm2",
+          "center_mm",
+          "embossed_labels",
+          "packed_part_names",
+          "dfm_passed",
+          "dfm_reports"
+        ],
+        "properties": {
+          "center_mm": {
+            "$ref": "#/components/schemas/Vec3"
+          },
+          "dfm_passed": {
+            "type": "boolean"
+          },
+          "dfm_reports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DfmReport"
+            }
+          },
+          "embossed_labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "packed_part_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "region_label": {
+            "type": "string"
+          },
+          "subtended_arc_deg": {
+            "type": "number",
+            "format": "double"
+          },
+          "surface_area_mm2": {
+            "type": "number",
+            "format": "double"
           }
         }
       },
@@ -684,7 +1170,75 @@
         "enum": [
           "Liner",
           "RigidSocket",
+          "VolumeShim",
           "Generic"
+        ]
+      },
+      "PendingShimRegion": {
+        "type": "object",
+        "description": "Candidate compensating snap-in volume-shim region queued by longitudinal atrophy diffing\n(`Delta d < -1.5 mm`) or slippage pins for Step 3/4 shim-kit generation.",
+        "required": [
+          "label",
+          "vertex_indices",
+          "center_mm",
+          "radius_mm",
+          "threshold_mm",
+          "min_dev_mm",
+          "mean_dev_mm",
+          "z_bounds_mm"
+        ],
+        "properties": {
+          "center_mm": {
+            "$ref": "#/components/schemas/Vec3",
+            "description": "Geometric centroid of the patch vertices (`mm`)."
+          },
+          "label": {
+            "type": "string"
+          },
+          "mean_dev_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Mean signed surface deviation across the patch (`mm`)."
+          },
+          "min_dev_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Most negative signed surface deviation inside the patch (`mm`)."
+          },
+          "radius_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Bounding radius from `center_mm` across patch vertices (`mm`)."
+          },
+          "threshold_mm": {
+            "type": "number",
+            "format": "double",
+            "description": "Signed deviation threshold (`mm`, e.g. `-1.5`) used to extract this patch."
+          },
+          "vertex_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Baseline mesh vertex indices belonging to this connected compensating patch."
+          },
+          "z_bounds_mm": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Axial Z span `[z_min, z_max]` (`mm`)."
+          }
+        }
+      },
+      "PigmentPolicy": {
+        "type": "string",
+        "description": "Filament pigment / colorant policy for skin-contact O&P devices.",
+        "enum": [
+          "UndyedNatural",
+          "Pigmented"
         ]
       },
       "PrintProfileMetadata": {
@@ -701,6 +1255,13 @@
           "support_enabled"
         ],
         "properties": {
+          "biocompatibility_standard": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional biocompatibility standard identifier (e.g. `\"ISO 10993-5 / ISO 10993-10\"`)."
+          },
           "infill_pct": {
             "type": "integer",
             "format": "int32",
@@ -731,6 +1292,10 @@
             "description": "Wall perimeters / loops count.",
             "minimum": 0
           },
+          "pigment_policy": {
+            "$ref": "#/components/schemas/PigmentPolicy",
+            "description": "Filament pigment policy (`UndyedNatural` by default for skin-contact TPU)."
+          },
           "seam_position": {
             "$ref": "#/components/schemas/SeamPosition",
             "description": "Z-seam placement policy."
@@ -753,6 +1318,12 @@
           "status_message"
         ],
         "properties": {
+          "annotations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClinicalAnnotation"
+            }
+          },
           "fea_summary": {
             "oneOf": [
               {
@@ -760,6 +1331,22 @@
               },
               {
                 "$ref": "#/components/schemas/FeaOptimizationSummary"
+              }
+            ]
+          },
+          "fit_history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FitHistoryEntry"
+            }
+          },
+          "flushability_report": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FlushabilityReport"
               }
             ]
           },
@@ -774,6 +1361,12 @@
           },
           "params": {
             "$ref": "#/components/schemas/ClinicalParams"
+          },
+          "pending_shim_regions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingShimRegion"
+            }
           },
           "project_name": {
             "type": "string"
@@ -791,6 +1384,16 @@
           "schema_version": {
             "type": "string"
           },
+          "shim_kit_summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GeneratedShimKitSummary"
+              }
+            ]
+          },
           "status_message": {
             "type": "string"
           },
@@ -806,6 +1409,12 @@
           "manifest"
         ],
         "properties": {
+          "active_shim_detents": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
           "baseline_recipe": {
             "oneOf": [
               {
@@ -862,6 +1471,28 @@
               "minimum": 0
             }
           },
+          "shim_meshes_stl_bytes": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          },
+          "shim_plate_3mf_bytes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
           "socket_stl_bytes": {
             "type": [
               "array",
@@ -874,6 +1505,14 @@
             }
           }
         }
+      },
+      "RbfKernel": {
+        "type": "string",
+        "description": "Radial basis kernel shape for anatomical landmark fields.",
+        "enum": [
+          "Gaussian",
+          "CompactWendlandC2"
+        ]
       },
       "RepairReport": {
         "type": "object",
@@ -913,6 +1552,15 @@
             "minimum": 0
           }
         }
+      },
+      "ResolutionStatus": {
+        "type": "string",
+        "description": "Resolution lifecycle status for a [`ClinicalAnnotation`].",
+        "enum": [
+          "Open",
+          "Improved",
+          "Resolved"
+        ]
       },
       "RetentionBrimSpec": {
         "type": "object",
@@ -1068,6 +1716,180 @@
         "enum": [
           "Petg",
           "PaCf"
+        ]
+      },
+      "SplintMaterialOption": {
+        "type": "string",
+        "description": "FFF polymer profile for [`DeviceKind::UpperLimbSplint`].",
+        "enum": [
+          "Petg",
+          "Tpu95A"
+        ]
+      },
+      "SplintParams": {
+        "type": "object",
+        "description": "Clinician parameters for open-lattice upper-limb splints (`op-orthotics`).",
+        "required": [
+          "side",
+          "material",
+          "pattern",
+          "wall_thickness_mm",
+          "inner_clearance_mm",
+          "rim_width_mm",
+          "cell_size_mm",
+          "relative_density"
+        ],
+        "properties": {
+          "cell_size_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "inner_clearance_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "material": {
+            "$ref": "#/components/schemas/SplintMaterialOption"
+          },
+          "pattern": {
+            "$ref": "#/components/schemas/SplintPatternOption"
+          },
+          "relative_density": {
+            "type": "number",
+            "format": "double"
+          },
+          "rim_width_mm": {
+            "type": "number",
+            "format": "double"
+          },
+          "side": {
+            "$ref": "#/components/schemas/SplintSideOption"
+          },
+          "wall_thickness_mm": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "SplintPatternOption": {
+        "type": "string",
+        "description": "Open-lattice perforation topology for [`DeviceKind::UpperLimbSplint`].",
+        "enum": [
+          "Gyroid",
+          "DiamondVoronoi"
+        ]
+      },
+      "SplintSideOption": {
+        "type": "string",
+        "description": "Laterality for [`DeviceKind::UpperLimbSplint`].",
+        "enum": [
+          "Left",
+          "Right"
+        ]
+      },
+      "SuggestedAdjustment": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Localized outward Gaussian relief (`+1.5..+3.0 mm`) paired with a local lattice\ndensity softening term (`-0.10..=-0.20`).",
+            "required": [
+              "LocalRelief"
+            ],
+            "properties": {
+              "LocalRelief": {
+                "type": "object",
+                "description": "Localized outward Gaussian relief (`+1.5..+3.0 mm`) paired with a local lattice\ndensity softening term (`-0.10..=-0.20`).",
+                "required": [
+                  "modifier_id",
+                  "operation_id",
+                  "recipe_operation",
+                  "relief_offset_mm",
+                  "density_override"
+                ],
+                "properties": {
+                  "density_override": {
+                    "$ref": "#/components/schemas/DensityOverrideTerm",
+                    "description": "`IntervalField`-sound localized density softening term (`-0.10..=-0.20`)."
+                  },
+                  "modifier_id": {
+                    "$ref": "#/components/schemas/ClinicalId",
+                    "description": "Deterministic modifier identifier linked to [`ClinicalAnnotation::linked_modifier_id`]."
+                  },
+                  "operation_id": {
+                    "type": "string",
+                    "description": "Operation `\"id\"` string (`\"ann_<annotation_id>\"`) inside [`OpRecipe::operations`]."
+                  },
+                  "recipe_operation": {
+                    "type": "object",
+                    "description": "Linked `\"sculpt_stroke\"` operation ready for [`OpRecipe::upsert_operation`]."
+                  },
+                  "relief_offset_mm": {
+                    "type": "number",
+                    "format": "double",
+                    "description": "Outward Gaussian relief amplitude (`mm`, in `[1.5, 3.0]`)."
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Pistoning / volume-loss slippage flag recommending targeted snap-in volume shims.",
+            "required": [
+              "VolumeShimPatch"
+            ],
+            "properties": {
+              "VolumeShimPatch": {
+                "type": "object",
+                "description": "Pistoning / volume-loss slippage flag recommending targeted snap-in volume shims.",
+                "required": [
+                  "annotation_id",
+                  "center_mm",
+                  "radius_mm",
+                  "recommended_thicknesses_mm"
+                ],
+                "properties": {
+                  "annotation_id": {
+                    "$ref": "#/components/schemas/ClinicalId",
+                    "description": "Originating clinical annotation identifier."
+                  },
+                  "center_mm": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "format": "double"
+                    },
+                    "description": "Anatomical patch center (`mm`, right-handed Z-up)."
+                  },
+                  "radius_mm": {
+                    "type": "number",
+                    "format": "double",
+                    "description": "Patch influence radius (`mm`)."
+                  },
+                  "recommended_thicknesses_mm": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "format": "double"
+                    },
+                    "description": "Standardized snap-in shim thicknesses (`mm`)."
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "Non-destructive CAD/CAM adjustment suggested for a [`ClinicalAnnotation`]."
+      },
+      "SymptomType": {
+        "type": "string",
+        "description": "Patient-reported or clinician-observed socket/liner fit symptom category.",
+        "enum": [
+          "Redness",
+          "Blister",
+          "BonyPain",
+          "Pinching",
+          "Slippage"
         ]
       },
       "TriMesh": {

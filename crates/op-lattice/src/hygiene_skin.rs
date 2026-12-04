@@ -4,6 +4,7 @@
 //! All coordinates are in millimeters (`mm`, right-handed Z-up with `+Z` proximal).
 //! Sign convention: `< 0` inside solid, `0` on surface, `> 0` outside/void.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use nalgebra::{Point3, Vector3};
@@ -528,7 +529,7 @@ impl<S, L> HygieneSkinLiner<S, L> {
         let eff_outer = self.config.effective_outer_skin_mm();
         if eff_outer > 0.0 {
             let outer_hs = (outer_t - eff_outer) - limb_d;
-            core = smooth_min(core, outer_hs, k.min(0.75));
+            core = smooth_min(core, outer_hs, k);
         }
         if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
             let d_lo = (self.config.inner_skin_mm + 0.8).min(t - eff_outer - 0.5);
@@ -647,9 +648,8 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
         if eff_outer > 0.0 {
             let out_lo = (t + flare_lo_mm - eff_outer) - d_hi;
             let out_hi = (t + flare_hi_mm - eff_outer) - d_lo;
-            let k_out = k.min(0.75);
-            c_lo = smooth_min(c_lo, out_lo, k_out);
-            c_hi = smooth_min(c_hi, out_hi, k_out);
+            c_lo = smooth_min(c_lo, out_lo, k);
+            c_hi = smooth_min(c_hi, out_hi, k);
         }
         if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
             let d_lo_band = (self.config.inner_skin_mm + 0.8).min(t - eff_outer - 0.5);
@@ -691,6 +691,20 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
     }
 }
 
+#[derive(Default)]
+struct HygieneSliceScratch {
+    limb_ds: Vec<f64>,
+    active_indices: Vec<usize>,
+    active_points: Vec<Point3<f64>>,
+    active_limb_d: Vec<f64>,
+    lat_vals: Vec<f64>,
+}
+
+thread_local! {
+    static HYGIENE_SLICE_SCRATCH: RefCell<HygieneSliceScratch> =
+        RefCell::new(HygieneSliceScratch::default());
+}
+
 impl<S: ScalarField, L: ScalarField> ScalarField for HygieneSkinLiner<S, L> {
     #[inline]
     fn eval(&self, p: Point3<f64>) -> f64 {
@@ -706,6 +720,58 @@ impl<S: ScalarField, L: ScalarField> ScalarField for HygieneSkinLiner<S, L> {
             return f64::NAN;
         }
         self.combine_with_limb_and_lattice(p, d, lat)
+    }
+
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        out.clear();
+        out.resize(points.len(), 0.0);
+        if points.is_empty() {
+            return;
+        }
+
+        let eval_with = |scratch: &mut HygieneSliceScratch| {
+            self.limb_sdf.eval_slice_into(points, &mut scratch.limb_ds);
+            scratch.active_indices.clear();
+            scratch.active_points.clear();
+            scratch.active_limb_d.clear();
+
+            for (i, &p) in points.iter().enumerate() {
+                let d = scratch.limb_ds[i];
+                if !d.is_finite() {
+                    out[i] = f64::NAN;
+                } else if let Some(outside) = self.quick_outside_bound(p, d) {
+                    out[i] = outside;
+                } else {
+                    scratch.active_indices.push(i);
+                    scratch.active_points.push(p);
+                    scratch.active_limb_d.push(d);
+                }
+            }
+
+            if !scratch.active_points.is_empty() {
+                self.lattice
+                    .eval_slice_into(&scratch.active_points, &mut scratch.lat_vals);
+                for i in 0..scratch.active_indices.len() {
+                    let idx = scratch.active_indices[i];
+                    let d = scratch.active_limb_d[i];
+                    let lat = scratch.lat_vals[i];
+                    if !lat.is_finite() {
+                        out[idx] = f64::NAN;
+                    } else {
+                        out[idx] = self.combine_with_limb_and_lattice(points[idx], d, lat);
+                    }
+                }
+            }
+        };
+
+        HYGIENE_SLICE_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                eval_with(&mut scratch);
+            } else {
+                let mut fallback = HygieneSliceScratch::default();
+                eval_with(&mut fallback);
+            }
+        });
     }
 }
 

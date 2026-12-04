@@ -4,6 +4,7 @@
 //! All coordinates are in millimeters (`mm`, right-handed Z-up). Negative SDF values denote solid
 //! struts/sheets and positive values denote open void channels.
 
+use std::cell::RefCell;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use fidget::context::Tree;
@@ -186,82 +187,116 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
         Ok((lo, hi))
     }
 
-    /// Evaluates a batch of points using `fidget` SIMD slice evaluation for TPMS bases.
-    pub fn eval_batch(&self, points: &[Point3<f64>]) -> OpResult<Vec<f64>> {
+    fn eval_slice_checked(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
+        out.clear();
         if points.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut rhos = Vec::with_capacity(points.len());
-        let mut weights = Vec::with_capacity(points.len());
-        let mut need_g = false;
-        let mut need_d = false;
-
-        for (i, &p) in points.iter().enumerate() {
-            let rho = self.density.eval(p);
-            if !rho.is_finite()
-                || !(UnitCellSpec::MIN_RELATIVE_DENSITY..=UnitCellSpec::MAX_RELATIVE_DENSITY)
-                    .contains(&rho)
-            {
-                return Err(OpError::invalid_parameter(
-                    "relative_density",
-                    format!("batch density {rho} out of [0.15, 0.60] at sample {i}"),
-                ));
-            }
-            let w = self.weights.eval_weights(p);
-            if w[0] > 0.0 {
-                need_g = true;
-            }
-            if w[1] > 0.0 {
-                need_d = true;
-            }
-            rhos.push(rho);
-            weights.push(w);
+            return Ok(());
         }
 
-        let g_vals = if need_g {
-            self.gyroid_base.eval_batch(points)?
-        } else {
-            Vec::new()
-        };
-        let d_vals = if need_d {
-            self.diamond_base.eval_batch(points)?
-        } else {
-            Vec::new()
-        };
-        let aux_cell = self.spec.cell_sizes_mm[2];
-
-        let mut out = Vec::with_capacity(points.len());
-        for i in 0..points.len() {
-            let p = points[i];
-            let rho = rhos[i];
-            let w = weights[i];
-            let f_g = if w[0] > 0.0 {
-                let t_g = calibrate_density_param(TopologyKind::Gyroid, rho)?;
-                g_vals[i] - t_g / self.gyroid_grad_norm
-            } else {
-                0.0
-            };
-            let f_d = if w[1] > 0.0 {
-                let t_d = calibrate_density_param(TopologyKind::OffsetDiamond, rho)?;
-                d_vals[i] + t_d / self.diamond_grad_norm
-            } else {
-                0.0
-            };
-            let f_a = if w[2] > 0.0 {
-                let r_a = calibrate_density_param(TopologyKind::ReEntrantAuxetic, rho)? * aux_cell;
-                eval_auxetic_at_radius(p, aux_cell, r_a)
-            } else {
-                0.0
-            };
-
-            let val = combine_sdf_values(w, [f_g, f_d, f_a], self.spec.transition_reinforcement_mm);
-            if !val.is_finite() {
+        let eval_with = |scratch: &mut BlendedSliceScratch| -> OpResult<()> {
+            self.density.eval_slice_into(points, &mut scratch.rhos);
+            if scratch.rhos.len() != points.len() {
                 return Err(OpError::SdfError(format!(
-                    "non-finite blended SDF at batch index {i}"
+                    "density slice length mismatch: {} vs {}",
+                    scratch.rhos.len(),
+                    points.len()
                 )));
             }
-            out.push(val);
-        }
+
+            scratch.weights.clear();
+            scratch.weights.reserve(points.len());
+            let mut need_g = false;
+            let mut need_d = false;
+
+            for (i, &p) in points.iter().enumerate() {
+                let rho = scratch.rhos[i];
+                if !rho.is_finite()
+                    || !(UnitCellSpec::MIN_RELATIVE_DENSITY..=UnitCellSpec::MAX_RELATIVE_DENSITY)
+                        .contains(&rho)
+                {
+                    return Err(OpError::invalid_parameter(
+                        "relative_density",
+                        format!("batch density {rho} out of [0.15, 0.60] at sample {i}"),
+                    ));
+                }
+                let w = self.weights.eval_weights(p);
+                if w[0] > 0.0 {
+                    need_g = true;
+                }
+                if w[1] > 0.0 {
+                    need_d = true;
+                }
+                scratch.weights.push(w);
+            }
+
+            if need_g {
+                self.gyroid_base.eval_slice_into(points, &mut scratch.g_vals);
+                if scratch.g_vals.len() != points.len() {
+                    return Err(OpError::SdfError("gyroid slice length mismatch".to_string()));
+                }
+            }
+            if need_d {
+                self.diamond_base.eval_slice_into(points, &mut scratch.d_vals);
+                if scratch.d_vals.len() != points.len() {
+                    return Err(OpError::SdfError("diamond slice length mismatch".to_string()));
+                }
+            }
+            let aux_cell = self.spec.cell_sizes_mm[2];
+
+            out.reserve(points.len());
+            for i in 0..points.len() {
+                let p = points[i];
+                let rho = scratch.rhos[i];
+                let w = scratch.weights[i];
+                let f_g = if w[0] > 0.0 {
+                    let t_g = calibrate_density_param(TopologyKind::Gyroid, rho)?;
+                    scratch.g_vals[i] - t_g / self.gyroid_grad_norm
+                } else {
+                    0.0
+                };
+                let f_d = if w[1] > 0.0 {
+                    let t_d = calibrate_density_param(TopologyKind::OffsetDiamond, rho)?;
+                    scratch.d_vals[i] + t_d / self.diamond_grad_norm
+                } else {
+                    0.0
+                };
+                let f_a = if w[2] > 0.0 {
+                    let r_a =
+                        calibrate_density_param(TopologyKind::ReEntrantAuxetic, rho)? * aux_cell;
+                    eval_auxetic_at_radius(p, aux_cell, r_a)
+                } else {
+                    0.0
+                };
+
+                let val = combine_sdf_values(
+                    w,
+                    [f_g, f_d, f_a],
+                    self.spec.transition_reinforcement_mm,
+                );
+                if !val.is_finite() {
+                    return Err(OpError::SdfError(format!(
+                        "non-finite blended SDF at batch index {i}"
+                    )));
+                }
+                out.push(val);
+            }
+            Ok(())
+        };
+
+        BLENDED_SLICE_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                eval_with(&mut scratch)
+            } else {
+                let mut fallback = BlendedSliceScratch::default();
+                eval_with(&mut fallback)
+            }
+        })
+    }
+
+    /// Evaluates a batch of points using `fidget` SIMD slice evaluation for TPMS bases.
+    pub fn eval_batch(&self, points: &[Point3<f64>]) -> OpResult<Vec<f64>> {
+        let mut out = Vec::with_capacity(points.len());
+        self.eval_slice_checked(points, &mut out)?;
         Ok(out)
     }
 
@@ -295,6 +330,19 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
     }
 }
 
+#[derive(Default)]
+struct BlendedSliceScratch {
+    rhos: Vec<f64>,
+    weights: Vec<[f64; 3]>,
+    g_vals: Vec<f64>,
+    d_vals: Vec<f64>,
+}
+
+thread_local! {
+    static BLENDED_SLICE_SCRATCH: RefCell<BlendedSliceScratch> =
+        RefCell::new(BlendedSliceScratch::default());
+}
+
 impl<W: TopologyWeightField, D: IntervalField> ScalarField for BlendedLatticeField<W, D> {
     fn eval(&self, p: Point3<f64>) -> f64 {
         if !p.coords.iter().all(|v| v.is_finite()) {
@@ -312,6 +360,16 @@ impl<W: TopologyWeightField, D: IntervalField> ScalarField for BlendedLatticeFie
             return f64::NAN;
         }
         self.eval_with_params(p, w, rho).unwrap_or(f64::NAN)
+    }
+
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        if self.eval_slice_checked(points, out).is_err() {
+            out.clear();
+            out.reserve(points.len());
+            for &p in points {
+                out.push(self.eval(p));
+            }
+        }
     }
 }
 

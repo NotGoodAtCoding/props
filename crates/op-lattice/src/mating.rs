@@ -883,6 +883,72 @@ impl<S: IntervalField, L: IntervalField> ScalarField for MatedLinerField<S, L> {
             .eval_core_with_limb_lattice_and_flare(p, d, lat, delta_out);
         clip.max(smooth_min(core, ms, MATING_CORE_BLEND_MM))
     }
+
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        out.clear();
+        out.resize(points.len(), 0.0);
+
+        let mut active_indices = Vec::new();
+        let mut active_points = Vec::new();
+        let mut active_d = Vec::new();
+        let mut active_clip = Vec::new();
+        let mut active_ms = Vec::new();
+        let mut active_delta_out = Vec::new();
+
+        for (i, &p) in points.iter().enumerate() {
+            let d = self.liner.limb_sdf().eval(p);
+            if !d.is_finite() {
+                out[i] = f64::NAN;
+                continue;
+            }
+            let clip = self.quick_clip_bound(p, d);
+            if clip > 0.0 || !clip.is_finite() {
+                out[i] = clip;
+                continue;
+            }
+            let ms = self.eval_mating_solid_with_d(p, d);
+            if ms <= clip {
+                out[i] = clip;
+                continue;
+            }
+            let delta_out = self
+                .comfort_brim
+                .as_ref()
+                .map_or(0.0, |cb| cb.delta_out_at_p(p));
+            active_indices.push(i);
+            active_points.push(p);
+            active_d.push(d);
+            active_clip.push(clip);
+            active_ms.push(ms);
+            active_delta_out.push(delta_out);
+        }
+
+        if !active_points.is_empty() {
+            let mut lat_vals = Vec::with_capacity(active_points.len());
+            self.liner
+                .lattice()
+                .eval_slice_into(&active_points, &mut lat_vals);
+            for ((((idx, d), (clip, ms)), delta_out), lat) in active_indices
+                .into_iter()
+                .zip(active_d)
+                .zip(active_clip.into_iter().zip(active_ms))
+                .zip(active_delta_out)
+                .zip(lat_vals)
+            {
+                if !lat.is_finite() {
+                    out[idx] = f64::NAN;
+                } else {
+                    let core = self.liner.eval_core_with_limb_lattice_and_flare(
+                        points[idx],
+                        d,
+                        lat,
+                        delta_out,
+                    );
+                    out[idx] = clip.max(smooth_min(core, ms, MATING_CORE_BLEND_MM));
+                }
+            }
+        }
+    }
 }
 
 impl<S: IntervalField, L: IntervalField> IntervalField for MatedLinerField<S, L> {

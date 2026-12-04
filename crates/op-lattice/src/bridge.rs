@@ -4,6 +4,7 @@
 //! Sign convention: `< 0` inside solid, `0` on surface, `> 0` outside/void. All coordinates
 //! are strictly in millimeters (`mm`, right-handed Z-up).
 
+use std::cell::RefCell;
 use std::fmt;
 
 use fidget::context::Tree;
@@ -172,10 +173,10 @@ impl FidgetIntervalField {
         Ok((lo, hi))
     }
 
-    /// Evaluates a batch of points using SIMD slice evaluation (`JitShape` native, `VmShape` WASM).
-    pub fn eval_batch(&self, points: &[Point3<f64>]) -> OpResult<Vec<f64>> {
+    fn eval_slice_checked(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
+        out.clear();
         if points.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         for (i, p) in points.iter().enumerate() {
             if !p.coords.iter().all(|v| v.is_finite()) {
@@ -186,37 +187,88 @@ impl FidgetIntervalField {
             }
         }
 
-        let xs: Vec<f32> = points.iter().map(|p| p.x as f32).collect();
-        let ys: Vec<f32> = points.iter().map(|p| p.y as f32).collect();
-        let zs: Vec<f32> = points.iter().map(|p| p.z as f32).collect();
-
-        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-        let vals = {
-            let mut eval = JitShape::new_float_slice_eval();
-            eval.eval(&self.jit_float_tape, &xs, &ys, &zs)
-                .map_err(|err| OpError::SdfError(format!("fidget JIT eval failed: {err}")))?
-                .to_vec()
-        };
-
-        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-        let vals = {
-            let mut eval = VmShape::new_float_slice_eval();
-            eval.eval(&self.vm_float_tape, &xs, &ys, &zs)
-                .map_err(|err| OpError::SdfError(format!("fidget VM eval failed: {err}")))?
-                .to_vec()
-        };
-
-        let mut out = Vec::with_capacity(vals.len());
-        for (i, v) in vals.into_iter().enumerate() {
-            if !v.is_finite() {
-                return Err(OpError::SdfError(format!(
-                    "fidget batch evaluation produced non-finite value {v} at sample {i}"
-                )));
+        let eval_with = |scratch: &mut FidgetSliceScratch| -> OpResult<()> {
+            scratch.xs.clear();
+            scratch.ys.clear();
+            scratch.zs.clear();
+            scratch.xs.reserve(points.len());
+            scratch.ys.reserve(points.len());
+            scratch.zs.reserve(points.len());
+            for p in points {
+                scratch.xs.push(p.x as f32);
+                scratch.ys.push(p.y as f32);
+                scratch.zs.push(p.z as f32);
             }
-            out.push(v as f64);
-        }
+
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            let slice = scratch
+                .eval
+                .eval(&self.jit_float_tape, &scratch.xs, &scratch.ys, &scratch.zs)
+                .map_err(|err| OpError::SdfError(format!("fidget JIT eval failed: {err}")))?;
+
+            #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+            let slice = scratch
+                .eval
+                .eval(&self.vm_float_tape, &scratch.xs, &scratch.ys, &scratch.zs)
+                .map_err(|err| OpError::SdfError(format!("fidget VM eval failed: {err}")))?;
+
+            out.reserve(slice.len());
+            for (i, &v) in slice.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(OpError::SdfError(format!(
+                        "fidget batch evaluation produced non-finite value {v} at sample {i}"
+                    )));
+                }
+                out.push(v as f64);
+            }
+            Ok(())
+        };
+
+        FIDGET_SLICE_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                eval_with(&mut scratch)
+            } else {
+                let mut fallback = FidgetSliceScratch::new();
+                eval_with(&mut fallback)
+            }
+        })
+    }
+
+    /// Evaluates a batch of points using SIMD slice evaluation (`JitShape` native, `VmShape` WASM).
+    pub fn eval_batch(&self, points: &[Point3<f64>]) -> OpResult<Vec<f64>> {
+        let mut out = Vec::with_capacity(points.len());
+        self.eval_slice_checked(points, &mut out)?;
         Ok(out)
     }
+}
+
+struct FidgetSliceScratch {
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    zs: Vec<f32>,
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    eval: <JitFunction as Function>::FloatSliceEval,
+    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+    eval: <VmFunction as Function>::FloatSliceEval,
+}
+
+impl FidgetSliceScratch {
+    fn new() -> Self {
+        Self {
+            xs: Vec::new(),
+            ys: Vec::new(),
+            zs: Vec::new(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            eval: JitShape::new_float_slice_eval(),
+            #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+            eval: VmShape::new_float_slice_eval(),
+        }
+    }
+}
+
+thread_local! {
+    static FIDGET_SLICE_SCRATCH: RefCell<FidgetSliceScratch> =
+        RefCell::new(FidgetSliceScratch::new());
 }
 
 impl ScalarField for FidgetIntervalField {
@@ -229,21 +281,43 @@ impl ScalarField for FidgetIntervalField {
         let ys = [p.y as f32];
         let zs = [p.z as f32];
 
-        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-        {
-            let mut eval = JitShape::new_float_slice_eval();
-            match eval.eval(&self.jit_float_tape, &xs, &ys, &zs) {
-                Ok(slice) => slice[0] as f64,
-                Err(_) => f64::NAN,
+        FIDGET_SLICE_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+                let res = scratch.eval.eval(&self.jit_float_tape, &xs, &ys, &zs);
+                #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+                let res = scratch.eval.eval(&self.vm_float_tape, &xs, &ys, &zs);
+                match res {
+                    Ok(slice) => slice[0] as f64,
+                    Err(_) => f64::NAN,
+                }
+            } else {
+                #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+                {
+                    let mut eval = JitShape::new_float_slice_eval();
+                    match eval.eval(&self.jit_float_tape, &xs, &ys, &zs) {
+                        Ok(slice) => slice[0] as f64,
+                        Err(_) => f64::NAN,
+                    }
+                }
+                #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+                {
+                    let mut eval = VmShape::new_float_slice_eval();
+                    match eval.eval(&self.vm_float_tape, &xs, &ys, &zs) {
+                        Ok(slice) => slice[0] as f64,
+                        Err(_) => f64::NAN,
+                    }
+                }
             }
-        }
+        })
+    }
 
-        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-        {
-            let mut eval = VmShape::new_float_slice_eval();
-            match eval.eval(&self.vm_float_tape, &xs, &ys, &zs) {
-                Ok(slice) => slice[0] as f64,
-                Err(_) => f64::NAN,
+    fn eval_slice_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) {
+        if self.eval_slice_checked(points, out).is_err() {
+            out.clear();
+            out.reserve(points.len());
+            for &p in points {
+                out.push(self.eval(p));
             }
         }
     }

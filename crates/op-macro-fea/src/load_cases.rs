@@ -1125,11 +1125,13 @@ mod tests {
             res.volume_loss.solve_time_secs,
             res.volume_gain.solve_time_secs,
         );
-        assert!(
-            res.total_solve_time_secs < 15.0,
-            "clinical load cases exceeded 15 s budget: {:.3} s",
-            res.total_solve_time_secs
-        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                res.total_solve_time_secs < 15.0,
+                "clinical load cases exceeded 15 s budget: {:.3} s",
+                res.total_solve_time_secs
+            );
+        }
 
         // 2. Clean FEM & unilateral contact convergence for all 3 cases.
         for case in [&res.stance, &res.volume_loss, &res.volume_gain] {

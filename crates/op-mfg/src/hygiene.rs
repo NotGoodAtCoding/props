@@ -381,6 +381,9 @@ fn evaluate_mixed_brick<F: IntervalField + ?Sized, S: IntervalField + ?Sized>(
     bz: usize,
     liner_thickness_mm: f64,
     b_idx: usize,
+    pts: &mut Vec<Point3<f64>>,
+    vals: &mut Vec<f64>,
+    ds: &mut Vec<f64>,
 ) -> OpResult<MixedBrick> {
     let ibz = b_idx / (bx * by);
     let rem = b_idx % (bx * by);
@@ -394,25 +397,49 @@ fn evaluate_mixed_brick<F: IntervalField + ?Sized, S: IntervalField + ?Sized>(
     );
     let ext_cutoff = liner_thickness_mm + 0.25 * voxel_mm;
 
+    pts.clear();
+    pts.reserve(BRICK_VOXELS);
+    for lz in 0..BRICK_DIM {
+        let z = b_min.z + (lz as f64 + 0.5) * voxel_mm;
+        for ly in 0..BRICK_DIM {
+            let y = b_min.y + (ly as f64 + 0.5) * voxel_mm;
+            for lx in 0..BRICK_DIM {
+                let x = b_min.x + (lx as f64 + 0.5) * voxel_mm;
+                pts.push(Point3::new(x, y, z));
+            }
+        }
+    }
+
+    liner_field.eval_slice_into(pts, vals);
+    limb_sdf.eval_slice_into(pts, ds);
+    if vals.len() != BRICK_VOXELS || ds.len() != BRICK_VOXELS {
+        return Err(OpError::SdfError(format!(
+            "batch SDF slice length mismatch in mixed brick ({}, {}, {}): vals={}, ds={}",
+            ibx,
+            iby,
+            ibz,
+            vals.len(),
+            ds.len()
+        )));
+    }
+
     let mut void_bits = [0u64; BRICK_DIM];
     let mut in_shell_bits = [0u64; BRICK_DIM];
     let mut ext_seed_bits = [0u64; BRICK_DIM];
 
+    let mut idx = 0usize;
     for lz in 0..BRICK_DIM {
         let gz = ibz * BRICK_DIM + lz;
-        let z = b_min.z + (lz as f64 + 0.5) * voxel_mm;
         let on_z = gz == 0 || gz + 1 == bz * BRICK_DIM;
         for ly in 0..BRICK_DIM {
             let gy = iby * BRICK_DIM + ly;
-            let y = b_min.y + (ly as f64 + 0.5) * voxel_mm;
             let on_y = gy == 0 || gy + 1 == by * BRICK_DIM;
             for lx in 0..BRICK_DIM {
                 let gx = ibx * BRICK_DIM + lx;
-                let x = b_min.x + (lx as f64 + 0.5) * voxel_mm;
-                let p = Point3::new(x, y, z);
-                let val = liner_field.eval(p);
-                let d = limb_sdf.eval(p);
+                let val = vals[idx];
+                let d = ds[idx];
                 if !val.is_finite() || !d.is_finite() {
+                    let p = pts[idx];
                     return Err(OpError::SdfError(format!(
                         "non-finite SDF during flushability check at {p:?}"
                     )));
@@ -428,6 +455,7 @@ fn evaluate_mixed_brick<F: IntervalField + ?Sized, S: IntervalField + ?Sized>(
                         ext_seed_bits[word_idx] |= mask;
                     }
                 }
+                idx += 1;
             }
         }
     }
@@ -491,14 +519,58 @@ fn build_sparse_brick_grid<F: IntervalField + ?Sized, S: IntervalField + ?Sized>
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     let evaluated_mixed: Vec<MixedBrick> = mixed_indices
         .par_iter()
-        .map(|&b_idx| evaluate_mixed_brick(liner_field, limb_sdf, g_min, h, bx, by, bz, t, b_idx))
+        .map_init(
+            || {
+                (
+                    Vec::with_capacity(BRICK_VOXELS),
+                    Vec::with_capacity(BRICK_VOXELS),
+                    Vec::with_capacity(BRICK_VOXELS),
+                )
+            },
+            |(pts, vals, ds), &b_idx| {
+                evaluate_mixed_brick(
+                    liner_field,
+                    limb_sdf,
+                    g_min,
+                    h,
+                    bx,
+                    by,
+                    bz,
+                    t,
+                    b_idx,
+                    pts,
+                    vals,
+                    ds,
+                )
+            },
+        )
         .collect::<OpResult<Vec<_>>>()?;
 
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-    let evaluated_mixed: Vec<MixedBrick> = mixed_indices
-        .iter()
-        .map(|&b_idx| evaluate_mixed_brick(liner_field, limb_sdf, g_min, h, bx, by, bz, t, b_idx))
-        .collect::<OpResult<Vec<_>>>()?;
+    let evaluated_mixed: Vec<MixedBrick> = {
+        let mut pts = Vec::with_capacity(BRICK_VOXELS);
+        let mut vals = Vec::with_capacity(BRICK_VOXELS);
+        let mut ds = Vec::with_capacity(BRICK_VOXELS);
+        mixed_indices
+            .iter()
+            .map(|&b_idx| {
+                evaluate_mixed_brick(
+                    liner_field,
+                    limb_sdf,
+                    g_min,
+                    h,
+                    bx,
+                    by,
+                    bz,
+                    t,
+                    b_idx,
+                    &mut pts,
+                    &mut vals,
+                    &mut ds,
+                )
+            })
+            .collect::<OpResult<Vec<_>>>()?
+    };
 
     let mut slots = vec![BRICK_ALL_SOLID; total_bricks];
     let mut all_void_in_shell_counts = Vec::new();
@@ -1065,6 +1137,8 @@ fn edt_1d(f: &[u32], out: &mut [u32], v: &mut [usize], z: &mut [f64]) {
 struct SparseEdtBuffer {
     /// Per-brick index into `data` (`u32::MAX` if brick has no EDT storage).
     edt_slots: Vec<u32>,
+    /// Starting index in `data` for each Z-slab `0..=bz` (for disjoint mutable Z-slab parallelization).
+    z_slab_offsets: Vec<usize>,
     data: Vec<[u16; BRICK_VOXELS]>,
 }
 
@@ -1111,15 +1185,26 @@ impl SparseEdtBuffer {
         }
 
         let mut edt_slots = vec![u32::MAX; total];
+        let mut z_slab_offsets = Vec::with_capacity(grid.bz + 1);
         let mut count = 0u32;
-        for b_idx in 0..total {
-            if needs_storage[b_idx] {
-                edt_slots[b_idx] = count;
-                count += 1;
+        let slab_bricks = grid.bx * grid.by;
+        for ibz in 0..grid.bz {
+            z_slab_offsets.push(count as usize);
+            let start = ibz * slab_bricks;
+            for (offset, &need) in needs_storage[start..start + slab_bricks].iter().enumerate() {
+                if need {
+                    edt_slots[start + offset] = count;
+                    count += 1;
+                }
             }
         }
+        z_slab_offsets.push(count as usize);
         let data = vec![[EDT_INF as u16; BRICK_VOXELS]; count as usize];
-        Self { edt_slots, data }
+        Self {
+            edt_slots,
+            z_slab_offsets,
+            data,
+        }
     }
 }
 
@@ -1142,16 +1227,31 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
     let ny = by * BRICK_DIM;
     let nz = bz * BRICK_DIM;
 
-    // Pass 1: X-axis exact 1D distance squared from binary feature bits.
-    let mut row_masks = vec![[0u64; BRICK_DIM]; bx];
-    let mut f_x = vec![EDT_INF; nx];
+    let mut slabs: Vec<(usize, usize, &mut [[u16; BRICK_VOXELS]])> = Vec::with_capacity(bz);
+    let mut rest = buf.data.as_mut_slice();
     for ibz in 0..bz {
+        let z_base = buf.z_slab_offsets[ibz];
+        let len = buf.z_slab_offsets[ibz + 1] - z_base;
+        let (head, tail) = rest.split_at_mut(len);
+        slabs.push((ibz, z_base, head));
+        rest = tail;
+    }
+
+    let edt_slots = &buf.edt_slots;
+    let process_z_slab = |(ibz, z_base, slab_data): (usize, usize, &mut [[u16; BRICK_VOXELS]])| {
+        if slab_data.is_empty() {
+            return;
+        }
+        let mut row_masks = vec![[0u64; BRICK_DIM]; bx];
+        let mut f_x = vec![EDT_INF; nx];
+
+        // Pass 1: X-axis exact 1D distance squared from binary feature bits within slab `ibz`.
         for iby in 0..by {
             let mut row_has_feature = false;
             let mut row_has_storage = false;
             for ibx in 0..bx {
                 let b_idx = grid.brick_index(ibx, iby, ibz);
-                if buf.edt_slots[b_idx] != u32::MAX {
+                if edt_slots[b_idx] != u32::MAX {
                     row_has_storage = true;
                 }
                 let mask = feature_mask(b_idx);
@@ -1165,9 +1265,9 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
             }
             if !row_has_feature {
                 for ibx in 0..bx {
-                    let slot = buf.edt_slots[grid.brick_index(ibx, iby, ibz)];
+                    let slot = edt_slots[grid.brick_index(ibx, iby, ibz)];
                     if slot != u32::MAX {
-                        buf.data[slot as usize].fill(EDT_INF as u16);
+                        slab_data[(slot as usize) - z_base].fill(EDT_INF as u16);
                     }
                 }
                 continue;
@@ -1202,7 +1302,7 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
 
                     let mut b_dist = EDT_INF;
                     for ibx in (0..bx).rev() {
-                        let slot = buf.edt_slots[grid.brick_index(ibx, iby, ibz)];
+                        let slot = edt_slots[grid.brick_index(ibx, iby, ibz)];
                         for lx in (0..BRICK_DIM).rev() {
                             let gx = ibx * BRICK_DIM + lx;
                             b_dist = if f_x[gx] == 0 {
@@ -1213,7 +1313,7 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
                             f_x[gx] = b_dist;
                         }
                         if slot != u32::MAX {
-                            let brick_arr = &mut buf.data[slot as usize];
+                            let brick_arr = &mut slab_data[(slot as usize) - z_base];
                             for lx in 0..BRICK_DIM {
                                 let d = f_x[ibx * BRICK_DIM + lx];
                                 let d2 = (d * d).min(EDT_INF);
@@ -1224,19 +1324,17 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
                 }
             }
         }
-    }
 
-    // Pass 2: Y-axis parabolic 1D EDT.
-    let mut f_y = vec![EDT_INF; ny];
-    let mut out_y = vec![EDT_INF; ny];
-    let mut v_y = vec![0usize; ny];
-    let mut z_y = vec![0.0f64; ny + 1];
+        // Pass 2: Y-axis parabolic 1D EDT within slab `ibz`.
+        let mut f_y = vec![EDT_INF; ny];
+        let mut out_y = vec![EDT_INF; ny];
+        let mut v_y = vec![0usize; ny];
+        let mut z_y = vec![0.0f64; ny + 1];
 
-    for ibz in 0..bz {
         for ibx in 0..bx {
             let mut col_has_storage = false;
             for iby in 0..by {
-                if buf.edt_slots[grid.brick_index(ibx, iby, ibz)] != u32::MAX {
+                if edt_slots[grid.brick_index(ibx, iby, ibz)] != u32::MAX {
                     col_has_storage = true;
                     break;
                 }
@@ -1249,9 +1347,9 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
                 for lx in 0..BRICK_DIM {
                     for iby in 0..by {
                         let b_idx = grid.brick_index(ibx, iby, ibz);
-                        let slot = buf.edt_slots[b_idx];
+                        let slot = edt_slots[b_idx];
                         if slot != u32::MAX {
-                            let brick_arr = &buf.data[slot as usize];
+                            let brick_arr = &slab_data[(slot as usize) - z_base];
                             for ly in 0..BRICK_DIM {
                                 f_y[iby * BRICK_DIM + ly] =
                                     brick_arr[edt_voxel_idx(lx, ly, lz)] as u32;
@@ -1270,9 +1368,9 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
 
                     for iby in 0..by {
                         let b_idx = grid.brick_index(ibx, iby, ibz);
-                        let slot = buf.edt_slots[b_idx];
+                        let slot = edt_slots[b_idx];
                         if slot != u32::MAX {
-                            let brick_arr = &mut buf.data[slot as usize];
+                            let brick_arr = &mut slab_data[(slot as usize) - z_base];
                             for ly in 0..BRICK_DIM {
                                 brick_arr[edt_voxel_idx(lx, ly, lz)] =
                                     out_y[iby * BRICK_DIM + ly].min(EDT_INF) as u16;
@@ -1282,7 +1380,13 @@ fn compute_sparse_edt_3d<M: Fn(usize) -> [u64; BRICK_DIM] + Sync>(
                 }
             }
         }
-    }
+    };
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    slabs.into_par_iter().for_each(process_z_slab);
+
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    slabs.into_iter().for_each(process_z_slab);
 
     // Pass 3: Z-axis parabolic 1D EDT.
     let mut f_z = vec![EDT_INF; nz];
@@ -1800,28 +1904,37 @@ pub fn validate_sdf_flushability<F: IntervalField + ?Sized, S: IntervalField + ?
             min_diam = config.min_hydraulic_pore_mm;
             let mut probe_d = config.min_hydraulic_pore_mm + h;
             let mut prev_core_sq = req_core_sq;
+            let mut candidates = Vec::new();
             while probe_d <= 8.0 {
                 let (c_sq, d_sq) = pore_diameter_to_thresholds(probe_d, h);
                 if c_sq != prev_core_sq {
                     prev_core_sq = c_sq;
-                    let ev = evaluate_opening(
-                        &grid,
-                        &solid_edt,
-                        &mut dilate_buf,
-                        interior_void_voxels,
-                        c_sq,
-                        d_sq,
-                        config.max_isolated_speck_voxels,
-                    );
-                    if ev.isolated_core_voxels <= config.max_isolated_speck_voxels
-                        && ev.flushable_void_fraction >= config.min_flushable_void_fraction
-                    {
-                        min_diam = min_diam.max(diameter_from_core_sq(c_sq, h));
-                    } else {
-                        break;
-                    }
+                    candidates.push((c_sq, d_sq));
                 }
                 probe_d += h;
+            }
+            let mut lo = 0usize;
+            let mut hi = candidates.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (c_sq, d_sq) = candidates[mid];
+                let ev = evaluate_opening(
+                    &grid,
+                    &solid_edt,
+                    &mut dilate_buf,
+                    interior_void_voxels,
+                    c_sq,
+                    d_sq,
+                    config.max_isolated_speck_voxels,
+                );
+                if ev.isolated_core_voxels <= config.max_isolated_speck_voxels
+                    && ev.flushable_void_fraction >= config.min_flushable_void_fraction
+                {
+                    min_diam = min_diam.max(diameter_from_core_sq(c_sq, h));
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
         } else {
             let mut probe_d = h;

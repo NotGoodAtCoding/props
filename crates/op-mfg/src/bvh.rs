@@ -156,7 +156,8 @@ impl TriBvh {
         };
 
         let slice = &mut order[start..end];
-        slice.sort_by(|&ia, &ib| {
+        let mid_rel = len / 2;
+        slice.select_nth_unstable_by(mid_rel, |&ia, &ib| {
             let ca = match axis {
                 0 => tris[ia].centroid.x,
                 1 => tris[ia].centroid.y,
@@ -170,7 +171,7 @@ impl TriBvh {
             ca.total_cmp(&cb).then_with(|| ia.cmp(&ib))
         });
 
-        let mid = start + len / 2;
+        let mid = start + mid_rel;
         nodes.push(BvhNode {
             bmin,
             bmax,

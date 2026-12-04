@@ -251,11 +251,18 @@ impl TriMesh {
 
     /// Audits half-edge consistency, boundaries, non-manifold edges, and degenerate triangles.
     pub fn edge_topology(&self) -> EdgeTopology {
-        let mut half_edges: HashMap<(usize, usize), usize> =
-            HashMap::with_capacity(self.faces.len() * 3);
-        let mut undirected: HashMap<(usize, usize), usize> =
-            HashMap::with_capacity(self.faces.len() * 2);
-        let mut degenerate = 0;
+        if self.faces.is_empty() || self.vertices.is_empty() {
+            return EdgeTopology {
+                boundary_edges: 0,
+                non_manifold_edges: 0,
+                winding_mismatches: 0,
+                degenerate_faces: 0,
+            };
+        }
+
+        let n_verts = self.vertices.len();
+        let mut counts = vec![0usize; n_verts];
+        let mut degenerate = 0usize;
 
         for &[a, b, c] in &self.faces {
             if a == b || b == c || c == a {
@@ -269,18 +276,86 @@ impl TriMesh {
                     degenerate += 1;
                 }
             }
+            counts[a.min(b)] += 1;
+            counts[b.min(c)] += 1;
+            counts[c.min(a)] += 1;
+        }
+
+        let mut offsets = Vec::with_capacity(n_verts + 1);
+        let mut sum = 0usize;
+        offsets.push(0);
+        for &c in &counts {
+            sum += c;
+            offsets.push(sum);
+        }
+
+        let mut cursors = offsets[..n_verts].to_vec();
+        let mut entries = vec![(0usize, 0u8); sum];
+        for &[a, b, c] in &self.faces {
             for (u, v) in [(a, b), (b, c), (c, a)] {
-                *half_edges.entry((u, v)).or_insert(0) += 1;
-                *undirected.entry(undirected_edge_key(u, v)).or_insert(0) += 1;
+                let lo = u.min(v);
+                let hi = u.max(v);
+                let dir = if u == v {
+                    2
+                } else if u < v {
+                    0
+                } else {
+                    1
+                };
+                let pos = cursors[lo];
+                cursors[lo] = pos + 1;
+                entries[pos] = (hi, dir);
             }
         }
 
-        let boundary_edges = half_edges
-            .iter()
-            .filter(|&(&(u, v), &cnt)| cnt == 1 && !half_edges.contains_key(&(v, u)))
-            .count();
-        let non_manifold_edges = undirected.values().filter(|&&cnt| cnt > 2).count();
-        let winding_mismatches = half_edges.values().filter(|&&cnt| cnt > 1).count();
+        let mut boundary_edges = 0usize;
+        let mut non_manifold_edges = 0usize;
+        let mut winding_mismatches = 0usize;
+
+        for lo in 0..n_verts {
+            let bucket = &mut entries[offsets[lo]..offsets[lo + 1]];
+            if bucket.is_empty() {
+                continue;
+            }
+            bucket.sort_unstable();
+            let mut idx = 0usize;
+            while idx < bucket.len() {
+                let hi = bucket[idx].0;
+                let mut fwd = 0usize;
+                let mut rev = 0usize;
+                let mut self_cnt = 0usize;
+                while idx < bucket.len() && bucket[idx].0 == hi {
+                    match bucket[idx].1 {
+                        0 => fwd += 1,
+                        1 => rev += 1,
+                        _ => self_cnt += 1,
+                    }
+                    idx += 1;
+                }
+                let total = fwd + rev + self_cnt;
+                if total > 2 {
+                    non_manifold_edges += 1;
+                }
+                if hi == lo {
+                    if self_cnt > 1 {
+                        winding_mismatches += 1;
+                    }
+                } else {
+                    if fwd > 1 {
+                        winding_mismatches += 1;
+                    }
+                    if rev > 1 {
+                        winding_mismatches += 1;
+                    }
+                    if fwd == 1 && rev == 0 {
+                        boundary_edges += 1;
+                    }
+                    if rev == 1 && fwd == 0 {
+                        boundary_edges += 1;
+                    }
+                }
+            }
+        }
 
         EdgeTopology {
             boundary_edges,
