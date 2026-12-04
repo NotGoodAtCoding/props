@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use nalgebra::Point3;
 use op_core::{
-    math3d, read_stl_bytes, try_write_binary_stl_bytes, ConstantField, DeterministicRng,
-    IntervalField, LandmarkRbfField, LandmarkRbfTerm, LinerSocketInterface,
-    LipschitzIntervalField, Megapascals, Millimeters, Newtons, OpError, RbfKernel, ScalarField,
-    TriMesh, Vec3, WeightedSumField, PROXIMAL_AXIS,
+    math3d, read_stl_bytes, try_write_binary_stl_bytes, ClinicalAnnotation, ClinicalId,
+    ConstantField, DensityOverrideTerm, DeterministicRng, FitHistoryEntry, IntervalField,
+    LandmarkRbfField, LandmarkRbfTerm, LinerSocketInterface, LipschitzIntervalField, Megapascals,
+    Millimeters, Newtons, OpError, RbfKernel, ResolutionStatus, ScalarField, SymptomType, TriMesh,
+    Vec3, WeightedSumField, PROXIMAL_AXIS,
 };
 
 struct LinearAxisField {
@@ -219,4 +220,205 @@ fn units_and_math3d_primitives() {
     assert!((evals[0] - 9.0).abs() < 1e-12);
     assert!((evals[1] - 5.0).abs() < 1e-12);
     assert!((evals[2] - 2.0).abs() < 1e-12);
+}
+
+#[test]
+fn trapped_void_error_formatting_and_variants() {
+    let err = OpError::trapped_void_detected(128, 3, 0.5, "sealed interior gyroid pockets");
+    assert!(matches!(
+        err,
+        OpError::TrappedVoidDetected {
+            trapped_voxels: 128,
+            component_count: 3,
+            voxel_size_mm,
+            ..
+        } if (voxel_size_mm - 0.5).abs() < 1e-12
+    ));
+    let msg = err.to_string();
+    assert!(msg.contains("128 voxels"));
+    assert!(msg.contains("3 blind pocket(s)"));
+    assert!(msg.contains("0.500 mm"));
+    assert!(msg.contains("sealed interior gyroid pockets"));
+
+    let legacy = OpError::DrainageViolation("legacy drainage error".to_string());
+    assert!(legacy.to_string().contains("legacy drainage error"));
+}
+
+#[test]
+fn clinical_id_deterministic_rfc4122_uuid_json_roundtrip() {
+    let mut rng_a = DeterministicRng::new(0x1234_5678_9abc_def0);
+    let mut rng_b = DeterministicRng::new(0x1234_5678_9abc_def0);
+    let id_a = ClinicalId::from_rng(&mut rng_a);
+    let id_b = ClinicalId::from_rng(&mut rng_b);
+    assert_eq!(id_a, id_b);
+    assert_eq!(id_a, ClinicalId::from_seed(0x1234_5678_9abc_def0));
+    assert_ne!(id_a, ClinicalId::from_seed(0x1234_5678_9abc_def1));
+
+    let s = id_a.to_string();
+    assert_eq!(s.len(), 36);
+    let parts: Vec<&str> = s.split('-').collect();
+    assert_eq!(parts.len(), 5);
+    assert_eq!(
+        parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+        vec![8, 4, 4, 4, 12]
+    );
+    // RFC 4122 version 4 and variant 1 bits.
+    assert!(parts[2].starts_with('4'));
+    assert!(matches!(
+        parts[3].chars().next(),
+        Some('8' | '9' | 'a' | 'b')
+    ));
+    assert!(s
+        .chars()
+        .all(|c| c == '-' || matches!(c, '0'..='9' | 'a'..='f')));
+
+    let json = serde_json::to_string(&id_a).expect("serialize ClinicalId");
+    assert_eq!(json, format!("\"{s}\""));
+    let decoded: ClinicalId = serde_json::from_str(&json).expect("deserialize ClinicalId");
+    assert_eq!(decoded, id_a);
+    assert_eq!(s.to_uppercase().parse::<ClinicalId>().unwrap(), id_a);
+
+    assert!(matches!(
+        ClinicalId::parse_str("not-a-uuid"),
+        Err(OpError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        ClinicalId::parse_str("550e8400e29b41d4a7164466554400001234"),
+        Err(OpError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        ClinicalId::parse_str("550e8400-e29b-41d4-a716-44665544000g"),
+        Err(OpError::InvalidParameter { .. })
+    ));
+}
+
+#[test]
+fn clinical_annotation_and_fit_history_validation_and_serde() {
+    let mut rng = DeterministicRng::new(0xfeed_cafe_0001);
+    let ann_id = ClinicalId::from_rng(&mut rng);
+    let mod_id = ClinicalId::from_rng(&mut rng);
+    let hist_id = ClinicalId::from_rng(&mut rng);
+
+    let ann = ClinicalAnnotation::new(
+        ann_id,
+        "2026-12-03T21:00:00Z",
+        Point3::new(0.0, 28.5, 92.0),
+        12.0,
+        SymptomType::BonyPain,
+        4,
+        Some(mod_id),
+        Some("liner-v2".to_string()),
+        ResolutionStatus::Improved,
+        "Distal tibial crest tenderness",
+    )
+    .expect("valid ClinicalAnnotation");
+
+    let json = serde_json::to_string_pretty(&ann).expect("serialize ClinicalAnnotation");
+    let decoded: ClinicalAnnotation =
+        serde_json::from_str(&json).expect("deserialize ClinicalAnnotation");
+    assert_eq!(decoded, ann);
+
+    for symptom in [
+        SymptomType::Redness,
+        SymptomType::Blister,
+        SymptomType::BonyPain,
+        SymptomType::Pinching,
+        SymptomType::Slippage,
+    ] {
+        let mut s_ann = ann.clone();
+        s_ann.symptom = symptom;
+        s_ann.validate().unwrap();
+        let rt: ClinicalAnnotation =
+            serde_json::from_str(&serde_json::to_string(&s_ann).unwrap()).unwrap();
+        assert_eq!(rt.symptom, symptom);
+    }
+
+    // Invalid severities (0 and 6) must fail with OpError::InvalidParameter.
+    for bad_sev in [0u8, 6u8] {
+        let mut bad = ann.clone();
+        bad.severity = bad_sev;
+        assert!(
+            matches!(bad.validate(), Err(OpError::InvalidParameter { .. })),
+            "severity {bad_sev} should be rejected"
+        );
+    }
+
+    // Non-finite coordinates must fail with OpError::InvalidParameter.
+    for bad_pos in [
+        Point3::new(f64::NAN, 0.0, 50.0),
+        Point3::new(0.0, f64::INFINITY, 50.0),
+        Point3::new(0.0, 0.0, f64::NEG_INFINITY),
+    ] {
+        let mut bad = ann.clone();
+        bad.position_mm = bad_pos;
+        assert!(matches!(
+            bad.validate(),
+            Err(OpError::InvalidParameter { .. })
+        ));
+    }
+
+    // Non-positive or non-finite radius must fail.
+    for bad_r in [0.0, -5.0, f64::NAN] {
+        let mut bad = ann.clone();
+        bad.radius_mm = bad_r;
+        assert!(matches!(
+            bad.validate(),
+            Err(OpError::InvalidParameter { .. })
+        ));
+    }
+
+    let history = FitHistoryEntry::new(
+        hist_id,
+        "liner-v2",
+        "2026-12-03T21:05:00Z",
+        Some("sha256:abc123".to_string()),
+        vec![ann_id],
+        "Added 2.4 mm crest relief",
+    )
+    .expect("valid FitHistoryEntry");
+    let h_json = serde_json::to_string(&history).expect("serialize FitHistoryEntry");
+    let h_decoded: FitHistoryEntry =
+        serde_json::from_str(&h_json).expect("deserialize FitHistoryEntry");
+    assert_eq!(h_decoded, history);
+
+    assert!(matches!(
+        FitHistoryEntry::new(hist_id, "   ", "2026-12-03T21:05:00Z", None, vec![], ""),
+        Err(OpError::InvalidParameter { .. })
+    ));
+}
+
+#[test]
+fn density_override_term_interval_soundness_and_validation() {
+    let ann_id = ClinicalId::from_seed(77);
+    let center = Point3::new(5.0, 24.0, 88.0);
+
+    let gauss_soft =
+        DensityOverrideTerm::new(Some(ann_id), center, 15.0, -0.15, RbfKernel::Gaussian)
+            .expect("valid Gaussian override");
+    assert!((gauss_soft.eval(center) - (-0.15)).abs() < 1e-12);
+    assert_interval_soundness(&gauss_soft, 0x9988_0001);
+
+    let wendland_stiff =
+        DensityOverrideTerm::new(None, center, 18.0, 0.20, RbfKernel::CompactWendlandC2)
+            .expect("valid Wendland override");
+    assert!((wendland_stiff.eval(center) - 0.20).abs() < 1e-12);
+    assert_eq!(wendland_stiff.eval(center + nalgebra::Vector3::new(18.0, 0.0, 0.0)), 0.0);
+    assert_interval_soundness(&wendland_stiff, 0x9988_0002);
+
+    let json = serde_json::to_string(&gauss_soft).unwrap();
+    let decoded: DensityOverrideTerm = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, gauss_soft);
+
+    assert!(matches!(
+        DensityOverrideTerm::new(None, Point3::new(f64::NAN, 0.0, 0.0), 10.0, -0.1, RbfKernel::Gaussian),
+        Err(OpError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        DensityOverrideTerm::new(None, center, 0.0, -0.1, RbfKernel::Gaussian),
+        Err(OpError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        DensityOverrideTerm::new(None, center, 10.0, -1.5, RbfKernel::Gaussian),
+        Err(OpError::InvalidParameter { .. })
+    ));
 }

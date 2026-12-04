@@ -1,5 +1,6 @@
 //! Shared contracts, physical units, typed errors, spatial fields, and mesh bridges for the O&P CAD/CAM suite.
 
+pub mod annotations;
 pub mod error;
 pub mod field;
 pub mod interface;
@@ -7,6 +8,10 @@ pub mod mesh;
 pub mod stl;
 pub mod units;
 
+pub use annotations::{
+    ClinicalAnnotation, ClinicalId, DensityOverrideTerm, FitHistoryEntry, ResolutionStatus,
+    SymptomType,
+};
 pub use error::{OpError, OpResult};
 pub use field::{
     band_interval, box_center_and_half_diag, eval_lipschitz_interval, lipschitz_interval,

@@ -39,6 +39,17 @@ pub enum OpError {
     #[error("drainage/washability violation: {0}")]
     DrainageViolation(String),
 
+    /// Washable liner trapped blind-pocket void failure detected by 3D connectivity analysis.
+    #[error(
+        "trapped void detected ({trapped_voxels} voxels across {component_count} blind pocket(s) at {voxel_size_mm:.3} mm): {detail}"
+    )]
+    TrappedVoidDetected {
+        trapped_voxels: usize,
+        component_count: usize,
+        voxel_size_mm: f64,
+        detail: String,
+    },
+
     /// Finite-element or optimization element has non-positive Jacobian (`det(J) <= 0`).
     #[error("inverted element {element_id}: Jacobian determinant {jacobian:.6e} <= 0")]
     InvertedElement { element_id: usize, jacobian: f64 },
@@ -80,6 +91,21 @@ impl OpError {
     pub fn dfm_violation(rule: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::DfmViolation {
             rule: rule.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Constructs an [`OpError::TrappedVoidDetected`] error.
+    pub fn trapped_void_detected(
+        trapped_voxels: usize,
+        component_count: usize,
+        voxel_size_mm: f64,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::TrappedVoidDetected {
+            trapped_voxels,
+            component_count,
+            voxel_size_mm,
             detail: detail.into(),
         }
     }

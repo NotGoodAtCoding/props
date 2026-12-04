@@ -285,6 +285,7 @@ impl<F: IntervalField> IntervalField for WeightedSumField<F> {
 
 /// Radial basis kernel shape for anatomical landmark fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum RbfKernel {
     /// Smooth infinite-support Gaussian `exp(-r^2 / (2 * radius^2))`.
     Gaussian,
@@ -520,7 +521,11 @@ impl LandmarkRbfField {
 }
 
 #[inline]
-fn point_to_aabb_min_max_dist(c: Point3<f64>, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
+pub(crate) fn point_to_aabb_min_max_dist(
+    c: Point3<f64>,
+    min: Point3<f64>,
+    max: Point3<f64>,
+) -> (f64, f64) {
     let mut min_d2 = 0.0;
     let mut max_d2 = 0.0;
     for axis in 0..3 {
