@@ -14,6 +14,7 @@ use op_core::{
 use op_rectify::{AnatomicalPatch, PatchMaskSdf};
 use serde::{Deserialize, Serialize};
 
+use crate::emboss::{format_shim_thickness_label, EmbossLabelConfig, EmbossedLabelField};
 use crate::mesher::{BatchIntervalField, MesherConfig};
 
 /// Standard snap-in volume shim kit thicknesses (`mm`).
@@ -179,6 +180,19 @@ impl VolumeShimConfig {
     #[inline]
     fn resolved_anchor_mm(&self) -> f64 {
         DEFAULT_NUB_ANCHOR_MM.min(0.75 * self.feather_edge_mm)
+    }
+
+    /// Evaluates the C² smoothstep5 feathered local thickness (`mm`) given signed patch boundary
+    /// distance `d_mask` (`<= 0` inside patch).
+    #[inline]
+    pub fn local_thickness_from_mask_dist(&self, d_mask: f64) -> f64 {
+        let w = if d_mask >= 0.0 {
+            0.0
+        } else {
+            let u = (-d_mask / self.feather_border_mm).clamp(0.0, 1.0);
+            math3d::smoothstep5(u)
+        };
+        self.feather_edge_mm + (self.thickness_mm - self.feather_edge_mm) * w
     }
 }
 
@@ -672,6 +686,7 @@ pub struct VolumeShimField<S> {
     patch: AnatomicalPatch,
     config: VolumeShimConfig,
     detents: ShimDetentField,
+    emboss: Option<EmbossedLabelField>,
 }
 
 impl<S> VolumeShimField<S> {
@@ -693,6 +708,7 @@ impl<S> VolumeShimField<S> {
             patch: patch.clone(),
             config,
             detents,
+            emboss: None,
         })
     }
 
@@ -721,18 +737,23 @@ impl<S> VolumeShimField<S> {
         &self.detents
     }
 
+    /// Returns the optional non-skin embossed [`EmbossedLabelField`].
+    pub const fn emboss(&self) -> Option<&EmbossedLabelField> {
+        self.emboss.as_ref()
+    }
+
+    /// Attaches a prebuilt [`EmbossedLabelField`] onto the non-skin outer surface of this shim.
+    pub fn with_embossed_label_field(mut self, label: EmbossedLabelField) -> OpResult<Self> {
+        label.validate()?;
+        self.emboss = Some(label);
+        Ok(self)
+    }
+
     /// Evaluates the C² smoothstep5 feathered local thickness (`mm`) given signed patch boundary
     /// distance `d_mask` (`<= 0` inside patch).
     #[inline]
     pub fn local_thickness_from_mask_dist(&self, d_mask: f64) -> f64 {
-        let w = if d_mask >= 0.0 {
-            0.0
-        } else {
-            let u = (-d_mask / self.config.feather_border_mm).clamp(0.0, 1.0);
-            math3d::smoothstep5(u)
-        };
-        self.config.feather_edge_mm
-            + (self.config.thickness_mm - self.config.feather_edge_mm) * w
+        self.config.local_thickness_from_mask_dist(d_mask)
     }
 
     /// Evaluates the feathered local shim thickness (`mm`) at 3D point `p`.
@@ -776,9 +797,12 @@ impl<S> VolumeShimField<S> {
 
     /// Returns a [`MesherConfig`] whose voxel diagonal `h * sqrt(3)` is strictly smaller than
     /// `config.feather_edge_mm` (default `0.30 mm` for a `0.60 mm` feather edge), preventing
-    /// tetrahedra from bridging opposite faces of the thin perimeter wall.
+    /// tetrahedra from bridging opposite faces of the thin perimeter wall or blurring embossed strokes.
     pub fn suggested_mesher_config(&self) -> OpResult<MesherConfig> {
-        let max_safe_h = (self.config.feather_edge_mm / 3.0_f64.sqrt()) * 0.88;
+        let mut max_safe_h = (self.config.feather_edge_mm / 3.0_f64.sqrt()) * 0.88;
+        if let Some(label) = &self.emboss {
+            max_safe_h = max_safe_h.min(0.30 * label.config().stroke_width_mm);
+        }
         MesherConfig::with_voxel_size(max_safe_h.min(0.50))
     }
 }
@@ -805,6 +829,23 @@ impl<S: ScalarField> VolumeShimField<S> {
         config.validate()?;
         let detents = ShimDetentField::from_patch_and_mask(&liner_outer_sdf, patch, &mask_sdf, &config)?;
         Self::with_detents(liner_outer_sdf, patch, mask_sdf, config, detents)
+    }
+
+    /// Maps an arbitrary `label_text` (characters `0`–`9`, `m`, `L`, `R`, `.`) onto the
+    /// non-skin surface of this shim using its [`AnatomicalPatch`] PCA tangent frame.
+    pub fn with_embossed_label(
+        self,
+        label_text: &str,
+        label_config: EmbossLabelConfig,
+    ) -> OpResult<Self> {
+        let label = EmbossedLabelField::from_shim_field(&self, label_text, label_config)?;
+        self.with_embossed_label_field(label)
+    }
+
+    /// Maps the canonical thickness label (`"1mm"`, `"2mm"`, `"3mm"`) onto the non-skin surface.
+    pub fn with_thickness_label(self, label_config: EmbossLabelConfig) -> OpResult<Self> {
+        let text = format_shim_thickness_label(self.config.thickness_mm)?;
+        self.with_embossed_label(&text, label_config)
     }
 
     /// Evaluates the shim body SDF without alignment keying nubs (`<= 0` inside feathered shell).
@@ -852,7 +893,10 @@ impl<S: ScalarField> VolumeShimField<S> {
                 max_limb_to_outer = max_limb_to_outer.max(-d);
             }
         }
-        let pad = max_limb_to_outer + self.config.thickness_mm + self.config.key_nub_height_mm + 4.0;
+        let mut pad = max_limb_to_outer + self.config.thickness_mm + self.config.key_nub_height_mm + 4.0;
+        if let Some(label) = &self.emboss {
+            pad = pad.max(max_limb_to_outer + self.config.thickness_mm + label.config().relief_mm + 4.0);
+        }
         let mut bmin = Point3::new(sub_min.x - pad, sub_min.y - pad, sub_min.z - pad);
         let mut bmax = Point3::new(sub_max.x + pad, sub_max.y + pad, sub_max.z + pad);
 
@@ -867,6 +911,15 @@ impl<S: ScalarField> VolumeShimField<S> {
                 bmax.y = bmax.y.max(pt.y + r_pad);
                 bmax.z = bmax.z.max(pt.z + r_pad);
             }
+        }
+        if let Some(label) = &self.emboss {
+            let (lmin, lmax) = label.bounds();
+            bmin.x = bmin.x.min(lmin.x - 2.0);
+            bmin.y = bmin.y.min(lmin.y - 2.0);
+            bmin.z = bmin.z.min(lmin.z - 2.0);
+            bmax.x = bmax.x.max(lmax.x + 2.0);
+            bmax.y = bmax.y.max(lmax.y + 2.0);
+            bmax.z = bmax.z.max(lmax.z + 2.0);
         }
         Ok((bmin, bmax))
     }
@@ -905,7 +958,18 @@ impl<S: ScalarField> ScalarField for VolumeShimField<S> {
         if !nubs.is_finite() {
             return f64::NAN;
         }
-        body.min(nubs.max(d_mask))
+        let mut res = body.min(nubs.max(d_mask));
+        if let Some(label) = &self.emboss {
+            if label.lower_bound_point(p) < res {
+                let d_label = label.eval(p);
+                if !d_label.is_finite() {
+                    return f64::NAN;
+                }
+                let clipped_label = d_label.max(0.15 - d_outer).max(d_mask);
+                res = res.min(clipped_label);
+            }
+        }
+        res
     }
 }
 
@@ -923,10 +987,20 @@ impl<S: IntervalField> IntervalField for VolumeShimField<S> {
         {
             return (f64::NAN, f64::NAN);
         }
+        let emb_iv = if let Some(label) = &self.emboss {
+            let (elo, ehi) = label.eval_interval(min, max);
+            if !elo.is_finite() || !ehi.is_finite() || elo > ehi {
+                return (f64::NAN, f64::NAN);
+            }
+            Some((elo, ehi))
+        } else {
+            None
+        };
 
         // Fast empty-outside pruning without touching the 3 BVHs inside PatchMaskSdf when the
-        // shell + nubs already certify the box is strictly outside the shim.
-        if nub_lo > 0.0 && (do_lo > self.config.thickness_mm || do_hi < 0.0) {
+        // shell + nubs + emboss already certify the box is strictly outside the shim.
+        let emb_outside = emb_iv.map_or(true, |(elo, _)| elo.max(0.15 - do_hi) > 0.0);
+        if nub_lo > 0.0 && emb_outside && (do_lo > self.config.thickness_mm || do_hi < 0.0) {
             if let Some(&ref_vec) = self
                 .patch
                 .boundary_loop_mm
@@ -942,7 +1016,15 @@ impl<S: IntervalField> IntervalField for VolumeShimField<S> {
                     let m_hi_bound = (center - ref_pt).norm() + half_diag + 1e-6;
                     let body_hi = shell_hi.max(m_hi_bound);
                     let cnub_hi = nub_hi.max(m_hi_bound);
-                    return (shell_lo.min(nub_lo), body_hi.min(cnub_hi));
+                    let mut lo = shell_lo.min(nub_lo);
+                    let mut hi = body_hi.min(cnub_hi);
+                    if let Some((elo, ehi)) = emb_iv {
+                        let cemb_lo = elo.max(0.15 - do_hi);
+                        let cemb_hi = ehi.max(0.15 - do_lo).max(m_hi_bound);
+                        lo = lo.min(cemb_lo);
+                        hi = hi.min(cemb_hi);
+                    }
+                    return (lo, hi);
                 }
             }
         }
@@ -960,7 +1042,15 @@ impl<S: IntervalField> IntervalField for VolumeShimField<S> {
 
         let cnub_lo = nub_lo.max(m_lo);
         let cnub_hi = nub_hi.max(m_hi);
-        (body_lo.min(cnub_lo), body_hi.min(cnub_hi))
+        let mut lo = body_lo.min(cnub_lo);
+        let mut hi = body_hi.min(cnub_hi);
+        if let Some((elo, ehi)) = emb_iv {
+            let cemb_lo = elo.max(0.15 - do_hi).max(m_lo);
+            let cemb_hi = ehi.max(0.15 - do_lo).max(m_hi);
+            lo = lo.min(cemb_lo);
+            hi = hi.min(cemb_hi);
+        }
+        (lo, hi)
     }
 }
 
@@ -990,7 +1080,8 @@ impl<S: IntervalField> BatchIntervalField for VolumeShimField<S> {
 
         // If the entire batch AABB lies strictly inside the full-thickness interior
         // (d_mask <= -feather_border_mm), local_thickness == config.thickness_mm and
-        // d_mask cannot dominate shell or nubs, so we skip all 3 BVHs of PatchMaskSdf.
+        // d_mask cannot dominate shell, nubs, or emboss when lower-bounded above m_hi,
+        // so we skip all 3 BVHs of PatchMaskSdf.
         let (m_lo, m_hi) = self.mask_sdf.eval_interval(bmin, bmax);
         if m_lo.is_finite() && m_hi.is_finite() && m_hi <= -self.config.feather_border_mm {
             let full_t = self.config.thickness_mm;
@@ -1003,8 +1094,13 @@ impl<S: IntervalField> BatchIntervalField for VolumeShimField<S> {
                     )));
                 }
                 let shell = (-d_outer).max(d_outer - full_t);
-                if shell >= m_hi && nubs >= m_hi {
-                    out.push(shell.min(nubs));
+                let fast_res = shell.min(nubs);
+                let emb_clear = self
+                    .emboss
+                    .as_ref()
+                    .map_or(true, |label| label.lower_bound_point(p) >= fast_res);
+                if shell >= m_hi && nubs >= m_hi && emb_clear {
+                    out.push(fast_res);
                 } else {
                     let d_mask = self.mask_sdf.eval(p);
                     if !d_mask.is_finite() {
@@ -1013,7 +1109,19 @@ impl<S: IntervalField> BatchIntervalField for VolumeShimField<S> {
                         )));
                     }
                     let body = shell.max(d_mask);
-                    out.push(body.min(nubs.max(d_mask)));
+                    let mut res = body.min(nubs.max(d_mask));
+                    if let Some(label) = &self.emboss {
+                        if label.lower_bound_point(p) < res {
+                            let d_label = label.eval(p);
+                            if !d_label.is_finite() {
+                                return Err(OpError::SdfError(format!(
+                                    "non-finite emboss SDF in VolumeShimField::eval_batch_into at index {i}"
+                                )));
+                            }
+                            res = res.min(d_label.max(0.15 - d_outer).max(d_mask));
+                        }
+                    }
+                    out.push(res);
                 }
             }
             return Ok(());
@@ -1057,6 +1165,21 @@ impl<S> VolumeShimKit<S> {
     }
 }
 
+impl<S: ScalarField> VolumeShimKit<S> {
+    /// Embosses `"1mm"`, `"2mm"`, and `"3mm"` onto the non-skin surfaces of the 3 shims in this kit.
+    pub fn with_thickness_labels(self, label_config: EmbossLabelConfig) -> OpResult<Self> {
+        let [s1, s2, s3] = self.shims;
+        Ok(Self {
+            detents: self.detents,
+            shims: [
+                s1.with_thickness_label(label_config)?,
+                s2.with_thickness_label(label_config)?,
+                s3.with_thickness_label(label_config)?,
+            ],
+        })
+    }
+}
+
 /// Builds a matched `[1.0, 2.0, 3.0] mm` [`VolumeShimKit`] sharing one deterministic [`ShimDetentField`].
 pub fn build_volume_shim_kit<S: IntervalField + Clone>(
     liner_outer_sdf: S,
@@ -1089,6 +1212,18 @@ pub fn build_volume_shim_kit<S: IntervalField + Clone>(
         })?;
 
     Ok(VolumeShimKit { detents, shims })
+}
+
+/// Builds a matched `[1.0, 2.0, 3.0] mm` [`VolumeShimKit`] with embossed `"1mm"`, `"2mm"`, `"3mm"`
+/// labels on each shim's non-skin outer surface.
+pub fn build_embossed_volume_shim_kit<S: IntervalField + Clone>(
+    liner_outer_sdf: S,
+    patch: &AnatomicalPatch,
+    base_config: VolumeShimConfig,
+    label_config: EmbossLabelConfig,
+) -> OpResult<VolumeShimKit<S>> {
+    build_volume_shim_kit(liner_outer_sdf, patch, base_config)?
+        .with_thickness_labels(label_config)
 }
 
 /// Quantitative conformance and keying clearance report for a meshed [`VolumeShimField`].
@@ -1184,8 +1319,12 @@ pub fn verify_shim_conformance<S: IntervalField, L: ScalarField>(
                 }
             }
 
-            // 2. Non-skin outer surface inside full-thickness interior.
-            if check_outer && align > 0.5 {
+            // 2. Non-skin outer surface inside full-thickness interior (excluding embossed label strokes
+            // and immediate 0.50 mm Marching Tetrahedra transition shoulder around strokes).
+            let outside_emboss = shim_field
+                .emboss()
+                .map_or(true, |label| label.eval(p) > 0.50);
+            if check_outer && align > 0.5 && outside_emboss {
                 outer_interior_vertices += 1;
                 let err = (d_outer - cfg.thickness_mm).abs();
                 max_outer_thickness_error_mm = max_outer_thickness_error_mm.max(err);
@@ -1249,7 +1388,10 @@ pub fn verify_shim_conformance<S: IntervalField, L: ScalarField>(
 }
 
 #[inline]
-fn finite_diff_grad<S: ScalarField + ?Sized>(sdf: &S, p: Point3<f64>) -> OpResult<Vector3<f64>> {
+pub(crate) fn finite_diff_grad<S: ScalarField + ?Sized>(
+    sdf: &S,
+    p: Point3<f64>,
+) -> OpResult<Vector3<f64>> {
     const EPS: f64 = 0.05;
     let gx = (sdf.eval(p + Vector3::x() * EPS) - sdf.eval(p - Vector3::x() * EPS)) / (2.0 * EPS);
     let gy = (sdf.eval(p + Vector3::y() * EPS) - sdf.eval(p - Vector3::y() * EPS)) / (2.0 * EPS);
@@ -1264,7 +1406,7 @@ fn finite_diff_grad<S: ScalarField + ?Sized>(sdf: &S, p: Point3<f64>) -> OpResul
     Ok(g / norm)
 }
 
-fn project_to_surface<S: ScalarField + ?Sized>(
+pub(crate) fn project_to_surface<S: ScalarField + ?Sized>(
     sdf: &S,
     mut p: Point3<f64>,
 ) -> OpResult<(Point3<f64>, Vector3<f64>)> {

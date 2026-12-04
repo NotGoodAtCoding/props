@@ -8,6 +8,7 @@ pub mod afo;
 pub mod blend;
 pub mod bridge;
 pub mod comfort_brim;
+pub mod emboss;
 pub mod heuristic_field;
 pub mod hygiene_skin;
 pub mod mating;
@@ -27,6 +28,13 @@ pub use comfort_brim::{
     build_comfort_brim_lattice, ComfortBrimDensityField, ComfortBrimEnvelope,
     ComfortBrimTopologyWeights, MAX_BRIM_FLARE_ANGLE_DEG, MIN_RETENTION_BRIM_OFFSET_MM,
     SAFE_BRIM_RAMP_ANGLE_DEG, SMOOTHSTEP5_MAX_SLOPE,
+};
+pub use emboss::{
+    format_shim_thickness_label, is_supported_emboss_char, layout_vector_label,
+    verify_embossed_shim, EmbossLabelConfig, EmbossVerificationReport, EmbossedLabelField,
+    VectorLabelLayout, DEFAULT_EMBOSS_CHAR_HEIGHT_MM, DEFAULT_EMBOSS_RELIEF_MM,
+    DEFAULT_EMBOSS_SEGMENT_LEN_MM, DEFAULT_EMBOSS_STROKE_WIDTH_MM, MIN_EMBOSS_CHAR_HEIGHT_MM,
+    MIN_EMBOSS_STROKE_WIDTH_MM,
 };
 pub use stiffness::{
     invert_blended_stiffness_to_density, invert_target_stiffness_to_density,
@@ -58,10 +66,11 @@ pub use mesher::{
     MesherProgress, MesherStep, OwnedBatchAdapter, ScalarBatchAdapter,
 };
 pub use shims::{
-    build_volume_shim_kit, verify_shim_conformance, ShimConformanceReport, ShimDetentField,
-    ShimKeyNub, VolumeShimConfig, VolumeShimField, VolumeShimKit, DEFAULT_FEATHER_BORDER_MM,
-    DEFAULT_FEATHER_EDGE_MM, DEFAULT_KEY_CLEARANCE_MM, DEFAULT_KEY_NUB_DIAMETER_MM,
-    DEFAULT_KEY_NUB_HEIGHT_MM, MIN_KEY_CLEARANCE_MM, SHIM_KIT_THICKNESSES_MM,
+    build_embossed_volume_shim_kit, build_volume_shim_kit, verify_shim_conformance,
+    ShimConformanceReport, ShimDetentField, ShimKeyNub, VolumeShimConfig, VolumeShimField,
+    VolumeShimKit, DEFAULT_FEATHER_BORDER_MM, DEFAULT_FEATHER_EDGE_MM, DEFAULT_KEY_CLEARANCE_MM,
+    DEFAULT_KEY_NUB_DIAMETER_MM, DEFAULT_KEY_NUB_HEIGHT_MM, MIN_KEY_CLEARANCE_MM,
+    SHIM_KIT_THICKNESSES_MM,
 };
 pub use socket::{
     generate_gyroid_aligned_vents, PyramidMountSpec, RigidSocketConfig, RigidSocketField, VentPort,
