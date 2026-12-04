@@ -404,9 +404,9 @@ impl WinklerFoundation {
         load_factor: f64,
         energy: &mut f64,
         internal_forces: &mut [f64],
-        mut triplets: Option<&mut Vec<Triplet<usize, usize, f64>>>,
+        triplets: Option<&mut Vec<Triplet<usize, usize, f64>>>,
     ) -> OpResult<()> {
-        let block_fn = triplets.as_deref_mut().map(|tris| {
+        let block_fn = triplets.map(|tris| {
             move |node: usize, k_block: &Matrix3<f64>| {
                 let base = 3 * node;
                 for r in 0..3 {

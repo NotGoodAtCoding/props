@@ -11,7 +11,7 @@ native = ["dep:faer", "dep:op-fem-core", "dep:op-lattice", "dep:rayon"]
 openapi = ["dep:utoipa", "op-core/openapi"]
 
 [dependencies]
-faer = { version = "0.24", optional = true }
+faer = { workspace = true, optional = true }
 nalgebra.workspace = true
 op-core = { path = "../op-core" }
 op-fem-core = { path = "../op-fem-core", optional = true }
@@ -22,7 +22,7 @@ serde.workspace = true
 utoipa = { workspace = true, optional = true }
 
 [dev-dependencies]
-approx = "0.5"
+approx.workspace = true
 serde_json.workspace = true
 
 [[example]]

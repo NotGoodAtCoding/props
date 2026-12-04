@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use op_core::{read_stl_bytes, try_write_binary_stl_bytes, OpError, OpResult, TriMesh, Vec3};
+use op_core::{
+    read_stl_bytes, try_write_binary_stl_bytes, ClinicalAnnotation, FitHistoryEntry, OpError,
+    OpResult, TriMesh, Vec3,
+};
 use op_rectify::{build_coupled_liner_socket_sdfs, OpRecipe, RectificationResult, ScanQaReport};
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +26,10 @@ pub struct ProjectManifest {
     pub qa_report: Option<ScanQaReport>,
     #[serde(default)]
     pub fea_summary: Option<FeaOptimizationSummary>,
+    #[serde(default)]
+    pub annotations: Vec<ClinicalAnnotation>,
+    #[serde(default)]
+    pub fit_history: Vec<FitHistoryEntry>,
     pub status_message: String,
 }
 
@@ -42,6 +49,12 @@ pub struct ProjectSnapshot {
 /// Builds a [`ProjectManifest`] from [`ClinicianState`].
 pub fn build_manifest(state: &ClinicianState) -> OpResult<ProjectManifest> {
     state.params.validate()?;
+    for ann in &state.annotations {
+        ann.validate()?;
+    }
+    for entry in &state.fit_history {
+        entry.validate()?;
+    }
     Ok(ProjectManifest {
         schema_version: OPPROJ_SCHEMA_VERSION.to_string(),
         project_name: state.project_name.clone(),
@@ -50,6 +63,8 @@ pub fn build_manifest(state: &ClinicianState) -> OpResult<ProjectManifest> {
         landmarks: state.landmarks.clone(),
         qa_report: state.qa_report.clone(),
         fea_summary: state.fea_summary.clone(),
+        annotations: state.annotations.clone(),
+        fit_history: state.fit_history.clone(),
         status_message: state.status_message.clone(),
     })
 }
@@ -98,6 +113,12 @@ pub fn from_snapshot(snap: ProjectSnapshot) -> OpResult<ClinicianState> {
         )));
     }
     snap.manifest.params.validate()?;
+    for ann in &snap.manifest.annotations {
+        ann.validate()?;
+    }
+    for entry in &snap.manifest.fit_history {
+        entry.validate()?;
+    }
     if let Some(ref rec) = snap.recipe {
         rec.validate()?;
     }
@@ -152,6 +173,11 @@ fn restore_state(
     state.landmarks = manifest.landmarks;
     state.qa_report = manifest.qa_report;
     state.fea_summary = manifest.fea_summary;
+    state.annotations = manifest.annotations;
+    state.fit_history = manifest.fit_history;
+    state.selected_annotation_id = state.annotations.first().map(|a| a.id);
+    state.next_annotation_seq = (state.annotations.len() + state.fit_history.len() + 1) as u64;
+    state.annotations_revision = state.annotations_revision.wrapping_add(1);
     state.baseline_recipe = baseline_recipe;
     state.recipe = recipe;
     state.canonical_mesh = canonical_mesh;
@@ -207,7 +233,11 @@ pub mod native {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::*;
+    use op_core::{read_stl_bytes, try_write_binary_stl_bytes, OpError, OpResult, TriMesh};
+    use op_rectify::OpRecipe;
+
+    use super::{build_manifest, restore_state, ProjectManifest, OPPROJ_SCHEMA_VERSION};
+    use crate::state::ClinicianState;
 
     /// Saves the complete clinician project into an `.opproj` directory via `std::fs`.
     pub fn save_opproj_dir(dir: &Path, state: &ClinicianState) -> OpResult<()> {
@@ -268,6 +298,12 @@ pub mod native {
             )));
         }
         manifest.params.validate()?;
+        for ann in &manifest.annotations {
+            ann.validate()?;
+        }
+        for entry in &manifest.fit_history {
+            entry.validate()?;
+        }
 
         let recipe = read_opt_string(&dir.join("recipe.json"))?
             .map(|s| OpRecipe::from_json(&s))
@@ -372,7 +408,7 @@ pub mod wasm {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
-    use super::*;
+    use op_core::{OpError, OpResult};
 
     #[derive(Debug, Clone)]
     pub struct BrowserUpload {
@@ -384,6 +420,7 @@ pub mod wasm {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum UploadKind {
         Stl,
+        FollowupStl,
         ProjectJson,
     }
 
@@ -478,8 +515,8 @@ pub mod wasm {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::state::DeviceKind;
+    use super::{from_snapshot, native, to_snapshot, ProjectSnapshot};
+    use crate::state::{ClinicianState, DeviceKind, WizardStep};
 
     #[test]
     fn opproj_directory_round_trip_preserves_state_and_meshes() {
@@ -528,5 +565,117 @@ mod tests {
         assert_eq!(restored.project_name, state.project_name);
         assert_eq!(restored.params, state.params);
         assert!(restored.coupled_sdfs.is_some());
+    }
+
+    #[test]
+    fn opproj_and_snapshot_preserve_annotations_modifier_ids_and_fit_history_losslessly() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+        state.go_to_step(WizardStep::LinerAndLattice).unwrap();
+
+        let (lms, _) = state.resolve_clinical_landmarks().unwrap();
+        let crest = lms.tibial_crest;
+        let ann1 = state
+            .add_annotation(
+                crest,
+                16.0,
+                op_core::SymptomType::BonyPain,
+                4,
+                "Anterior tibial crest pressure",
+            )
+            .unwrap();
+        state.suggest_relief_for_annotation(ann1).unwrap();
+        let ann2 = state
+            .add_annotation(
+                lms.calf_belly,
+                24.0,
+                op_core::SymptomType::Slippage,
+                2,
+                "Mild distal slippage",
+            )
+            .unwrap();
+        state
+            .update_annotation(
+                ann2,
+                op_core::SymptomType::Slippage,
+                2,
+                24.0,
+                op_core::ResolutionStatus::Improved,
+                "Added 1mm shim plan".to_string(),
+            )
+            .unwrap();
+        let hist = state
+            .record_fit_history_entry("v1.2-relief", "Clinic follow-up relief")
+            .unwrap();
+
+        // 1. Directory .opproj round-trip
+        let dir = std::env::temp_dir().join("op_ui_test_roundtrip_annotations_opproj");
+        let _ = std::fs::remove_dir_all(&dir);
+        native::save_opproj_dir(&dir, &state).unwrap();
+        let loaded = native::load_opproj_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.annotations.len(), state.annotations.len());
+        for (got, exp) in loaded.annotations.iter().zip(&state.annotations) {
+            assert_eq!(got.id, exp.id);
+            assert_eq!(got.timestamp, exp.timestamp);
+            assert!((got.position_mm - exp.position_mm).norm() < 1e-12);
+            assert!((got.radius_mm - exp.radius_mm).abs() < 1e-12);
+            assert_eq!(got.symptom, exp.symptom);
+            assert_eq!(got.severity, exp.severity);
+            assert_eq!(got.linked_modifier_id, exp.linked_modifier_id);
+            assert_eq!(got.linked_export_version, exp.linked_export_version);
+            assert_eq!(got.status, exp.status);
+            assert_eq!(got.notes, exp.notes);
+        }
+        assert_eq!(loaded.fit_history, state.fit_history);
+        assert_eq!(loaded.fit_history[0].id, hist.id);
+        assert_eq!(
+            loaded.annotations[0].linked_modifier_id,
+            state.annotations[0].linked_modifier_id
+        );
+        assert_eq!(
+            loaded.recipe.as_ref().unwrap().operations,
+            state.recipe.as_ref().unwrap().operations
+        );
+
+        // 2. WASM ProjectSnapshot JSON round-trip
+        let snap = to_snapshot(&state).unwrap();
+        let json_bytes = serde_json::to_vec(&snap).unwrap();
+        let decoded: ProjectSnapshot = serde_json::from_slice(&json_bytes).unwrap();
+        let restored = from_snapshot(decoded).unwrap();
+        assert_eq!(restored.annotations.len(), state.annotations.len());
+        for (got, exp) in restored.annotations.iter().zip(&state.annotations) {
+            assert_eq!(got.id, exp.id);
+            assert_eq!(got.timestamp, exp.timestamp);
+            assert!((got.position_mm - exp.position_mm).norm() < 1e-12);
+            assert!((got.radius_mm - exp.radius_mm).abs() < 1e-12);
+            assert_eq!(got.symptom, exp.symptom);
+            assert_eq!(got.severity, exp.severity);
+            assert_eq!(got.linked_modifier_id, exp.linked_modifier_id);
+            assert_eq!(got.linked_export_version, exp.linked_export_version);
+            assert_eq!(got.status, exp.status);
+            assert_eq!(got.notes, exp.notes);
+        }
+        assert_eq!(restored.fit_history, state.fit_history);
+        assert_eq!(
+            restored.annotations[0].linked_modifier_id,
+            state.annotations[0].linked_modifier_id
+        );
+        assert_eq!(
+            restored.recipe.as_ref().unwrap().operations,
+            state.recipe.as_ref().unwrap().operations
+        );
+
+        // 3. Backwards compatibility: Iteration 1 manifest JSON without annotations/fit_history.
+        let mut raw_val = serde_json::to_value(&snap).unwrap();
+        let man_obj = raw_val["manifest"].as_object_mut().unwrap();
+        man_obj.remove("annotations");
+        man_obj.remove("fit_history");
+        let legacy_snap: ProjectSnapshot = serde_json::from_value(raw_val).unwrap();
+        let legacy_restored = from_snapshot(legacy_snap).unwrap();
+        assert!(legacy_restored.annotations.is_empty());
+        assert!(legacy_restored.fit_history.is_empty());
     }
 }

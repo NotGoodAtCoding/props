@@ -1,12 +1,12 @@
 //! 4-axis rotary CNC foam-carver G-code generator and ball-nose stock-removal simulator.
 
-use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fmt::Write;
 
+use op_core::{OpError, OpResult, TriMesh, Vec3};
 use serde::{Deserialize, Serialize};
 
-use op_core::{math3d, OpError, OpResult, TriMesh, Vec3};
+use crate::bvh::TriBvh;
 
 /// Generated 4-axis rotary G-code and ball-nose stock-removal verification metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,33 +21,6 @@ pub struct CarverCamResult {
     pub stock_radius_mm: f64,
     pub ball_radius_mm: f64,
     pub warnings: Vec<String>,
-}
-
-fn ray_tri_x_dist(origin: Vec3, direction: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f64> {
-    let e1 = math3d::v_sub(v1, v0);
-    let e2 = math3d::v_sub(v2, v0);
-    let pvec = math3d::v_cross(direction, e2);
-    let det = math3d::v_dot(e1, pvec);
-    if det.abs() < 1e-9 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let tvec = math3d::v_sub(origin, v0);
-    let u = math3d::v_dot(tvec, pvec) * inv_det;
-    if !(-1e-5..=1.00001).contains(&u) {
-        return None;
-    }
-    let qvec = math3d::v_cross(tvec, e1);
-    let v = math3d::v_dot(direction, qvec) * inv_det;
-    if v < -1e-5 || u + v > 1.00001 {
-        return None;
-    }
-    let t = math3d::v_dot(e2, qvec) * inv_det;
-    if t > 1e-4 {
-        Some(t)
-    } else {
-        None
-    }
 }
 
 fn sample_cylindrical_heightmap(
@@ -68,41 +41,13 @@ fn sample_cylindrical_heightmap(
         .map(|k| 2.0 * PI * k as f64 / n_theta as f64)
         .collect();
 
-    let bucket_size = (z_step_mm * 2.0).max(2.0);
-    let mut buckets: HashMap<i32, Vec<usize>> = HashMap::new();
-    for (fi, &[a, b, c_idx]) in positive_mesh.faces.iter().enumerate() {
-        let za = positive_mesh.vertices[a].z;
-        let zb = positive_mesh.vertices[b].z;
-        let zc = positive_mesh.vertices[c_idx].z;
-        let b_lo = (za.min(zb).min(zc) / bucket_size).floor() as i32;
-        let b_hi = (za.max(zb).max(zc) / bucket_size).floor() as i32;
-        for bk in b_lo..=b_hi {
-            buckets.entry(bk).or_default().push(fi);
-        }
-    }
-
+    let bvh = TriBvh::build(positive_mesh);
     let mut grid = vec![vec![0.0f64; n_theta]; n_z];
     for (iz, &z) in z_vals.iter().enumerate() {
-        let bk = (z / bucket_size).floor() as i32;
         let origin = Vec3::new(c.x, c.y, z);
-        if let Some(cand_faces) = buckets.get(&bk) {
-            for (it, &th) in thetas.iter().enumerate() {
-                let dir = Vec3::new(th.cos(), th.sin(), 0.0);
-                let mut max_r = 0.0f64;
-                for &fi in cand_faces {
-                    let [a, b, c_idx] = positive_mesh.faces[fi];
-                    if let Some(t) = ray_tri_x_dist(
-                        origin,
-                        dir,
-                        positive_mesh.vertices[a],
-                        positive_mesh.vertices[b],
-                        positive_mesh.vertices[c_idx],
-                    ) {
-                        max_r = max_r.max(t);
-                    }
-                }
-                grid[iz][it] = max_r;
-            }
+        for (it, &th) in thetas.iter().enumerate() {
+            let dir = Vec3::new(th.cos(), th.sin(), 0.0);
+            grid[iz][it] = bvh.ray_max_t(origin, dir);
         }
     }
 
@@ -183,14 +128,24 @@ pub fn generate_4axis_gcode_and_simulate(
 
     let (z_vals, r_target) = sample_cylindrical_heightmap(positive_mesh, z_step_mm, n_theta);
     let n_z = z_vals.len();
-    let max_r = r_target
-        .iter()
-        .flat_map(|row| row.iter().copied())
-        .fold(0.0f64, f64::max);
+    let mut min_r = f64::INFINITY;
+    let mut max_r = 0.0_f64;
+    for row in &r_target {
+        for &r in row {
+            if r > 0.0 {
+                min_r = min_r.min(r);
+            }
+            max_r = max_r.max(r);
+        }
+    }
+    let min_arc_r = min_r.min(max_r).max(1.0);
     let stock_r = max_r + 8.0;
     let dz_step = (z_vals[n_z - 1] - z_vals[0]) / (n_z - 1).max(1) as f64;
     let max_dz_idx = ((ball_radius_mm / dz_step.max(0.5)).ceil() as usize).max(1);
     let dtheta = 2.0 * PI / n_theta as f64;
+    let max_dt_idx = ((ball_radius_mm / (min_arc_r * dtheta)).ceil() as isize)
+        .max(6)
+        .min((n_theta / 2) as isize);
 
     let mut r_center = vec![vec![0.0f64; n_theta]; n_z];
     for iz in 0..n_z {
@@ -204,7 +159,7 @@ pub fn generate_4axis_gcode_and_simulate(
                 if dz.abs() >= ball_radius_mm {
                     continue;
                 }
-                for dt_i in -6isize..=6 {
+                for dt_i in -max_dt_idx..=max_dt_idx {
                     let jt = (it as isize + dt_i).rem_euclid(n_theta as isize) as usize;
                     let rs = row[jt];
                     let d_arc = rs * (dt_i as f64 * dtheta);
@@ -293,7 +248,7 @@ pub fn generate_4axis_gcode_and_simulate(
                 if dz.abs() >= ball_radius_mm {
                     continue;
                 }
-                for dt_i in -6isize..=6 {
+                for dt_i in -max_dt_idx..=max_dt_idx {
                     let jt = (it as isize + dt_i).rem_euclid(n_theta as isize) as usize;
                     let d_arc = rs * (dt_i as f64 * dtheta);
                     let rad2 = ball_radius_mm * ball_radius_mm - dz * dz - d_arc * d_arc;

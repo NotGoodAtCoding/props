@@ -8,7 +8,9 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+approx = "0.5"
 bytemuck = { version = "1.25.2", features = ["derive"] }
+faer = "0.24"
 nalgebra = "0.34.2"
 parry3d = "0.25.3"
 serde = { version = "1.0.229", features = ["derive"] }

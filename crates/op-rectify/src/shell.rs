@@ -943,17 +943,13 @@ pub fn build_afo_shell(
     patch.validate()?;
 
     let loops = patch.boundary_loops();
-    if loops.is_empty() {
+    let Some(main_loop) = loops.iter().max_by_key(|lp| lp.len()) else {
         return Err(OpError::NonManifoldMesh(
             "AFO trimline patch produced no open boundary loop".to_string(),
         ));
-    }
+    };
 
     let mut p_verts = patch.vertices.clone();
-    let main_loop = loops
-        .iter()
-        .max_by_key(|lp| lp.len())
-        .expect("loops checked non-empty");
     let m = main_loop.len();
     for _ in 0..6 {
         let mut updates = Vec::with_capacity(m);

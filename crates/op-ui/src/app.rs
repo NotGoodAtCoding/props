@@ -1,7 +1,7 @@
 //! Dual-target `eframe::App` implementing the 4-step O&P clinician wizard.
 
 use egui::{Color32, RichText};
-use op_core::{OpError, TriMesh};
+use op_core::{OpError, ResolutionStatus, SymptomType, TriMesh};
 use op_mfg::{LinerMaterialProfile, SlicerTarget, SocketMaterialProfile};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -11,7 +11,7 @@ use crate::project_io;
 use crate::state::{
     ClinicianState, DeviceKind, LinerSkinOption, WizardStep,
 };
-use crate::viewport::ViewportState;
+use crate::viewport::{symptom_color, HeatmapMode, ViewportState};
 
 #[cfg(target_arch = "wasm32")]
 use std::{cell::RefCell, rc::Rc};
@@ -30,7 +30,12 @@ pub struct OpUiApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub last_fea_progress: Option<JobProgress>,
     pub last_job_summary: Option<String>,
-    pub native_opproj_dir: String,
+    pub pending_symptom: SymptomType,
+    pub pending_severity: u8,
+    pub pending_radius_mm: f64,
+    pub pending_pin_notes: String,
+    pub fit_version_draft: String,
+    pub fit_notes_draft: String,
     #[cfg(target_arch = "wasm32")]
     wasm_upload_inbox: Rc<RefCell<Option<op_core::OpResult<BrowserUpload>>>>,
 }
@@ -67,7 +72,12 @@ impl OpUiApp {
             #[cfg(not(target_arch = "wasm32"))]
             last_fea_progress: None,
             last_job_summary: None,
-            native_opproj_dir: "patient_project.opproj".to_string(),
+            pending_symptom: SymptomType::BonyPain,
+            pending_severity: 3,
+            pending_radius_mm: 18.0,
+            pending_pin_notes: String::new(),
+            fit_version_draft: "v1.0".to_string(),
+            fit_notes_draft: String::new(),
             #[cfg(target_arch = "wasm32")]
             wasm_upload_inbox: Rc::new(RefCell::new(None)),
         }
@@ -216,10 +226,25 @@ impl OpUiApp {
                 match res {
                     Ok(upload) => match upload.kind {
                         UploadKind::Stl => {
-                            if let Err(err) =
-                                self.state.load_stl_bytes(&upload.filename, &upload.bytes)
+                            match self.state.load_stl_bytes(&upload.filename, &upload.bytes) {
+                                Ok(()) => {
+                                    self.reset_active_jobs();
+                                    self.last_job_summary = None;
+                                }
+                                Err(err) => self.set_error(err),
+                            }
+                        }
+                        UploadKind::FollowupStl => {
+                            match self
+                                .state
+                                .load_followup_stl_bytes(&upload.filename, &upload.bytes)
                             {
-                                self.set_error(err);
+                                Ok(()) => {
+                                    self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                                    self.viewport.heatmap_enabled = true;
+                                    ctx.request_repaint();
+                                }
+                                Err(err) => self.set_error(err),
                             }
                         }
                         UploadKind::ProjectJson => {
@@ -256,8 +281,14 @@ impl OpUiApp {
                 }
                 Err(err) => self.set_error(err),
             }
-        } else if let Err(err) = self.state.load_stl_bytes(filename, bytes) {
-            self.set_error(err);
+        } else {
+            match self.state.load_stl_bytes(filename, bytes) {
+                Ok(()) => {
+                    self.reset_active_jobs();
+                    self.last_job_summary = None;
+                }
+                Err(err) => self.set_error(err),
+            }
         }
     }
 
@@ -285,7 +316,6 @@ impl OpUiApp {
                     {
                         if ui.button("Open .opproj").clicked() {
                             if let Some(dir) = project_io::native::pick_open_opproj_dir() {
-                                self.native_opproj_dir = dir.display().to_string();
                                 match project_io::native::load_opproj_dir(&dir) {
                                     Ok(loaded) => {
                                         self.state = loaded;
@@ -301,7 +331,6 @@ impl OpUiApp {
                             {
                                 match project_io::native::save_opproj_dir(&target, &self.state) {
                                     Ok(()) => {
-                                        self.native_opproj_dir = target.display().to_string();
                                         self.state.status_message =
                                             format!("Saved project to {}", target.display());
                                         self.state.last_error = None;
@@ -436,6 +465,15 @@ impl OpUiApp {
                         WizardStep::LinerAndLattice => self.draw_step_lattice(ui),
                         WizardStep::ExportToSlicer => self.draw_step_export(ui),
                     }
+                    if self.state.canonical_mesh.is_some() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        self.draw_atrophy_diff_section(ui);
+                        ui.add_space(6.0);
+                        self.draw_pain_map_section(ui);
+                        ui.add_space(6.0);
+                        self.draw_fit_history_section(ui);
+                    }
                 });
             });
     }
@@ -449,8 +487,12 @@ impl OpUiApp {
         ui.horizontal_wrapped(|ui| {
             for dev in DeviceKind::all() {
                 if ui.button(dev.label()).clicked() {
-                    if let Err(err) = self.state.load_sample(dev) {
-                        self.set_error(err);
+                    match self.state.load_sample(dev) {
+                        Ok(()) => {
+                            self.reset_active_jobs();
+                            self.last_job_summary = None;
+                        }
+                        Err(err) => self.set_error(err),
                     }
                 }
             }
@@ -468,8 +510,12 @@ impl OpUiApp {
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("scan.stl");
-                            if let Err(err) = self.state.load_stl_bytes(name, &bytes) {
-                                self.set_error(err);
+                            match self.state.load_stl_bytes(name, &bytes) {
+                                Ok(()) => {
+                                    self.reset_active_jobs();
+                                    self.last_job_summary = None;
+                                }
+                                Err(err) => self.set_error(err),
                             }
                         }
                         Err(err) => self.set_error(err),
@@ -627,63 +673,89 @@ impl OpUiApp {
 
     fn draw_step_lattice(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Clinical Liner Controls").strong());
-        ui.add(
-            egui::Slider::new(&mut self.state.params.bony_relief_softness, 0.0..=1.0)
-                .text("Bony Relief Softness")
-                .step_by(0.05),
-        );
-        ui.add(
-            egui::Slider::new(
-                &mut self.state.params.volume_swing_accommodation,
-                0.0..=1.0,
+        let mut lattice_changed = false;
+        lattice_changed |= ui
+            .add(
+                egui::Slider::new(&mut self.state.params.bony_relief_softness, 0.0..=1.0)
+                    .text("Bony Relief Softness")
+                    .step_by(0.05),
             )
-            .text("Volume-Swing Accommodation")
-            .step_by(0.05),
-        );
+            .changed();
+        lattice_changed |= ui
+            .add(
+                egui::Slider::new(
+                    &mut self.state.params.volume_swing_accommodation,
+                    0.0..=1.0,
+                )
+                .text("Volume-Swing Accommodation")
+                .step_by(0.05),
+            )
+            .changed();
 
         ui.add_space(4.0);
         ui.label("Hygiene Skin Mode:");
         ui.horizontal(|ui| {
-            ui.radio_value(
-                &mut self.state.params.liner_skin_mode,
-                LinerSkinOption::WashableOpenCell,
-                LinerSkinOption::WashableOpenCell.label(),
-            );
-            ui.radio_value(
-                &mut self.state.params.liner_skin_mode,
-                LinerSkinOption::SoftSkin,
-                LinerSkinOption::SoftSkin.label(),
-            );
+            lattice_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_skin_mode,
+                    LinerSkinOption::WashableOpenCell,
+                    LinerSkinOption::WashableOpenCell.label(),
+                )
+                .changed();
+            lattice_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_skin_mode,
+                    LinerSkinOption::SoftSkin,
+                    LinerSkinOption::SoftSkin.label(),
+                )
+                .changed();
         });
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Nozzle Size:");
             for preset in [0.4, 0.6, 0.8] {
-                ui.selectable_value(
-                    &mut self.state.params.nozzle_mm,
-                    preset,
-                    format!("{preset:.1} mm"),
-                );
+                lattice_changed |= ui
+                    .selectable_value(
+                        &mut self.state.params.nozzle_mm,
+                        preset,
+                        format!("{preset:.1} mm"),
+                    )
+                    .changed();
             }
         });
-        ui.add(
-            egui::Slider::new(&mut self.state.params.nozzle_mm, 0.25..=1.2)
-                .text("Custom Nozzle (mm)")
-                .step_by(0.05),
-        );
+        lattice_changed |= ui
+            .add(
+                egui::Slider::new(&mut self.state.params.nozzle_mm, 0.25..=1.2)
+                    .text("Custom Nozzle (mm)")
+                    .step_by(0.05),
+            )
+            .changed();
+
+        let is_afo = self.state.params.device_kind == DeviceKind::Afo;
+        let socket_label = if is_afo {
+            "Synthesize Coupled Rigid AFO Outer Shell"
+        } else {
+            "Synthesize Coupled Rigid Outer Socket"
+        };
+        let wall_label = if is_afo {
+            "Rigid AFO Shell Wall (mm)"
+        } else {
+            "Rigid Socket Wall (mm)"
+        };
 
         ui.add_space(4.0);
-        ui.checkbox(
-            &mut self.state.params.include_rigid_socket,
-            "Synthesize Coupled Rigid Outer Socket",
-        );
+        lattice_changed |= ui
+            .checkbox(&mut self.state.params.include_rigid_socket, socket_label)
+            .changed();
         if self.state.params.include_rigid_socket {
-            ui.add(
-                egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
-                    .text("Rigid Socket Wall (mm)")
-                    .step_by(0.25),
-            );
+            lattice_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.state.params.socket_wall_mm, 3.5..=8.0)
+                        .text(wall_label)
+                        .step_by(0.25),
+                )
+                .changed();
         }
 
         ui.add_space(6.0);
@@ -691,57 +763,79 @@ impl OpUiApp {
             .default_open(false)
             .show(ui, |ui| {
                 let adv = &mut self.state.params.advanced;
-                ui.add(
-                    egui::Slider::new(&mut adv.native_voxel_mm, 0.35..=2.5)
-                        .text("Native Mesher Voxel (mm)")
-                        .step_by(0.05),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.wasm_preview_voxel_mm, 1.2..=3.5)
-                        .text("WASM Preview Voxel (mm)")
-                        .step_by(0.1),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.sdf_grid_pitch_mm, 1.0..=4.0)
-                        .text("SdfGrid Mipmap Pitch (mm)")
-                        .step_by(0.25),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.gyroid_cell_mm, 12.0..=36.0)
-                        .text("Gyroid Cell Size (mm)")
-                        .step_by(1.0),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.diamond_cell_mm, 8.0..=24.0)
-                        .text("Offset Diamond Cell (mm)")
-                        .step_by(1.0),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.auxetic_cell_mm, 8.0..=20.0)
-                        .text("Auxetic Cell Size (mm)")
-                        .step_by(1.0),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.frame_budget_ms, 1.0..=8.0)
-                        .text("WASM Frame Budget (ms <= 8)")
-                        .step_by(0.5),
-                );
-                ui.add(
-                    egui::Slider::new(&mut adv.wasm_cells_per_slice, 1..=32)
-                        .text("Cells / Time Slice"),
-                );
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.native_voxel_mm, 0.35..=2.5)
+                            .text("Native Mesher Voxel (mm)")
+                            .step_by(0.05),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.wasm_preview_voxel_mm, 1.2..=3.5)
+                            .text("WASM Preview Voxel (mm)")
+                            .step_by(0.1),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.sdf_grid_pitch_mm, 1.0..=4.0)
+                            .text("SdfGrid Mipmap Pitch (mm)")
+                            .step_by(0.25),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.gyroid_cell_mm, 12.0..=36.0)
+                            .text("Gyroid Cell Size (mm)")
+                            .step_by(1.0),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.diamond_cell_mm, 8.0..=24.0)
+                            .text("Offset Diamond Cell (mm)")
+                            .step_by(1.0),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.auxetic_cell_mm, 8.0..=20.0)
+                            .text("Auxetic Cell Size (mm)")
+                            .step_by(1.0),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.frame_budget_ms, 1.0..=8.0)
+                            .text("WASM Frame Budget (ms <= 8)")
+                            .step_by(0.5),
+                    )
+                    .changed();
+                lattice_changed |= ui
+                    .add(
+                        egui::Slider::new(&mut adv.wasm_cells_per_slice, 1..=32)
+                            .text("Cells / Time Slice"),
+                    )
+                    .changed();
                 ui.horizontal(|ui| {
                     ui.label("Deterministic Seed:");
-                    ui.add(egui::DragValue::new(&mut adv.seed).speed(1));
+                    lattice_changed |= ui.add(egui::DragValue::new(&mut adv.seed).speed(1)).changed();
                 });
             });
+        if lattice_changed {
+            self.state.invalidate_lattice();
+        }
 
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new("Biomechanical FEA Optimization").strong());
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !self.fea_jobs.is_running() {
+            if self.state.params.device_kind == DeviceKind::Afo {
+                ui.add_enabled(false, egui::Button::new("Run Full Biomechanical FEA"));
+                ui.small("3D socket Macro-FEA applies to TT/TF prosthetic limbs; AFO uses anatomical malleolar/metatarsal pressure fields.");
+            } else if !self.fea_jobs.is_running() {
                 let can_run_fea = !self.jobs.is_running();
                 if ui
                     .add_enabled(can_run_fea, egui::Button::new("Run Full Biomechanical FEA"))
@@ -836,7 +930,16 @@ impl OpUiApp {
 
         ui.add_space(8.0);
         if !self.jobs.is_running() {
-            if ui.button("Generate Liner & Socket").clicked() {
+            let gen_label = if self.state.params.device_kind == DeviceKind::Afo {
+                if self.state.params.include_rigid_socket {
+                    "Generate AFO Liner & Shell"
+                } else {
+                    "Generate AFO Liner"
+                }
+            } else {
+                "Generate Liner & Socket"
+            };
+            if ui.button(gen_label).clicked() {
                 match self.state.build_lattice_job_input() {
                     Ok(input) => {
                         if let Err(err) = self.jobs.start(input) {
@@ -876,45 +979,61 @@ impl OpUiApp {
 
     fn draw_step_export(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Slicer & Filament Profiles").strong());
+        let mut export_changed = false;
         ui.horizontal(|ui| {
             ui.label("Slicer:");
-            ui.radio_value(
-                &mut self.state.params.slicer_target,
-                SlicerTarget::OrcaSlicer,
-                "OrcaSlicer",
-            );
-            ui.radio_value(
-                &mut self.state.params.slicer_target,
-                SlicerTarget::PrusaSlicer,
-                "PrusaSlicer",
-            );
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.slicer_target,
+                    SlicerTarget::OrcaSlicer,
+                    "OrcaSlicer",
+                )
+                .changed();
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.slicer_target,
+                    SlicerTarget::PrusaSlicer,
+                    "PrusaSlicer",
+                )
+                .changed();
         });
         ui.horizontal(|ui| {
             ui.label("Liner:");
-            ui.radio_value(
-                &mut self.state.params.liner_material,
-                LinerMaterialProfile::Tpu85A,
-                "TPU 85A",
-            );
-            ui.radio_value(
-                &mut self.state.params.liner_material,
-                LinerMaterialProfile::Tpu95A,
-                "TPU 95A",
-            );
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_material,
+                    LinerMaterialProfile::Tpu85A,
+                    "TPU 85A",
+                )
+                .changed();
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.liner_material,
+                    LinerMaterialProfile::Tpu95A,
+                    "TPU 95A",
+                )
+                .changed();
         });
         ui.horizontal(|ui| {
             ui.label("Socket:");
-            ui.radio_value(
-                &mut self.state.params.socket_material,
-                SocketMaterialProfile::Petg,
-                "PETG",
-            );
-            ui.radio_value(
-                &mut self.state.params.socket_material,
-                SocketMaterialProfile::PaCf,
-                "PA-CF",
-            );
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.socket_material,
+                    SocketMaterialProfile::Petg,
+                    "PETG",
+                )
+                .changed();
+            export_changed |= ui
+                .radio_value(
+                    &mut self.state.params.socket_material,
+                    SocketMaterialProfile::PaCf,
+                    "PA-CF",
+                )
+                .changed();
         });
+        if export_changed {
+            self.state.invalidate_export();
+        }
 
         ui.add_space(6.0);
         if ui.button("Run FFF DFM & Prepare Export").clicked() {
@@ -1032,8 +1151,502 @@ impl OpUiApp {
                 ));
             });
             ui.separator();
-            self.viewport.show(ui, &self.state);
+            self.viewport.hover_preview_radius_mm = self.pending_radius_mm;
+            let interaction = self.viewport.show_with_picking(ui, &self.state);
+            if let Some(hit) = interaction.dropped_pin {
+                let notes = self.pending_pin_notes.clone();
+                if let Err(err) = self.state.add_annotation(
+                    hit.position_mm,
+                    self.pending_radius_mm,
+                    self.pending_symptom,
+                    self.pending_severity,
+                    notes,
+                ) {
+                    self.set_error(err);
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if let Some(selected_id) = interaction.selected_annotation {
+                self.state.selected_annotation_id = Some(selected_id);
+                ui.ctx().request_repaint();
+            }
         });
+    }
+
+    fn draw_pain_map_section(&mut self, ui: &mut egui::Ui) {
+        let default_open = matches!(
+            self.state.step,
+            WizardStep::Rectify | WizardStep::LinerAndLattice
+        ) || !self.state.annotations.is_empty();
+        let header = format!(
+            "Pain & Redness Map ({} pin{})",
+            self.state.annotations.len(),
+            if self.state.annotations.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+        egui::CollapsingHeader::new(RichText::new(header).strong())
+            .id_salt("pain_redness_map_section")
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.toggle_value(&mut self.viewport.annotate_mode, "Pin Symptom on 3D Mesh")
+                        .on_hover_text(
+                            "When active, click directly on the 3D limb/liner mesh to drop a pin",
+                        );
+                    ui.checkbox(&mut self.viewport.show_annotations, "Show Pins");
+                });
+
+                ui.add_space(4.0);
+                ui.small("New Pin Defaults:");
+                ui.horizontal_wrapped(|ui| {
+                    for sym in [
+                        SymptomType::BonyPain,
+                        SymptomType::Redness,
+                        SymptomType::Blister,
+                        SymptomType::Pinching,
+                        SymptomType::Slippage,
+                    ] {
+                        let col = symptom_color(sym);
+                        let label = RichText::new(sym.as_str()).color(col);
+                        ui.selectable_value(&mut self.pending_symptom, sym, label);
+                    }
+                });
+                ui.add(
+                    egui::Slider::new(&mut self.pending_severity, 1..=5).text("Severity (1-5)"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.pending_radius_mm, 5.0..=50.0)
+                        .text("Radius (mm)")
+                        .step_by(1.0),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Note:");
+                    ui.text_edit_singleline(&mut self.pending_pin_notes);
+                });
+
+                if self.state.annotations.is_empty() {
+                    ui.small("No clinical pins yet. Enable 'Pin Symptom on 3D Mesh' and click on the 3D model.");
+                    return;
+                }
+
+                ui.separator();
+                ui.small("Pinned Symptoms (click to edit & Suggest Relief):");
+                let mut clicked_select = None;
+                for ann in &self.state.annotations {
+                    let is_sel = self.state.selected_annotation_id == Some(ann.id);
+                    let col = symptom_color(ann.symptom);
+                    let relief_tag = if ann.linked_modifier_id.is_some() {
+                        " [Relief]"
+                    } else {
+                        ""
+                    };
+                    let ver_tag = ann
+                        .linked_export_version
+                        .as_deref()
+                        .map(|v| format!(" [{v}]"))
+                        .unwrap_or_default();
+                    let text = format!(
+                        "{} (S{}, r={:.0}mm, {}){relief_tag}{ver_tag}",
+                        ann.symptom.as_str(),
+                        ann.severity,
+                        ann.radius_mm,
+                        ann.status.as_str(),
+                    );
+                    if ui
+                        .selectable_label(is_sel, RichText::new(text).color(col))
+                        .clicked()
+                    {
+                        clicked_select = Some(ann.id);
+                    }
+                }
+                if let Some(id) = clicked_select {
+                    self.state.selected_annotation_id = Some(id);
+                }
+
+                if let Some(sel_id) = self.state.selected_annotation_id {
+                    if let Some(ann_snapshot) =
+                        self.state.annotations.iter().find(|a| a.id == sel_id).cloned()
+                    {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Selected Pin @ [{:.1}, {:.1}, {:.1}] mm",
+                                ann_snapshot.position_mm.x,
+                                ann_snapshot.position_mm.y,
+                                ann_snapshot.position_mm.z
+                            ))
+                            .strong(),
+                        );
+
+                        let mut sym = ann_snapshot.symptom;
+                        let mut sev = ann_snapshot.severity;
+                        let mut rad = ann_snapshot.radius_mm;
+                        let mut status = ann_snapshot.status;
+                        let mut notes = ann_snapshot.notes.clone();
+                        let mut edited = false;
+
+                        ui.horizontal_wrapped(|ui| {
+                            for candidate in [
+                                SymptomType::BonyPain,
+                                SymptomType::Redness,
+                                SymptomType::Blister,
+                                SymptomType::Pinching,
+                                SymptomType::Slippage,
+                            ] {
+                                edited |= ui
+                                    .selectable_value(&mut sym, candidate, candidate.as_str())
+                                    .changed();
+                            }
+                        });
+                        edited |= ui
+                            .add(egui::Slider::new(&mut sev, 1..=5).text("Pin Severity"))
+                            .changed();
+                        edited |= ui
+                            .add(
+                                egui::Slider::new(&mut rad, 5.0..=50.0)
+                                    .text("Pin Radius (mm)")
+                                    .step_by(0.5),
+                            )
+                            .changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Status:");
+                            for st in [
+                                ResolutionStatus::Open,
+                                ResolutionStatus::Improved,
+                                ResolutionStatus::Resolved,
+                            ] {
+                                edited |= ui.radio_value(&mut status, st, st.as_str()).changed();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Notes:");
+                            edited |= ui.text_edit_singleline(&mut notes).changed();
+                        });
+
+                        if edited {
+                            if let Err(err) = self
+                                .state
+                                .update_annotation(sel_id, sym, sev, rad, status, notes)
+                            {
+                                self.set_error(err);
+                            } else {
+                                ui.ctx().request_repaint();
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Suggest Relief").clicked() {
+                                match self.state.suggest_relief_for_annotation(sel_id) {
+                                    Ok(_) => {
+                                        self.reset_active_jobs();
+                                        self.last_job_summary = None;
+                                        ui.ctx().request_repaint();
+                                    }
+                                    Err(err) => self.set_error(err),
+                                }
+                            }
+                            if ann_snapshot.linked_modifier_id.is_some()
+                                && ui.button("Clear Relief").clicked()
+                            {
+                                match self.state.remove_relief_for_annotation(sel_id) {
+                                    Ok(_) => {
+                                        self.reset_active_jobs();
+                                        ui.ctx().request_repaint();
+                                    }
+                                    Err(err) => self.set_error(err),
+                                }
+                            }
+                            if ui.button("Delete Pin").clicked() {
+                                match self.state.remove_annotation(sel_id) {
+                                    Ok(_) => {
+                                        self.reset_active_jobs();
+                                        ui.ctx().request_repaint();
+                                    }
+                                    Err(err) => self.set_error(err),
+                                }
+                            }
+                        });
+                        if let Some(mod_id) = ann_snapshot.linked_modifier_id {
+                            ui.small(format!("Linked OpRecipe modifier: {mod_id}"));
+                        }
+                    }
+                }
+            });
+    }
+
+    fn draw_fit_history_section(&mut self, ui: &mut egui::Ui) {
+        let default_open =
+            self.state.step == WizardStep::ExportToSlicer || !self.state.fit_history.is_empty();
+        let header = format!("Versioned Fit History ({})", self.state.fit_history.len());
+        egui::CollapsingHeader::new(RichText::new(header).strong())
+            .id_salt("fit_history_section")
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Version:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fit_version_draft).desired_width(80.0),
+                    );
+                    if ui.button("Record Fit Revision").clicked() {
+                        let notes = self.fit_notes_draft.clone();
+                        match self
+                            .state
+                            .record_fit_history_entry(self.fit_version_draft.clone(), notes)
+                        {
+                            Ok(_) => {
+                                self.fit_version_draft =
+                                    format!("v{}.0", self.state.fit_history.len() + 1);
+                                self.fit_notes_draft.clear();
+                                self.state.last_error = None;
+                            }
+                            Err(err) => self.set_error(err),
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Summary:");
+                    ui.text_edit_singleline(&mut self.fit_notes_draft);
+                });
+
+                if self.state.fit_history.is_empty() {
+                    ui.small("No fit exports recorded yet. Exporting in Step 4 or clicking 'Record Fit Revision' logs a snapshot.");
+                    return;
+                }
+                ui.separator();
+                for entry in self.state.fit_history.iter().rev() {
+                    let hash_short = entry
+                        .recipe_hash
+                        .as_deref()
+                        .map(|h| &h[..h.len().min(8)])
+                        .unwrap_or("--");
+                    ui.label(
+                        RichText::new(format!(
+                            "{} | {} | {} pin(s) | recipe {}",
+                            entry.export_version,
+                            entry.timestamp,
+                            entry.annotation_ids.len(),
+                            hash_short
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                    if !entry.notes.trim().is_empty() {
+                        ui.small(&entry.notes);
+                    }
+                }
+            });
+    }
+
+    fn draw_atrophy_diff_section(&mut self, ui: &mut egui::Ui) {
+        let default_open = self.state.longitudinal_diff.is_some();
+        let header = if let Some(ref diff) = self.state.longitudinal_diff {
+            format!(
+                "Follow-Up Scan Compare (Delta V {:+.1}%)",
+                diff.volume_change_pct
+            )
+        } else {
+            "Follow-Up Scan Compare (Atrophy Diff)".to_string()
+        };
+        egui::CollapsingHeader::new(RichText::new(header).strong())
+            .id_salt("followup_scan_compare_section")
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if ui.button("Upload Follow-Up .STL...").clicked() {
+                        if let Some(path) = project_io::native::pick_open_stl() {
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("followup.stl");
+                                    match self.state.load_followup_stl_bytes(name, &bytes) {
+                                        Ok(()) => {
+                                            self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                                            self.viewport.heatmap_enabled = true;
+                                            ui.ctx().request_repaint();
+                                        }
+                                        Err(err) => self.set_error(err),
+                                    }
+                                }
+                                Err(err) => self.set_error(err),
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if ui.button("Upload Follow-Up .STL...").clicked() {
+                        if let Err(err) = project_io::wasm::trigger_upload(
+                            ".stl,.STL",
+                            UploadKind::FollowupStl,
+                            Rc::clone(&self.wasm_upload_inbox),
+                        ) {
+                            self.set_error(err);
+                        }
+                    }
+
+                    if ui.button("Generate -5% Atrophy Demo").clicked() {
+                        let seed = self.state.params.advanced.seed;
+                        match self.state.generate_synthetic_atrophy_followup(0.05, seed) {
+                            Ok(()) => {
+                                self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                                self.viewport.heatmap_enabled = true;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => self.set_error(err),
+                        }
+                    }
+                });
+
+                let Some(diff) = self.state.longitudinal_diff.clone() else {
+                    ui.small("Import a follow-up scan STL or generate a deterministic -5% atrophy demo to quantify Delta V, 10 mm girth changes, and compensating shims.");
+                    return;
+                };
+
+                if let Some(ref name) = self.state.followup_name {
+                    ui.small(format!("Follow-up scan: {name}"));
+                }
+                let vol_color = if diff.delta_volume_ml < 0.0 {
+                    Color32::from_rgb(120, 185, 255)
+                } else {
+                    Color32::from_rgb(255, 145, 145)
+                };
+                ui.colored_label(
+                    vol_color,
+                    format!(
+                        "Delta V: {:+.1} mL ({:+.2}%) | {:.1} -> {:.1} mL",
+                        diff.delta_volume_ml,
+                        diff.volume_change_pct,
+                        diff.baseline_volume_ml,
+                        diff.followup_volume_ml
+                    ),
+                );
+                ui.label(format!(
+                    "Surface RMSE: {:.3} mm | Mean Delta d: {:+.2} mm | Max |Delta d|: {:.2} mm",
+                    diff.rmse_mm, diff.mean_signed_dev_mm, diff.max_abs_dev_mm
+                ));
+                ui.small(format!(
+                    "Alignment: {} ({} ICP iters, common Z [{:.1}, {:.1}] mm)",
+                    if diff.used_landmark_init {
+                        "landmark-weighted ICP"
+                    } else {
+                        "PCA multi-start ICP"
+                    },
+                    diff.icp_iterations,
+                    diff.common_z_range_mm[0],
+                    diff.common_z_range_mm[1]
+                ));
+
+                ui.add_space(4.0);
+                if ui
+                    .button("Show Atrophy Heatmap (Blue/White/Red)")
+                    .clicked()
+                {
+                    self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                    self.viewport.heatmap_enabled = true;
+                    ui.ctx().request_repaint();
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("10 mm Z-Interval Circumference Deltas").strong());
+                if diff.circumference_deltas.is_empty() {
+                    ui.small("No common Z slices found.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("atrophy_circumference_scroll")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("atrophy_circumference_table")
+                                .striped(true)
+                                .spacing([10.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Z (mm)");
+                                    ui.strong("Base");
+                                    ui.strong("Follow");
+                                    ui.strong("Delta C");
+                                    ui.strong("Delta %");
+                                    ui.end_row();
+
+                                    for row in &diff.circumference_deltas {
+                                        ui.small(format!("{:.1}", row.z_mm));
+                                        ui.small(format!("{:.1}", row.baseline_circumference_mm));
+                                        ui.small(format!("{:.1}", row.followup_circumference_mm));
+                                        let col = if row.delta_circumference_mm <= -1.5 {
+                                            Color32::from_rgb(120, 185, 255)
+                                        } else if row.delta_circumference_mm >= 1.5 {
+                                            Color32::from_rgb(255, 145, 145)
+                                        } else {
+                                            Color32::LIGHT_GRAY
+                                        };
+                                        ui.colored_label(
+                                            col,
+                                            RichText::new(format!(
+                                                "{:+.2}",
+                                                row.delta_circumference_mm
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.colored_label(
+                                            col,
+                                            RichText::new(format!(
+                                                "{:+.1}%",
+                                                row.delta_circumference_pct
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Generate Compensating Shims").clicked() {
+                        match self.state.queue_compensating_shims_from_atrophy(
+                            ClinicianState::ATROPHY_SHIM_THRESHOLD_MM,
+                        ) {
+                            Ok(_) => {
+                                self.state.last_error = None;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => self.set_error(err),
+                        }
+                    }
+                    if ui.button("Clear Follow-Up").clicked() {
+                        self.state.clear_longitudinal_diff();
+                        ui.ctx().request_repaint();
+                    }
+                });
+
+                if !self.state.pending_shim_regions.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        Color32::LIGHT_GREEN,
+                        format!(
+                            "Queued {} compensating shim region(s) (Delta d < {:.1} mm):",
+                            self.state.pending_shim_regions.len(),
+                            ClinicianState::ATROPHY_SHIM_THRESHOLD_MM
+                        ),
+                    );
+                    for region in &self.state.pending_shim_regions {
+                        ui.small(format!(
+                            "• {} ({} verts, min {:+.2} mm, mean {:+.2} mm, Z [{:.0}, {:.0}] mm)",
+                            region.label,
+                            region.vertex_indices.len(),
+                            region.min_dev_mm,
+                            region.mean_dev_mm,
+                            region.z_bounds_mm[0],
+                            region.z_bounds_mm[1]
+                        ));
+                    }
+                }
+            });
     }
 }
 

@@ -6,20 +6,12 @@
 //! 1. Whether `faer` sparse `LDL^T` on the condensed equilibrium tangent reports a non-positive pivot.
 //! 2. Whether the consistent macroscopic tangent modulus drops below `5%` of initial stiffness.
 
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::ldlt::factor::LdltRegularization;
-use faer::reborrow::*;
-use faer::sparse::linalg::cholesky::{
-    factorize_symbolic_cholesky, supernodal::SupernodalLdltRef, LdltRef, SymbolicCholesky,
-    SymbolicCholeskyRaw,
-};
-use faer::sparse::{CreationError, SparseColMat, Triplet};
-use faer::{Conj, Par, Side};
+use faer::sparse::{SparseColMat, Triplet};
 use nalgebra::{DMatrix, DVector, Matrix3, Point3, Vector3};
-use op_core::{OpError, OpResult};
+use op_core::{DeterministicRng, OpError, OpResult};
 use op_fem_core::{
-    hex8_gauss_points, hex8_jacobian_at, ElementFormulation, FemElement, FemMesh,
-    NeoHookeanMaterial,
+    eval_fbar_volumetric, hex8_gauss_points, hex8_spatial_gradients_at, map_sparse_creation_error,
+    ElementFormulation, FemElement, FemMesh, NeoHookeanMaterial, SparseLdlt,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +90,7 @@ impl Default for PbcBucklingConfig {
             formulation: ElementFormulation::FBarSri,
             tangent_drop_ratio: 0.05,
             imperfection_amplitude_ratio: 1e-4,
-            seed: 0x5256_4542_5543_4B31,
+            seed: 0x5256_4542_5543_4b31,
             stop_on_buckling: true,
             max_iterations: 25,
             relative_tolerance: 1e-7,
@@ -291,7 +283,7 @@ pub fn solve_pbc_buckling_per_element(
         .tangent
         .as_ref()
         .expect("initial evaluation requested tangent");
-    let solver0 = ctx.factorize_tangent(tangent0)?;
+    let mut solver0 = ctx.factorize_tangent(tangent0)?;
     if solver0.has_negative_pivot() {
         return Err(OpError::solver_did_not_converge(
             "pbc_buckling",
@@ -304,7 +296,7 @@ pub fn solve_pbc_buckling_per_element(
             ),
         ));
     }
-    let initial_tangent_modulus_mpa = ctx.compute_tangent_modulus(tangent0, &solver0, 0.0)?;
+    let initial_tangent_modulus_mpa = ctx.compute_tangent_modulus(tangent0, &mut solver0, 0.0)?;
     if !initial_tangent_modulus_mpa.is_finite() || initial_tangent_modulus_mpa <= 0.0 {
         return Err(OpError::solver_did_not_converge(
             "pbc_buckling",
@@ -430,7 +422,7 @@ fn build_periodic_perturbed_mesh(
         .min(rve.voxel_dims_mm[2]);
     let amp = config.imperfection_amplitude_ratio * min_vox;
     let n_masters = rve.periodicity.master_nodes.len();
-    let mut rng = SplitMix64::new(config.seed ^ 0x9E37_79B9_7F4A_7C15);
+    let mut rng = DeterministicRng::new(config.seed ^ 0x9e37_79b9_7f4a_7c15);
 
     let mut master_deltas = Vec::with_capacity(n_masters);
     for m_idx in 0..n_masters {
@@ -438,9 +430,9 @@ fn build_periodic_perturbed_mesh(
             master_deltas.push([0.0_f64; 3]);
         } else {
             master_deltas.push([
-                amp * rng.next_signed_unit(),
-                amp * rng.next_signed_unit(),
-                amp * rng.next_signed_unit(),
+                amp * (2.0 * rng.next_f64() - 1.0),
+                amp * (2.0 * rng.next_f64() - 1.0),
+                amp * (2.0 * rng.next_f64() - 1.0),
             ]);
         }
     }
@@ -493,142 +485,8 @@ struct CondensedTangent {
     g_axis_k_g_axis: f64,
 }
 
-struct CachedLdlt {
-    symbolic: std::sync::Arc<SymbolicCholesky<usize>>,
-    l_values: Vec<f64>,
-    has_neg_pivot: bool,
-    min_piv: f64,
-}
-
-impl CachedLdlt {
-    fn factorize(
-        mat: &SparseColMat<usize, f64>,
-        symbolic_cache: &mut Option<std::sync::Arc<SymbolicCholesky<usize>>>,
-    ) -> OpResult<Self> {
-        let n = mat.nrows();
-        let symbolic = if let Some(sym) = symbolic_cache.as_ref() {
-            std::sync::Arc::clone(sym)
-        } else {
-            let sym = std::sync::Arc::new(
-                factorize_symbolic_cholesky(
-                    mat.symbolic(),
-                    Side::Lower,
-                    Default::default(),
-                    Default::default(),
-                )
-                .map_err(|err| {
-                    OpError::solver_did_not_converge(
-                        "faer_sparse_ldlt",
-                        1,
-                        f64::NAN,
-                        format!("symbolic Cholesky failed: {err:?}"),
-                    )
-                })?,
-            );
-            *symbolic_cache = Some(std::sync::Arc::clone(&sym));
-            sym
-        };
-
-        let mut l_values = vec![0.0_f64; symbolic.len_val()];
-        let scratch_req =
-            symbolic.factorize_numeric_ldlt_scratch::<f64>(Par::Seq, Default::default());
-        let mut mem = MemBuffer::try_new(scratch_req).map_err(|_| {
-            OpError::solver_did_not_converge(
-                "faer_sparse_ldlt",
-                1,
-                f64::NAN,
-                "failed to allocate LDLT factorization scratch buffer",
-            )
-        })?;
-
-        symbolic
-            .factorize_numeric_ldlt(
-                &mut l_values,
-                mat.rb(),
-                Side::Lower,
-                LdltRegularization::default(),
-                Par::Seq,
-                MemStack::new(&mut mem),
-                Default::default(),
-            )
-            .map_err(|err| {
-                OpError::solver_did_not_converge(
-                    "faer_sparse_ldlt",
-                    1,
-                    f64::NAN,
-                    format!("numeric LDLT factorization failed: {err:?}"),
-                )
-            })?;
-
-        let pivots = extract_ldlt_pivots(&symbolic, &l_values);
-        let has_neg_pivot = pivots.iter().any(|&d| !d.is_finite() || d <= 0.0);
-        let min_piv = pivots.iter().copied().fold(f64::INFINITY, f64::min);
-
-        let _ = n;
-        Ok(Self {
-            symbolic,
-            l_values,
-            has_neg_pivot,
-            min_piv,
-        })
-    }
-
-    fn solve(&self, rhs: &[f64]) -> OpResult<Vec<f64>> {
-        let n = self.symbolic.nrows();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let mut x = rhs.to_vec();
-        let x_mat = faer::MatMut::from_column_major_slice_mut(&mut x, n, 1);
-        let scratch_req = self.symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
-        let mut mem = MemBuffer::try_new(scratch_req).map_err(|_| {
-            OpError::solver_did_not_converge(
-                "faer_sparse_ldlt",
-                1,
-                f64::NAN,
-                "failed to allocate LDLT solve scratch buffer",
-            )
-        })?;
-        let ldlt = LdltRef::new(&self.symbolic, &self.l_values);
-        ldlt.solve_in_place_with_conj(Conj::No, x_mat, Par::Seq, MemStack::new(&mut mem));
-        if let Some((i, _)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(OpError::solver_did_not_converge(
-                "faer_sparse_ldlt",
-                1,
-                f64::NAN,
-                format!("non-finite solution entry at DOF {i}"),
-            ));
-        }
-        Ok(x)
-    }
-}
-
-fn extract_ldlt_pivots(symbolic: &SymbolicCholesky<usize>, l_values: &[f64]) -> Vec<f64> {
-    let n = symbolic.nrows();
-    let mut pivots = Vec::with_capacity(n);
-    match symbolic.raw() {
-        SymbolicCholeskyRaw::Simplicial(sim) => {
-            let col_ptr = sim.col_ptr();
-            for j in 0..n {
-                pivots.push(l_values[col_ptr[j]]);
-            }
-        }
-        SymbolicCholeskyRaw::Supernodal(sup) => {
-            let ldlt_sup = SupernodalLdltRef::new(sup, l_values);
-            for s in 0..sup.n_supernodes() {
-                let block = ldlt_sup.supernode(s).val();
-                let diag = block.diagonal().column_vector();
-                for j in 0..diag.nrows() {
-                    pivots.push(diag[j]);
-                }
-            }
-        }
-    }
-    pivots
-}
-
 struct CondensedTangentSolver {
-    ldlt_rr: CachedLdlt,
+    ldlt_rr: SparseLdlt,
     b_cols: Vec<Vec<f64>>,
     y_cols: Vec<Vec<f64>>,
     schur: DMatrix<f64>,
@@ -637,11 +495,13 @@ struct CondensedTangentSolver {
 }
 
 impl CondensedTangentSolver {
-    fn factorize(
-        t: &CondensedTangent,
-        symbolic_cache: &mut Option<std::sync::Arc<SymbolicCholesky<usize>>>,
-    ) -> OpResult<Self> {
-        let ldlt_rr = CachedLdlt::factorize(&t.k_rr, symbolic_cache)?;
+    fn factorize(t: &CondensedTangent, ldlt_cache: &mut Option<SparseLdlt>) -> OpResult<Self> {
+        let mut ldlt_rr = if let Some(mut cached) = ldlt_cache.take() {
+            cached.refactorize(&t.k_rr)?;
+            cached
+        } else {
+            SparseLdlt::factorize(&t.k_rr)?
+        };
         let m = t.b_cols.len();
         if m == 0 {
             return Ok(Self {
@@ -656,7 +516,7 @@ impl CondensedTangentSolver {
 
         let mut y_cols = Vec::with_capacity(m);
         for b in &t.b_cols {
-            y_cols.push(ldlt_rr.solve(b)?);
+            y_cols.push(ldlt_rr.solve_with_scratch(b)?);
         }
 
         let mut schur = t.k_mm.clone();
@@ -665,13 +525,6 @@ impl CondensedTangentSolver {
                 let s_ij = t.k_mm[(i, j)] - dot(&t.b_cols[i], &y_cols[j]);
                 schur[(i, j)] = s_ij;
                 schur[(j, i)] = s_ij;
-            }
-        }
-        for i in 0..m {
-            for j in (i + 1)..m {
-                let avg = 0.5 * (schur[(i, j)] + schur[(j, i)]);
-                schur[(i, j)] = avg;
-                schur[(j, i)] = avg;
             }
         }
 
@@ -695,16 +548,16 @@ impl CondensedTangentSolver {
 
     #[inline]
     fn has_negative_pivot(&self) -> bool {
-        self.ldlt_rr.has_neg_pivot || self.schur_has_non_pos_eig
+        self.ldlt_rr.has_negative_pivot() || self.schur_has_non_pos_eig
     }
 
     #[inline]
     fn min_pivot(&self) -> f64 {
-        self.ldlt_rr.min_piv.min(self.min_schur_eig)
+        self.ldlt_rr.min_pivot().min(self.min_schur_eig)
     }
 
-    fn solve(&self, rhs_r: &[f64], rhs_m: &[f64]) -> OpResult<(Vec<f64>, Vec<f64>)> {
-        let z = self.ldlt_rr.solve(rhs_r)?;
+    fn solve(&mut self, rhs_r: &[f64], rhs_m: &[f64]) -> OpResult<(Vec<f64>, Vec<f64>)> {
+        let z = self.ldlt_rr.solve_with_scratch(rhs_r)?;
         let m = self.b_cols.len();
         if m == 0 {
             return Ok((z, Vec::new()));
@@ -760,8 +613,7 @@ struct BucklingContext<'a> {
     v_rve: f64,
     g_axis: Vec<f64>,
     g_macro: Vec<Vec<f64>>,
-    t_axes: [usize; 2],
-    symbolic_cache: Option<std::sync::Arc<SymbolicCholesky<usize>>>,
+    ldlt_cache: Option<SparseLdlt>,
 }
 
 impl<'a> BucklingContext<'a> {
@@ -823,15 +675,7 @@ impl<'a> BucklingContext<'a> {
             let mut gauss_ref_grads = [[Vector3::zeros(); 8]; 8];
             let mut vol_ref = 0.0_f64;
             for (q_idx, &(xi, eta, zeta)) in gauss.iter().enumerate() {
-                let (jac, det_j0, ref_grads) = hex8_jacobian_at(&coords, xi, eta, zeta, elem_id)?;
-                let inv_t = jac.transpose().try_inverse().ok_or(OpError::InvertedElement {
-                    element_id: elem_id,
-                    jacobian: det_j0,
-                })?;
-                let mut spatial = [Vector3::zeros(); 8];
-                for a in 0..8 {
-                    spatial[a] = inv_t * ref_grads[a];
-                }
+                let (det_j0, spatial) = hex8_spatial_gradients_at(&coords, xi, eta, zeta, elem_id)?;
                 gauss_weights[q_idx] = det_j0;
                 gauss_ref_grads[q_idx] = spatial;
                 vol_ref += det_j0;
@@ -879,8 +723,7 @@ impl<'a> BucklingContext<'a> {
             v_rve: rve.spec.total_volume_mm3(),
             g_axis,
             g_macro,
-            t_axes,
-            symbolic_cache: None,
+            ldlt_cache: None,
         })
     }
 
@@ -922,7 +765,11 @@ impl<'a> BucklingContext<'a> {
     }
 
     fn factorize_tangent(&mut self, tangent: &CondensedTangent) -> OpResult<CondensedTangentSolver> {
-        CondensedTangentSolver::factorize(tangent, &mut self.symbolic_cache)
+        CondensedTangentSolver::factorize(tangent, &mut self.ldlt_cache)
+    }
+
+    fn recycle_solver(&mut self, solver: CondensedTangentSolver) {
+        self.ldlt_cache = Some(solver.ldlt_rr);
     }
 
     fn evaluate(
@@ -985,7 +832,7 @@ impl<'a> BucklingContext<'a> {
                 f_ref_grads: [Vector3::zeros(); 8],
             }; 8];
 
-            for q_idx in 0..8 {
+            for (q_idx, q_kin) in q_kins.iter_mut().enumerate() {
                 let ref_grads = &elem.gauss_ref_grads[q_idx];
                 let mut f = Matrix3::identity();
                 for a in 0..8 {
@@ -1011,7 +858,7 @@ impl<'a> BucklingContext<'a> {
                 }
                 let i1 = f.norm_squared();
                 let i1_iso = j.powf(-2.0 / 3.0) * i1;
-                q_kins[q_idx] = PointKin8 {
+                *q_kin = PointKin8 {
                     weight: elem.gauss_weights[q_idx],
                     ref_grads: *ref_grads,
                     f,
@@ -1099,41 +946,34 @@ impl<'a> BucklingContext<'a> {
                     for v in &mut b_vec {
                         *v *= inv_vol_ref;
                     }
-                    let ln_j_bar = j_bar.ln();
-                    let phi = j_bar.powf(2.0 / 3.0);
-                    let phi_p = (2.0 / 3.0) * j_bar.powf(-1.0 / 3.0);
-                    let phi_pp = -(2.0 / 9.0) * j_bar.powf(-4.0 / 3.0);
+                    let vol_terms = eval_fbar_volumetric(j_bar, vol_ref * mu, vol_ref * lambda);
 
-                    let u_val = -1.5 * mu - mu * ln_j_bar + 0.5 * lambda * ln_j_bar * ln_j_bar;
-                    let u_p = (-mu + lambda * ln_j_bar) / j_bar;
-                    let u_pp = (lambda + mu - lambda * ln_j_bar) / (j_bar * j_bar);
+                    total_energy += vol_terms.phi * s_iso + vol_terms.u_val;
 
-                    total_energy += phi * s_iso + vol_ref * u_val;
-
-                    let b_scale = phi_p * s_iso + vol_ref * u_p;
+                    let b_scale = vol_terms.phi_p * s_iso + vol_terms.u_p;
                     for i in 0..24 {
-                        f_e[i] = b_vec[i] * b_scale + s_vec[i] * phi;
+                        f_e[i] = b_vec[i] * b_scale + s_vec[i] * vol_terms.phi;
                     }
 
                     if need_tangent {
-                        let bb_coeff = phi_pp * s_iso + vol_ref * u_pp;
+                        let bb_coeff = vol_terms.phi_pp * s_iso + vol_terms.u_pp;
                         for r in 0..24 {
                             let br = b_vec[r];
                             let sr = s_vec[r];
                             let row_off = r * 24;
                             for c in 0..=r {
                                 let val = bb_coeff * br * b_vec[c]
-                                    + phi_p * (br * s_vec[c] + sr * b_vec[c]);
+                                    + vol_terms.phi_p * (br * s_vec[c] + sr * b_vec[c]);
                                 k_e[row_off + c] += val;
                             }
                         }
 
-                        let j_hess_scale = (phi_p * s_iso) / vol_ref + u_p;
+                        let j_hess_scale = (vol_terms.phi_p * s_iso + vol_terms.u_p) / vol_ref;
                         for kin in &q_kins {
                             add_iso_point_hessian_lower(
                                 &mut k_e,
                                 kin,
-                                0.5 * mu * kin.weight * phi,
+                                0.5 * mu * kin.weight * vol_terms.phi,
                             );
                             add_vol_point_hessian_lower(&mut k_e, kin, j_hess_scale * kin.weight);
                         }
@@ -1239,7 +1079,7 @@ impl<'a> BucklingContext<'a> {
         let macro_stress_mpa = -macro_force_axis / self.v_rve;
         let tangent = if need_tangent {
             let k_rr = SparseColMat::<usize, f64>::try_new_from_triplets(n_red, n_red, &triplets)
-                .map_err(|e| map_creation_error("k_rr", e))?;
+                .map_err(|e| map_sparse_creation_error("k_rr", e))?;
             Some(CondensedTangent {
                 k_rr,
                 b_cols,
@@ -1264,7 +1104,7 @@ impl<'a> BucklingContext<'a> {
     fn compute_tangent_modulus(
         &self,
         tangent: &CondensedTangent,
-        solver: &CondensedTangentSolver,
+        solver: &mut CondensedTangentSolver,
         fallback_secant: f64,
     ) -> OpResult<f64> {
         let has_negative_pivot = solver.has_negative_pivot();
@@ -1308,13 +1148,13 @@ fn dot24(a: &[f64; 24], b: &[f64; 24]) -> f64 {
 #[inline]
 fn matvec24(k: &[f64; 576], x: &[f64; 24]) -> [f64; 24] {
     let mut y = [0.0_f64; 24];
-    for r in 0..24 {
+    for (r, dst) in y.iter_mut().enumerate() {
         let row_off = r * 24;
         let mut s = 0.0_f64;
         for c in 0..24 {
             s += k[row_off + c] * x[c];
         }
-        y[r] = s;
+        *dst = s;
     }
     y
 }
@@ -1422,7 +1262,7 @@ fn solve_single_strain_step(
         };
 
         let tangent = eval.tangent.as_ref().expect("tangent requested");
-        let solver = ctx.factorize_tangent(tangent)?;
+        let mut solver = ctx.factorize_tangent(tangent)?;
         let min_pivot = solver.min_pivot();
         let has_negative_pivot = solver.has_negative_pivot();
 
@@ -1430,11 +1270,11 @@ fn solve_single_strain_step(
             || (ref_scale > 0.0 && rel_res <= config.relative_tolerance);
         if converged {
             let secant = (eval.macro_stress_mpa - stress_prev) / deps;
-            let tangent_modulus_mpa = ctx.compute_tangent_modulus(tangent, &solver, secant)?;
+            let tangent_modulus_mpa = ctx.compute_tangent_modulus(tangent, &mut solver, secant)?;
+            ctx.recycle_solver(solver);
             let lateral_strains = if ctx.num_macro_dofs() >= 2 {
                 [q[n_red], q[n_red + 1]]
             } else {
-                let _ = ctx.t_axes;
                 [0.0, 0.0]
             };
             let report = BucklingStepReport {
@@ -1468,6 +1308,7 @@ fn solve_single_strain_step(
         let neg_r_r: Vec<f64> = eval.r_c[..n_red].iter().map(|&v| -v).collect();
         let neg_r_m: Vec<f64> = eval.r_c[n_red..].iter().map(|&v| -v).collect();
         let (dq_r, dq_m) = solver.solve(&neg_r_r, &neg_r_m)?;
+        ctx.recycle_solver(solver);
         let mut dq = dq_r;
         dq.extend_from_slice(&dq_m);
         let slope_pi = dot(&eval.r_c, &dq);
@@ -1555,35 +1396,6 @@ fn norm2(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
-fn map_creation_error(name: &str, err: CreationError) -> OpError {
-    OpError::invalid_parameter(name, format!("sparse matrix construction failed: {err:?}"))
-}
-
-/// Deterministic 64-bit SplitMix PRNG (`u64`-seeded, zero OS entropy).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Returns a deterministic float in `[-1.0, 1.0)`.
-    fn next_signed_unit(&mut self) -> f64 {
-        let u = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
-        2.0 * u - 1.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use op_fem_core::assemble_neo_hookean_per_element;
@@ -1602,9 +1414,9 @@ mod tests {
         let config = PbcBucklingConfig::default();
         let mut ctx = BucklingContext::new(&rve, &rve.mesh, &mats, &dof_map, &config).unwrap();
 
-        let mut rng = SplitMix64::new(0x1234_5678);
+        let mut rng = op_core::DeterministicRng::new(0x1234_5678);
         let q: Vec<f64> = (0..ctx.num_condensed_dofs())
-            .map(|_| 1e-4 * rng.next_signed_unit())
+            .map(|_| 1e-4 * rng.range_f64(-1.0, 1.0))
             .collect();
         let u_full = ctx.expand_full_displacement(&q, 0.05).unwrap();
 
@@ -1628,9 +1440,9 @@ mod tests {
         // Verify k_rr (lower triangle) matches lower triangle of k_ref entry-for-entry.
         let mut x = vec![0.0_f64; dof_map.num_reduced_dofs];
         for i in 0..x.len() {
-            x[i] = rng.next_signed_unit();
+            x[i] = rng.range_f64(-1.0, 1.0);
         }
-        let y_fast = sym_lower_matvec(&tangent.k_rr, &x);
+        let y_fast = op_fem_core::sym_lower_matvec(&tangent.k_rr, &x);
         let x_col = faer::Col::from_fn(x.len(), |i| x[i]);
         let y_ref_col = &k_ref * &x_col;
         let mut max_diff = 0.0_f64;
@@ -1641,27 +1453,7 @@ mod tests {
 
         let solver = ctx.factorize_tangent(tangent).unwrap();
         let solver_ref = op_fem_core::SparseLdlt::factorize(&k_ref).unwrap();
-        assert_eq!(solver.ldlt_rr.has_neg_pivot, solver_ref.has_negative_pivot());
-    }
-
-    fn sym_lower_matvec(mat_lower: &SparseColMat<usize, f64>, x: &[f64]) -> Vec<f64> {
-        let n = mat_lower.nrows();
-        let mut y = vec![0.0_f64; n];
-        let sym = mat_lower.symbolic();
-        for col in 0..n {
-            let x_col = x[col];
-            let rows = sym.row_idx_of_col(col);
-            let vals = mat_lower.val_of_col(col);
-            for (row, &val) in rows.zip(vals.iter()) {
-                if row == col {
-                    y[row] += val * x_col;
-                } else if row > col {
-                    y[row] += val * x_col;
-                    y[col] += val * x[row];
-                }
-            }
-        }
-        y
+        assert_eq!(solver.ldlt_rr.has_negative_pivot(), solver_ref.has_negative_pivot());
     }
 
     #[test]
@@ -1676,7 +1468,7 @@ mod tests {
             num_steps: 4,
             compression_mode: PbcCompressionMode::UniaxialStress,
             imperfection_amplitude_ratio: 0.0,
-            seed: 0xB0C4_0001,
+            seed: 0xb0c4_0001,
             ..PbcBucklingConfig::default()
         };
         let res = solve_pbc_buckling(&rve, &mat, &config_stress).unwrap();
@@ -1727,7 +1519,7 @@ mod tests {
             num_steps: 4,
             compression_mode: PbcCompressionMode::UniaxialStrain,
             imperfection_amplitude_ratio: 0.0,
-            seed: 0xB0C4_0002,
+            seed: 0xb0c4_0002,
             ..PbcBucklingConfig::default()
         };
         let res_strain = solve_pbc_buckling(&rve, &mat, &config_strain).unwrap();
@@ -1759,7 +1551,7 @@ mod tests {
                 max_strain: 0.35,
                 num_steps: 14,
                 compression_mode: PbcCompressionMode::UniaxialStrain,
-                seed: 0x0F5E_D1A0_0001,
+                seed: 0x0f5e_d1a0_0001,
                 ..PbcBucklingConfig::default()
             };
             let res = solve_pbc_buckling(&rve, &tpu_85a, &config).unwrap();
@@ -1787,7 +1579,7 @@ mod tests {
                 max_strain: 0.35,
                 num_steps: 14,
                 compression_mode: PbcCompressionMode::UniaxialStrain,
-                seed: 0x0F5E_D1A0_0001,
+                seed: 0x0f5e_d1a0_0001,
                 ..PbcBucklingConfig::default()
             },
         )

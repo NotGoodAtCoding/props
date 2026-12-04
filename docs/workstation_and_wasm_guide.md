@@ -13,7 +13,7 @@
 | Crate | Purpose | UI / Rendering Stack | Bundle Budget |
 | :--- | :--- | :--- | :--- |
 | **`op-ui`** | Full 4-step clinician CAD/CAM wizard (Scan QA, Rectify, Lattice + FEA, Dual-3MF Export) | `eframe` / `egui` + `wgpu` (Desktop native + WebGL2 WASM) | `< 2.5 MiB` gzipped (`op_ui_bg.wasm`) |
-| **`op-core-wasm`** | Preserved Stage 1 kernel facade (`OpCoreWasm`) for legacy WebGL1 HTML workstation | `wasm-bindgen` + JSON API mirroring `ui_server.py` | `< 1.2 MB` raw (`op_core_wasm_bg.wasm`) |
+| **`op-core-wasm`** | Preserved Stage 1 kernel facade (`OpCoreWasm`) for legacy WebGL1 HTML workstation (`crates/op-core-wasm/index.html`) | `wasm-bindgen` + JSON API (`/api/sample`, `/api/rectify`, `/api/build`) | `< 1.2 MB` raw (`op_core_wasm_bg.wasm`) |
 
 ---
 

@@ -375,12 +375,17 @@ pub struct RveTpuTable {
     pub linear_grid_dims: [usize; 3],
     #[cfg_attr(feature = "openapi", schema(value_type = Vec<usize>))]
     pub buckling_grid_dims: [usize; 3],
-    pub curves: Vec<RveCurve>,
+    curves: Vec<RveCurve>,
     #[serde(skip)]
     index: [[Option<usize>; 3]; 2],
 }
 
 impl RveTpuTable {
+    /// Returns all validated calibration curves stored in this lookup table.
+    pub fn curves(&self) -> &[RveCurve] {
+        &self.curves
+    }
+
     /// Builds, validates, and indexes a [`RveTpuTable`] from sweep curves.
     pub fn from_curves(
         version: u32,
@@ -544,6 +549,7 @@ impl RveTpuTable {
         RveFilamentLookup {
             table: self,
             filament,
+            custom_bounds: None,
         }
     }
 }
@@ -554,6 +560,7 @@ impl RveTpuTable {
 pub struct RveFilamentLookup<'a> {
     table: &'a RveTpuTable,
     filament: TpuFilament,
+    custom_bounds: Option<(f64, f64)>,
 }
 
 #[cfg(feature = "native")]
@@ -563,7 +570,33 @@ impl<'a> RveFilamentLookup<'a> {
         Ok(RveFilamentLookup {
             table: RveTpuTable::embedded()?,
             filament,
+            custom_bounds: None,
         })
+    }
+
+    /// Constrains the reported density bounds `[rho_min, rho_max]` after validating against all
+    /// topology curves in the backing table.
+    pub fn with_density_bounds(mut self, rho_min: f64, rho_max: f64) -> OpResult<Self> {
+        if !rho_min.is_finite() || !rho_max.is_finite() || rho_min >= rho_max {
+            return Err(OpError::invalid_parameter(
+                "relative_density",
+                format!("density bounds [{rho_min}, {rho_max}] must be finite with min < max"),
+            ));
+        }
+        for topo in RveTopology::all() {
+            let (t_lo, t_hi) = self.table.density_bounds(topo, self.filament)?;
+            if rho_min < t_lo - 1e-12 || rho_max > t_hi + 1e-12 {
+                return Err(OpError::invalid_parameter(
+                    "relative_density",
+                    format!(
+                        "requested density bounds [{rho_min}, {rho_max}] exceed RVE table bounds [{t_lo}, {t_hi}] for ({:?}, {topo:?})",
+                        self.filament
+                    ),
+                ));
+            }
+        }
+        self.custom_bounds = Some((rho_min, rho_max));
+        Ok(self)
     }
 
     pub const fn filament(&self) -> TpuFilament {
@@ -592,9 +625,12 @@ impl op_lattice::OrthotropicStiffnessLookup for RveFilamentLookup<'_> {
 
     #[inline]
     fn density_bounds(&self, topology: op_lattice::TopologyKind) -> (f64, f64) {
+        if let Some(bounds) = self.custom_bounds {
+            return bounds;
+        }
         self.table
             .density_bounds(topology.into(), self.filament)
-            .unwrap_or((0.15, 0.60))
+            .expect("validated RveTpuTable contains curves for all topologies and filaments")
     }
 }
 

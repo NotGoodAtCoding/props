@@ -16,7 +16,7 @@ use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField, Tri,
 use serde::{Deserialize, Serialize};
 
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-use rayon::prelude::*;
+use rayon::prelude::{IntoParallelIterator, ParallelIterator, ParallelSlice};
 
 use crate::blend::{BlendedLatticeField, TopologyWeightField};
 use crate::bridge::{
@@ -53,7 +53,20 @@ type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<FxU64Hasher>>;
 /// Interval field supporting SIMD/chunked batch evaluation for fast octree brick extraction.
 pub trait BatchIntervalField: IntervalField {
     /// Evaluates `points` in order, overwriting `out` with one scalar SDF value per point.
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()>;
+    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
+        out.clear();
+        out.reserve(points.len());
+        for (i, &p) in points.iter().enumerate() {
+            let v = self.eval(p);
+            if !v.is_finite() {
+                return Err(OpError::SdfError(format!(
+                    "non-finite SDF sample at batch index {i}: {v}"
+                )));
+            }
+            out.push(v);
+        }
+        Ok(())
+    }
 }
 
 /// Adapter exposing any [`IntervalField`] reference as a [`BatchIntervalField`].
@@ -74,22 +87,7 @@ impl<F: IntervalField + ?Sized> IntervalField for ScalarBatchAdapter<'_, F> {
     }
 }
 
-impl<F: IntervalField + ?Sized> BatchIntervalField for ScalarBatchAdapter<'_, F> {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        out.clear();
-        out.reserve(points.len());
-        for (i, &p) in points.iter().enumerate() {
-            let v = self.0.eval(p);
-            if !v.is_finite() {
-                return Err(OpError::SdfError(format!(
-                    "non-finite SDF sample at batch index {i}: {v}"
-                )));
-            }
-            out.push(v);
-        }
-        Ok(())
-    }
-}
+impl<F: IntervalField + ?Sized> BatchIntervalField for ScalarBatchAdapter<'_, F> {}
 
 /// Owned adapter exposing any [`IntervalField`] as a `'static` [`BatchIntervalField`] for [`MesherJob`].
 #[derive(Debug, Clone)]
@@ -109,11 +107,7 @@ impl<F: IntervalField> IntervalField for OwnedBatchAdapter<F> {
     }
 }
 
-impl<F: IntervalField> BatchIntervalField for OwnedBatchAdapter<F> {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(&self.0).eval_batch_into(points, out)
-    }
-}
+impl<F: IntervalField> BatchIntervalField for OwnedBatchAdapter<F> {}
 
 impl<T: BatchIntervalField + ?Sized> BatchIntervalField for Arc<T> {
     fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
@@ -141,23 +135,11 @@ impl<W: TopologyWeightField, D: IntervalField> BatchIntervalField for BlendedLat
     }
 }
 
-impl<F: IntervalField> BatchIntervalField for UniformShellRegion<F> {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(self).eval_batch_into(points, out)
-    }
-}
+impl<F: IntervalField> BatchIntervalField for UniformShellRegion<F> {}
 
-impl<L: IntervalField, O: IntervalField> BatchIntervalField for ShellRegion<L, O> {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(self).eval_batch_into(points, out)
-    }
-}
+impl<L: IntervalField, O: IntervalField> BatchIntervalField for ShellRegion<L, O> {}
 
-impl BatchIntervalField for AxialZSlab {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(self).eval_batch_into(points, out)
-    }
-}
+impl BatchIntervalField for AxialZSlab {}
 
 impl<A: BatchIntervalField, B: BatchIntervalField> BatchIntervalField
     for IntervalIntersection<A, B>
@@ -1247,8 +1229,7 @@ where
 
                     let mut t = 0;
                     while t < edges.len() {
-                        let mut tri_verts = Vec::with_capacity(3);
-                        for k in 0..3 {
+                        let mut vert_at = |k: usize| -> V {
                             let [lu, lv] = edges[t + k];
                             let cu = tet[lu];
                             let cv = tet[lv];
@@ -1261,13 +1242,14 @@ where
                                 f[cb],
                                 min_edge_t,
                             );
-                            tri_verts.push(get_or_insert_vert(key, pos));
-                        }
+                            get_or_insert_vert(key, pos)
+                        };
+                        let tri_verts = [vert_at(0), vert_at(1), vert_at(2)];
                         if tri_verts[0] != tri_verts[1]
                             && tri_verts[1] != tri_verts[2]
                             && tri_verts[2] != tri_verts[0]
                         {
-                            emit_tri([tri_verts[0], tri_verts[1], tri_verts[2]]);
+                            emit_tri(tri_verts);
                         }
                         t += 3;
                     }

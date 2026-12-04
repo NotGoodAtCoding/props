@@ -4,7 +4,7 @@ Preserved thin `wasm-bindgen` Stage 1 clinical O&P geometry, rectification, shel
 
 ## Architectural Points
 
-- **Thin JS Facade (`wasm_api.rs`, `session.rs`)**: Wraps `WorkstationKernel` in `OpCoreWasm` with 7 stable JS exports (`version`, `load_sample`, `upload_stl`, `rectify`, `diff_recipe`, `build`, `get_artifact_bytes`) matching the JSON payloads of Python's `ui_server.py`.
+- **Thin JS Facade (`wasm_api.rs`, `session.rs`, `index.html`)**: Wraps `WorkstationKernel` in `OpCoreWasm` with 7 stable JS exports (`version`, `load_sample`, `upload_stl`, `rectify`, `diff_recipe`, `build`, `get_artifact_bytes`) paired with the standalone WebGL1 UI template (`index.html`).
 - **Strict Stage 1 Dependency Boundary**: Depends on `op-core`, `op-rectify` (`default-features = false`, omitting `parry3d`), and `op-mfg` (`default-features = false`), keeping `op_core_wasm_bg.wasm` strictly under `1.2 MB`.
 - **In-Memory Artifact Generation**: Compiles rectified positives, watertight shells, `OrcaSlicer`/`PrusaSlicer` `.3mf` archives, 4-axis carver positives/G-code, safety lint reports, and PDF/MD/JSON fabrication dossiers entirely in memory.
 

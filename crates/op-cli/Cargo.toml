@@ -1,0 +1,17 @@
+[package]
+name = "op-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI for O&P scan QA, parametric rectification, shelling, .3mf/carver CAM, ICP scan comparison, and gait sizing."
+
+[[bin]]
+name = "op-cli"
+path = "src/main.rs"
+
+[dependencies]
+op-core = { path = "../op-core" }
+op-mfg = { path = "../op-mfg" }
+op-rectify = { path = "../op-rectify", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

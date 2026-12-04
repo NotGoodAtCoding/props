@@ -813,6 +813,158 @@ pub fn generate_foot_ankle_mesh(
     Ok(build_case(mesh, &targets, "afo"))
 }
 
+/// Deterministic scan corruption parameters for Scan QA testing (`corrupt_scan`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScanCorruptionConfig {
+    pub tilt_deg: f64,
+    pub scale_factor: f64,
+    pub jitter_mm: f64,
+    pub seam_step_mm: f64,
+    pub double_wall: bool,
+    pub floaters: usize,
+    pub tear_hole: bool,
+    pub seed: u64,
+}
+
+impl Default for ScanCorruptionConfig {
+    fn default() -> Self {
+        Self {
+            tilt_deg: 0.0,
+            scale_factor: 1.0,
+            jitter_mm: 0.0,
+            seam_step_mm: 0.0,
+            double_wall: false,
+            floaters: 0,
+            tear_hole: false,
+            seed: 42,
+        }
+    }
+}
+
+fn next_gauss_unit(rng: &mut DeterministicRng) -> f64 {
+    let u1 = rng.next_f64().max(1e-12);
+    let u2 = rng.next_f64();
+    (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+}
+
+/// Injects deterministic mobile-scan artifacts (tilt, scale drift, Gaussian jitter,
+/// SLAM double walls, loop-closure seam step, floaters, and internal tear holes).
+pub fn corrupt_scan(mesh: &TriMesh, cfg: &ScanCorruptionConfig) -> OpResult<TriMesh> {
+    mesh.validate()?;
+    if !cfg.tilt_deg.is_finite()
+        || !cfg.scale_factor.is_finite()
+        || cfg.scale_factor <= 0.0
+        || !cfg.jitter_mm.is_finite()
+        || cfg.jitter_mm < 0.0
+        || !cfg.seam_step_mm.is_finite()
+        || cfg.seam_step_mm < 0.0
+    {
+        return Err(OpError::invalid_parameter(
+            "ScanCorruptionConfig",
+            "corruption parameters must be finite with scale_factor > 0 and jitter/seam >= 0",
+        ));
+    }
+
+    let mut rng = DeterministicRng::new(cfg.seed);
+    let mut verts = mesh.vertices.clone();
+    let mut faces = mesh.faces.clone();
+
+    if cfg.tear_hole && faces.len() > 60 {
+        let mid_z = -80.0;
+        faces.retain(|&[a, b, c]| {
+            ![a, b, c]
+                .into_iter()
+                .all(|idx| verts[idx].x > 20.0 && (verts[idx].z - mid_z).abs() < 16.0)
+        });
+    }
+
+    if cfg.seam_step_mm > 0.0 {
+        for v in &mut verts {
+            if v.x > 0.0 && v.y > 0.0 && v.z < -10.0 {
+                let r = v.x.hypot(v.y);
+                if r > 1e-6 {
+                    v.x += cfg.seam_step_mm * (v.x / r);
+                    v.y += cfg.seam_step_mm * (v.y / r);
+                }
+            }
+        }
+    }
+
+    if cfg.jitter_mm > 0.0 {
+        let sigma = cfg.jitter_mm * 0.4;
+        for v in &mut verts {
+            v.x += next_gauss_unit(&mut rng) * sigma;
+            v.y += next_gauss_unit(&mut rng) * sigma;
+            v.z += next_gauss_unit(&mut rng) * sigma;
+        }
+    }
+
+    if cfg.double_wall {
+        let patch_faces: Vec<Tri> = faces
+            .iter()
+            .copied()
+            .filter(|&[a, _, _]| {
+                verts[a].x > 18.0 && verts[a].z > -110.0 && verts[a].z < -40.0
+            })
+            .take(120)
+            .collect();
+        let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+        for [a, b, c] in patch_faces {
+            let mut new_tri = [0usize; 3];
+            for (slot, idx) in [a, b, c].into_iter().enumerate() {
+                let new_idx = *remap.entry(idx).or_insert_with(|| {
+                    let p = verts[idx];
+                    let id = verts.len();
+                    verts.push(Vec3::new(p.x + 0.8, p.y, p.z));
+                    id
+                });
+                new_tri[slot] = new_idx;
+            }
+            faces.push(new_tri);
+        }
+    }
+
+    if cfg.floaters > 0 {
+        for k in 0..cfg.floaters {
+            let ox = 140.0 + k as f64 * 25.0;
+            let oy = -80.0;
+            let oz = -60.0 + k as f64 * 20.0;
+            let b = verts.len();
+            verts.extend([
+                Vec3::new(ox, oy, oz),
+                Vec3::new(ox + 8.0, oy, oz),
+                Vec3::new(ox, oy + 8.0, oz),
+                Vec3::new(ox, oy, oz + 8.0),
+            ]);
+            faces.extend([
+                [b, b + 2, b + 1],
+                [b, b + 1, b + 3],
+                [b + 1, b + 2, b + 3],
+                [b + 2, b, b + 3],
+            ]);
+        }
+    }
+
+    if (cfg.scale_factor - 1.0).abs() > 1e-12 {
+        for v in &mut verts {
+            v.x *= cfg.scale_factor;
+            v.y *= cfg.scale_factor;
+            v.z *= cfg.scale_factor;
+        }
+    }
+
+    if cfg.tilt_deg != 0.0 {
+        let rad = cfg.tilt_deg.to_radians();
+        let axis = Vec3::new(1.0, 0.25, 0.0);
+        let origin = Vec3::default();
+        for v in &mut verts {
+            *v = math3d::rodrigues_rotate(*v, axis, rad, origin);
+        }
+    }
+
+    TriMesh::try_new(verts, faces)
+}
+
 fn build_case(mesh: TriMesh, targets: &[(&str, Vec3)], device_type: &str) -> SyntheticLimbCase {
     let mut landmarks = BTreeMap::new();
     let mut landmark_coords = BTreeMap::new();

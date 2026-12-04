@@ -41,6 +41,30 @@ impl SlicerTarget {
     }
 }
 
+/// Filament pigment / colorant policy for skin-contact O&P devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum PigmentPolicy {
+    /// Natural / undyed virgin polymer (default for skin-contact TPU liners to prevent dye leaching).
+    #[default]
+    UndyedNatural,
+    /// Pigmented / dyed filament (suitable for outer structural components without prolonged skin contact).
+    Pigmented,
+}
+
+impl PigmentPolicy {
+    /// Canonical metadata token (`"undyed_natural"` or `"pigmented"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::UndyedNatural => "undyed_natural",
+            Self::Pigmented => "pigmented",
+        }
+    }
+}
+
+/// Default skin-contact biocompatibility standard tag for undyed virgin TPU liners.
+pub const DEFAULT_SKIN_SAFE_BIOCOMPATIBILITY_STANDARD: &str = "ISO 10993-5 / ISO 10993-10";
+
 /// Compliant liner TPU filament profile tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -61,6 +85,16 @@ impl LinerMaterialProfile {
     /// Recommended nozzle diameter (`mm`).
     pub const fn recommended_nozzle_mm(&self) -> f64 {
         0.4
+    }
+
+    /// Default filament pigment policy for skin-contact TPU liners (`UndyedNatural`).
+    pub const fn default_pigment_policy(&self) -> PigmentPolicy {
+        PigmentPolicy::UndyedNatural
+    }
+
+    /// Default biocompatibility standard for skin-contact TPU liners (`ISO 10993-5 / ISO 10993-10`).
+    pub const fn biocompatibility_standard(&self) -> &'static str {
+        DEFAULT_SKIN_SAFE_BIOCOMPATIBILITY_STANDARD
     }
 }
 
@@ -132,10 +166,17 @@ pub struct PrintProfileMetadata {
     pub layer_height_mm: f64,
     /// Whether slicer auto-supports are enabled (default `false` for self-supporting FFF).
     pub support_enabled: bool,
+    /// Filament pigment policy (`UndyedNatural` by default for skin-contact TPU).
+    #[serde(default)]
+    pub pigment_policy: PigmentPolicy,
+    /// Optional biocompatibility standard identifier (e.g. `"ISO 10993-5 / ISO 10993-10"`).
+    #[serde(default)]
+    pub biocompatibility_standard: Option<String>,
 }
 
 impl PrintProfileMetadata {
-    /// Default slicer profile for a compliant TPU liner (`patient_liner_tpu.3mf`).
+    /// Default undyed, ISO 10993-compatible slicer profile for a compliant skin-safe TPU liner
+    /// (`patient_liner_tpu.3mf`).
     pub fn for_tpu_liner(material: LinerMaterialProfile, nozzle_mm: f64) -> OpResult<Self> {
         let profile = Self {
             part_name: "patient_liner_tpu".to_string(),
@@ -146,9 +187,19 @@ impl PrintProfileMetadata {
             seam_position: SeamPosition::Aligned,
             layer_height_mm: (nozzle_mm * 0.5).clamp(0.16, 0.28),
             support_enabled: false,
+            pigment_policy: material.default_pigment_policy(),
+            biocompatibility_standard: Some(material.biocompatibility_standard().to_string()),
         };
         profile.validate()?;
         Ok(profile)
+    }
+
+    /// Explicit skin-safe undyed ISO 10993 TPU liner profile constructor.
+    pub fn for_skin_safe_tpu_liner(
+        material: LinerMaterialProfile,
+        nozzle_mm: f64,
+    ) -> OpResult<Self> {
+        Self::for_tpu_liner(material, nozzle_mm)
     }
 
     /// Default slicer profile for a rigid outer prosthetic socket (`patient_socket_rigid.3mf`).
@@ -162,9 +213,27 @@ impl PrintProfileMetadata {
             seam_position: SeamPosition::Back,
             layer_height_mm: (nozzle_mm * 0.5).clamp(0.16, 0.30),
             support_enabled: false,
+            pigment_policy: PigmentPolicy::UndyedNatural,
+            biocompatibility_standard: None,
         };
         profile.validate()?;
         Ok(profile)
+    }
+
+    /// Overrides the pigment policy (`UndyedNatural` vs `Pigmented`).
+    pub fn with_pigment_policy(mut self, pigment_policy: PigmentPolicy) -> Self {
+        self.pigment_policy = pigment_policy;
+        self
+    }
+
+    /// Overrides the optional biocompatibility standard metadata tag.
+    pub fn with_biocompatibility_standard(
+        mut self,
+        standard: Option<impl Into<String>>,
+    ) -> OpResult<Self> {
+        self.biocompatibility_standard = standard.map(Into::into);
+        self.validate()?;
+        Ok(self)
     }
 
     /// Validates profile parameters so no invalid slicer metadata is emitted.
@@ -207,6 +276,14 @@ impl PrintProfileMetadata {
                 "layer_height_mm",
                 "layer_height_mm must be finite within (0, 0.85 * nozzle_mm]",
             ));
+        }
+        if let Some(std_tag) = &self.biocompatibility_standard {
+            if std_tag.trim().is_empty() {
+                return Err(OpError::invalid_parameter(
+                    "biocompatibility_standard",
+                    "biocompatibility_standard must be non-empty when specified",
+                ));
+            }
         }
         Ok(())
     }
@@ -498,6 +575,19 @@ const RELS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
   <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n\
 </Relationships>\n";
 
+fn build_3mf_archive(model_xml: &str, target: SlicerTarget, cfg_xml: &str) -> OpResult<Vec<u8>> {
+    let cfg_path = match target {
+        SlicerTarget::PrusaSlicer => "Metadata/Slic3r_PE_model.config",
+        SlicerTarget::OrcaSlicer => "Metadata/model_settings.config",
+    };
+    build_stored_zip(&[
+        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+        ("_rels/.rels", RELS_XML.as_bytes()),
+        ("3D/3dmodel.model", model_xml.as_bytes()),
+        (cfg_path, cfg_xml.as_bytes()),
+    ])
+}
+
 /// Builds slicer-targeted `.3mf` archive bytes containing device shell + modifier volume.
 pub fn export_3mf_bytes(
     shell_mesh: &TriMesh,
@@ -538,23 +628,12 @@ pub fn export_3mf_bytes(
 </model>\n"
     );
 
-    let (cfg_path, cfg_xml) = match target_enum {
-        SlicerTarget::PrusaSlicer => (
-            "Metadata/Slic3r_PE_model.config",
-            prusaslicer_config(infill_pct, wall_loops),
-        ),
-        SlicerTarget::OrcaSlicer => (
-            "Metadata/model_settings.config",
-            orcaslicer_config(infill_pct, wall_loops),
-        ),
+    let cfg_xml = match target_enum {
+        SlicerTarget::PrusaSlicer => prusaslicer_config(infill_pct, wall_loops),
+        SlicerTarget::OrcaSlicer => orcaslicer_config(infill_pct, wall_loops),
     };
 
-    build_stored_zip(&[
-        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
-        ("_rels/.rels", RELS_XML.as_bytes()),
-        ("3D/3dmodel.model", model_xml.as_bytes()),
-        (cfg_path, cfg_xml.as_bytes()),
-    ])
+    build_3mf_archive(&model_xml, target_enum, &cfg_xml)
 }
 
 /// Builds a slicer-ready `.3mf` archive for a single prosthetic part (with optional modifier mesh)
@@ -580,6 +659,13 @@ pub fn export_part_3mf_bytes(
         build_items.push_str("    <item objectid=\"2\" />\n");
     }
 
+    let colorant = profile.pigment_policy.as_str();
+    let bio_meta = profile
+        .biocompatibility_standard
+        .as_deref()
+        .map(|s| format!("\n  <metadata name=\"op:biocompatibility\">{}</metadata>", xml_escape(s)))
+        .unwrap_or_default();
+
     let model_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n\
@@ -587,6 +673,7 @@ pub fn export_part_3mf_bytes(
   <metadata name=\"Designer\">op-mfg</metadata>\n\
   <metadata name=\"op:slicer_target\">{}</metadata>\n\
   <metadata name=\"op:material\">{}</metadata>\n\
+  <metadata name=\"op:colorant\">{colorant}</metadata>{bio_meta}\n\
   <metadata name=\"op:recommended_nozzle_mm\">{:.2}</metadata>\n\
   <metadata name=\"op:perimeters\">{}</metadata>\n\
   <metadata name=\"op:seam_position\">{}</metadata>\n\
@@ -606,23 +693,12 @@ pub fn export_part_3mf_bytes(
     );
 
     let has_modifier = modifier_mesh.is_some();
-    let (cfg_path, cfg_xml) = match target {
-        SlicerTarget::PrusaSlicer => (
-            "Metadata/Slic3r_PE_model.config",
-            prusaslicer_part_config(profile, has_modifier),
-        ),
-        SlicerTarget::OrcaSlicer => (
-            "Metadata/model_settings.config",
-            orcaslicer_part_config(profile, has_modifier),
-        ),
+    let cfg_xml = match target {
+        SlicerTarget::PrusaSlicer => prusaslicer_part_config(profile, has_modifier),
+        SlicerTarget::OrcaSlicer => orcaslicer_part_config(profile, has_modifier),
     };
 
-    build_stored_zip(&[
-        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
-        ("_rels/.rels", RELS_XML.as_bytes()),
-        ("3D/3dmodel.model", model_xml.as_bytes()),
-        (cfg_path, cfg_xml.as_bytes()),
-    ])
+    build_3mf_archive(&model_xml, target, &cfg_xml)
 }
 
 /// Emits separate slicer-ready `.3mf` files for a modular TPU liner (`patient_liner_tpu.3mf`)

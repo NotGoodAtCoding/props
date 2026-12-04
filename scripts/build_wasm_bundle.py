@@ -11,132 +11,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "op-core-wasm"
+INDEX_HTML = CRATE_DIR / "index.html"
 OUT_DIR = ROOT / "dist" / "op-core-wasm-pages"
 PKG_DIR = OUT_DIR / "pkg"
-
-# Make local src/ importable so we extract the exact latest WebGL1 UI template from ui_server.py
-sys.path.insert(0, str(ROOT / "src"))
-from op_core.ui_server import _HTML_PAGE  # noqa: E402
-
-
-_WASM_API_REPLACEMENT = """let wasmKernel = null;
-const _activeBlobUrls = [];
-
-async function initWasmKernel() {
-  if (wasmKernel) return wasmKernel;
-  const mod = await import('./pkg/op_core_wasm.js');
-  await mod.default();
-  wasmKernel = new mod.OpCoreWasm();
-  return wasmKernel;
-}
-
-async function apiJson(url, payload) {
-  const kernel = await initWasmKernel();
-  if (url.startsWith('/api/sample')) {
-    const q = new URLSearchParams(url.split('?')[1] || '');
-    const dev = q.get('device') || 'tt';
-    return JSON.parse(kernel.load_sample(dev));
-  }
-  if (url === '/api/rectify') {
-    return JSON.parse(kernel.rectify(JSON.stringify(payload.recipe)));
-  }
-  if (url === '/api/diff') {
-    return JSON.parse(kernel.diff_recipe(JSON.stringify(payload.recipe)));
-  }
-  if (url === '/api/build') {
-    return JSON.parse(kernel.build(JSON.stringify(payload.recipe), payload.target || 'orcaslicer'));
-  }
-  throw new Error('Unsupported WASM route: ' + url);
-}
-
-async function loadSample(device) {
-  const data = await apiJson('/api/sample?device=' + encodeURIComponent(device));
-  hydrateSession(data);
-}
-
-async function uploadSTL(file) {
-  if (!file) return;
-  const kernel = await initWasmKernel();
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const data = JSON.parse(kernel.upload_stl(bytes));
-  hydrateSession(data);
-}"""
-
-_ORIG_API_BLOCK = """async function apiJson(url, payload) {
-  const res = await fetch(url, {
-    method: payload ? 'POST' : 'GET',
-    headers: payload ? { 'Content-Type': 'application/json' } : {},
-    body: payload ? JSON.stringify(payload) : undefined
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Request failed');
-  return data;
-}
-
-async function loadSample(device) {
-  const data = await apiJson('/api/sample?device=' + encodeURIComponent(device));
-  hydrateSession(data);
-}
-
-async function uploadSTL(file) {
-  if (!file) return;
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  const data = await apiJson('/api/upload', { filename: file.name, stl_base64: btoa(bin) });
-  hydrateSession(data);
-}"""
-
-_ORIG_RENDER_DOWNLOADS = """function renderDownloads() {
-  const el = document.getElementById('downloadList');
-  if (!state.downloads) {
-    el.textContent = 'Run Step 4 ("Compile Shell, .3MF & Carver") first.';
-    return;
-  }
-  el.innerHTML = Object.entries(state.downloads).map(([label, url]) =>
-    `<a class="dl-link" href="${url}" download>${label}</a>`
-  ).join('');
-}"""
-
-_WASM_RENDER_DOWNLOADS = """function renderDownloads() {
-  const el = document.getElementById('downloadList');
-  while (_activeBlobUrls.length) URL.revokeObjectURL(_activeBlobUrls.pop());
-  if (!state.downloads || !wasmKernel) {
-    el.textContent = 'Run Step 4 ("Compile Shell, .3MF & Carver") first.';
-    return;
-  }
-  el.innerHTML = Object.entries(state.downloads).map(([label, fname]) => {
-    const bytes = wasmKernel.get_artifact_bytes(fname);
-    if (!bytes) return '';
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-    _activeBlobUrls.push(url);
-    return `<a class="dl-link" href="${url}" download="${fname}">${label}</a>`;
-  }).join('');
-}"""
-
-
-def build_static_html() -> str:
-    html = _HTML_PAGE
-    if _ORIG_API_BLOCK not in html:
-        raise RuntimeError("Could not locate apiJson/uploadSTL block in ui_server._HTML_PAGE")
-    if _ORIG_RENDER_DOWNLOADS not in html:
-        raise RuntimeError("Could not locate renderDownloads block in ui_server._HTML_PAGE")
-
-    html = html.replace(
-        "Zero-dependency local browser UI · .oprecipe.json v0.1",
-        "100% Client-Side Rust + WebAssembly + WebGL1 · .oprecipe.json v0.1",
-    )
-    html = html.replace(_ORIG_API_BLOCK, _WASM_API_REPLACEMENT)
-    html = html.replace(_ORIG_RENDER_DOWNLOADS, _WASM_RENDER_DOWNLOADS)
-    html = html.replace(
-        "initGL();\nloadSample('tt');",
-        "initGL();\ninitWasmKernel().then(() => loadSample('tt')).catch(err => {\n"
-        "  const qaEl = document.getElementById('qaSummary');\n"
-        "  if (qaEl) qaEl.textContent = 'WASM init error: ' + err;\n"
-        "});",
-    )
-    return html
 
 
 def resolve_target_dir(offline: bool) -> Path:
@@ -170,6 +47,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+
+    if not INDEX_HTML.is_file():
+        raise SystemExit(f"Missing Stage 1 HTML template at {INDEX_HTML}")
 
     wasm_bindgen = shutil.which("wasm-bindgen")
     if not wasm_bindgen:
@@ -224,7 +104,7 @@ def main(argv: list[str] | None = None) -> None:
         '}\n',
         encoding="utf-8",
     )
-    (OUT_DIR / "index.html").write_text(build_static_html(), encoding="utf-8")
+    shutil.copy2(INDEX_HTML, OUT_DIR / "index.html")
     (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8")
     (OUT_DIR / "README.md").write_text(
         "# op-core Rust + WebAssembly + WebGL1 Static Bundle\n\n"

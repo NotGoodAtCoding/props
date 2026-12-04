@@ -7,10 +7,10 @@
 
 use std::path::Path;
 
-use op_core::{OpError, OpResult};
+use op_core::{DeterministicRng, OpError, OpResult};
 use op_fem_core::{ElementFormulation, IsotropicMaterial, NeoHookeanMaterial};
 use op_lattice::{TopologyKind, UnitCellSpec};
-use rayon::prelude::*;
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use crate::buckling::{solve_pbc_buckling, PbcBucklingConfig, PbcCompressionMode};
@@ -158,14 +158,6 @@ struct SweepTask {
     task_seed: u64,
 }
 
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
 fn eval_single_rve_point(config: &RveSweepConfig, task: &SweepTask) -> OpResult<RveSweepPoint> {
     let lattice_topo: TopologyKind = task.topology.into();
     let cell_size = config.cell_size_for(task.topology);
@@ -253,7 +245,7 @@ pub fn run_tpu_rve_sweep(config: &RveSweepConfig) -> OpResult<RveTpuTable> {
                 let tag = ((fil_idx as u64) << 24)
                     | ((topo_idx as u64) << 12)
                     | (dens_idx as u64);
-                let task_seed = splitmix64(config.seed ^ tag);
+                let task_seed = DeterministicRng::new(config.seed ^ tag).next_u64();
                 tasks.push(SweepTask {
                     fil_idx,
                     topo_idx,
@@ -288,8 +280,8 @@ pub fn run_tpu_rve_sweep(config: &RveSweepConfig) -> OpResult<RveTpuTable> {
     for (f_idx, &filament) in config.filaments.iter().enumerate() {
         for (t_idx, &topology) in config.topologies.iter().enumerate() {
             let mut points = Vec::with_capacity(n_d);
-            for d_idx in 0..n_d {
-                points.push(grid[f_idx][t_idx][d_idx].take().ok_or_else(|| {
+            for slot in &mut grid[f_idx][t_idx] {
+                points.push(slot.take().ok_or_else(|| {
                     OpError::InvalidRecipe("missing sweep task result".to_string())
                 })?);
             }
@@ -345,8 +337,8 @@ mod tests {
         };
         let table_a = run_tpu_rve_sweep(&cfg).expect("mini sweep A");
         let table_b = run_tpu_rve_sweep(&cfg).expect("mini sweep B");
-        assert_eq!(table_a.curves, table_b.curves, "sweep must be deterministic");
-        assert_eq!(table_a.curves.len(), 6);
+        assert_eq!(table_a.curves(), table_b.curves(), "sweep must be deterministic");
+        assert_eq!(table_a.curves().len(), 6);
     }
 
     /// Run with `cargo test -p op-rve --release generate_rve_tpu_table_asset -- --ignored --nocapture`
@@ -359,7 +351,7 @@ mod tests {
             .join("rve_tpu_table.ron");
         let cfg = RveSweepConfig::default();
         let table = generate_and_write_ron_table(&cfg, &out_path).expect("full TPU RVE sweep");
-        for curve in &table.curves {
+        for curve in table.curves() {
             println!(
                 "=== {:?} / {:?} (E={:.1} MPa, nu={:.2}) ===",
                 curve.filament, curve.topology, curve.base_youngs_modulus_mpa, curve.base_poissons_ratio

@@ -1,6 +1,6 @@
 //! Rigid outer socket synthesis from `socket_inner_sdf` + structural wall (`3.5-5.0 mm`)
 //! + smooth-min filleted ISO 4-hole European pyramid adapter mount + optional Gyroid-aligned
-//! passive ventilation ports.
+//!   passive ventilation ports.
 //!
 //! All coordinates are strictly in millimeters (`mm`, right-handed Z-up with `+Z` proximal).
 //! Sign convention: `< 0` inside solid, `0` on surface, `> 0` outside/void.
@@ -9,28 +9,14 @@ use std::cmp::Ordering;
 
 use nalgebra::{Point3, Vector3};
 use op_core::{
-    eval_lipschitz_interval, validate_aabb, IntervalField, OpError, OpResult, ScalarField,
+    point3_serde, validate_aabb, CapsuleSdf, IntervalField, OpError, OpResult, ScalarField,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::blend::TopologyWeightField;
 use crate::bridge::{smooth_min, AxialZSlab};
 use crate::mating::{MatedEnvelope, MatingFeatureConfig};
-use crate::mesher::{BatchIntervalField, ScalarBatchAdapter};
-
-mod point3_serde {
-    use nalgebra::Point3;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(p: &Point3<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-        [p.x, p.y, p.z].serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Point3<f64>, D::Error> {
-        let [x, y, z] = <[f64; 3]>::deserialize(deserializer)?;
-        Ok(Point3::new(x, y, z))
-    }
-}
+use crate::mesher::BatchIntervalField;
 
 /// ISO-standard 4-hole European pyramid adapter mount specification at the distal socket end.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -204,34 +190,26 @@ impl VentPort {
     }
 
     #[inline]
-    fn eval_distance_to_segment(&self, p: Point3<f64>) -> f64 {
-        let ab = self.end_mm - self.start_mm;
-        let ap = p - self.start_mm;
-        let ab2 = ab.norm_squared();
-        let t = if ab2 > 0.0 {
-            (ap.dot(&ab) / ab2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let closest = self.start_mm + ab * t;
-        (p - closest).norm()
+    fn capsule_sdf(&self) -> CapsuleSdf {
+        CapsuleSdf {
+            start_mm: self.start_mm,
+            end_mm: self.end_mm,
+            radius_mm: self.radius_mm,
+        }
     }
 }
 
 impl ScalarField for VentPort {
     #[inline]
     fn eval(&self, p: Point3<f64>) -> f64 {
-        if !p.coords.iter().all(|v| v.is_finite()) {
-            return f64::NAN;
-        }
-        self.eval_distance_to_segment(p) - self.radius_mm
+        self.capsule_sdf().eval(p)
     }
 }
 
 impl IntervalField for VentPort {
     #[inline]
     fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
-        eval_lipschitz_interval(self, min, max, 1.0)
+        self.capsule_sdf().eval_interval(min, max)
     }
 }
 
@@ -810,8 +788,4 @@ impl<S: IntervalField> IntervalField for RigidSocketField<S> {
     }
 }
 
-impl<S: IntervalField> BatchIntervalField for RigidSocketField<S> {
-    fn eval_batch_into(&self, points: &[Point3<f64>], out: &mut Vec<f64>) -> OpResult<()> {
-        ScalarBatchAdapter(self).eval_batch_into(points, out)
-    }
-}
+impl<S: IntervalField> BatchIntervalField for RigidSocketField<S> {}

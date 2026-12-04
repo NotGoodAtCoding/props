@@ -13,8 +13,10 @@ native = ["fidget/jit", "dep:rayon"]
 fidget = { version = "0.4.3", default-features = false }
 nalgebra.workspace = true
 op-core = { path = "../op-core" }
+op-rectify = { path = "../op-rectify", default-features = false }
 rayon = { version = "1.12", optional = true }
 serde.workspace = true
 
 [dev-dependencies]
+op-mfg = { path = "../op-mfg", default-features = false }
 op-rectify = { path = "../op-rectify", features = ["sdf"] }

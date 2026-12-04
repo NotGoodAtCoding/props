@@ -96,7 +96,7 @@ pub fn lint_device(
     measured_wall_override_mm: Option<f64>,
 ) -> LintReport {
     let mut failures = Vec::new();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     let watertight = shell_mesh.is_watertight_manifold();
     if !watertight {
@@ -124,11 +124,6 @@ pub fn lint_device(
     }
 
     let angle_deg = 0.0;
-    if angle_deg > 25.0 {
-        warnings.push(format!(
-            "Load-axis tilt ({angle_deg:.1} deg) relative to print Z increases inter-layer shear risk"
-        ));
-    }
 
     LintReport {
         passed: failures.is_empty(),
@@ -161,10 +156,10 @@ pub fn export_fabrication_dossier_pdf_bytes(
     qa_report: &ScanQaReport,
     lint_report: &LintReport,
 ) -> Vec<u8> {
-    let sha_short = if recipe.scan_sha256.is_empty() {
-        "N/A"
+    let sha_short: String = if recipe.scan_sha256.is_empty() {
+        "N/A".to_string()
     } else {
-        &recipe.scan_sha256[..recipe.scan_sha256.len().min(48)]
+        recipe.scan_sha256.chars().take(48).collect()
     };
 
     let mut lines: Vec<(&str, i32, String)> = vec![
@@ -251,7 +246,7 @@ pub fn export_fabrication_dossier_pdf_bytes(
     ));
     for op in recipe.operations.iter().take(10) {
         let s = serde_json::to_string(op).unwrap_or_default();
-        let trunc = &s[..s.len().min(92)];
+        let trunc: String = s.chars().take(92).collect();
         lines.push(("F1", 8, format!("  - {trunc}")));
     }
     lines.push((

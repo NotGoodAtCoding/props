@@ -5,7 +5,6 @@
 //! struts/sheets and positive values denote open void channels.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
-use std::sync::Arc;
 
 use fidget::context::Tree;
 use nalgebra::Point3;
@@ -13,306 +12,21 @@ use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::FidgetIntervalField;
+pub use crate::stiffness::{
+    invert_blended_stiffness_to_density, invert_target_stiffness_to_density,
+    OrthotropicCellEstimate, OrthotropicStiffnessLookup, StiffnessTargetAxis,
+    TabulatedStiffnessLookup, TargetStiffnessDensityField,
+};
 use crate::unit_cells::{
     calibrate_density_param, TopologyKind, UnitCellSpec, AUXETIC_Z_RATIO,
+};
+use crate::weights::simplex_weighted_interval;
+pub use crate::weights::{
+    ConstantWeights, NormalizedWeightField, SoftmaxWeightField, TopologyWeightField,
 };
 
 const AUX_W_OUT: f64 = 0.12;
 const AUX_W_IN: f64 = 0.38;
-
-/// Spatial field providing normalized blending weights `[w_gyroid, w_diamond, w_auxetic]`
-/// satisfying `w_i in [0, 1]` and `w_0 + w_1 + w_2 == 1.0`, along with conservative interval bounds.
-pub trait TopologyWeightField: Send + Sync {
-    /// Evaluates `[w_gyroid, w_diamond, w_auxetic]` at point `p` (`mm`).
-    fn eval_weights(&self, p: Point3<f64>) -> [f64; 3];
-
-    /// Evaluates conservative per-topology weight bounds `[(lo_0, hi_0), (lo_1, hi_1), (lo_2, hi_2)]`
-    /// over the AABB `[min, max]`, each contained in `[0.0, 1.0]`.
-    fn eval_weights_interval(&self, min: Point3<f64>, max: Point3<f64>) -> [(f64, f64); 3];
-}
-
-impl<T: TopologyWeightField + ?Sized> TopologyWeightField for Arc<T> {
-    #[inline]
-    fn eval_weights(&self, p: Point3<f64>) -> [f64; 3] {
-        (**self).eval_weights(p)
-    }
-
-    #[inline]
-    fn eval_weights_interval(&self, min: Point3<f64>, max: Point3<f64>) -> [(f64, f64); 3] {
-        (**self).eval_weights_interval(min, max)
-    }
-}
-
-impl<T: TopologyWeightField + ?Sized> TopologyWeightField for Box<T> {
-    #[inline]
-    fn eval_weights(&self, p: Point3<f64>) -> [f64; 3] {
-        (**self).eval_weights(p)
-    }
-
-    #[inline]
-    fn eval_weights_interval(&self, min: Point3<f64>, max: Point3<f64>) -> [(f64, f64); 3] {
-        (**self).eval_weights_interval(min, max)
-    }
-}
-
-/// Spatially constant normalized topology weights `[w_gyroid, w_diamond, w_auxetic]`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ConstantWeights {
-    weights: [f64; 3],
-}
-
-impl ConstantWeights {
-    /// Validates and normalizes non-negative weights `[gyroid, diamond, auxetic]`.
-    pub fn new(raw: [f64; 3]) -> OpResult<Self> {
-        for (i, w) in raw.iter().enumerate() {
-            if !w.is_finite() || *w < 0.0 {
-                return Err(OpError::invalid_parameter(
-                    "weights",
-                    format!("topology weight {i} must be finite and >= 0, got {w}"),
-                ));
-            }
-        }
-        let sum = raw[0] + raw[1] + raw[2];
-        if sum <= 0.0 {
-            return Err(OpError::invalid_parameter(
-                "weights",
-                "sum of topology weights must be > 0",
-            ));
-        }
-        Ok(Self {
-            weights: [raw[0] / sum, raw[1] / sum, raw[2] / sum],
-        })
-    }
-
-    /// Returns pure weights selecting a single topology.
-    pub fn pure(topology: TopologyKind) -> Self {
-        match topology {
-            TopologyKind::Gyroid => Self {
-                weights: [1.0, 0.0, 0.0],
-            },
-            TopologyKind::OffsetDiamond => Self {
-                weights: [0.0, 1.0, 0.0],
-            },
-            TopologyKind::ReEntrantAuxetic => Self {
-                weights: [0.0, 0.0, 1.0],
-            },
-        }
-    }
-
-    pub const fn weights(&self) -> [f64; 3] {
-        self.weights
-    }
-}
-
-impl TopologyWeightField for ConstantWeights {
-    #[inline]
-    fn eval_weights(&self, _p: Point3<f64>) -> [f64; 3] {
-        self.weights
-    }
-
-    #[inline]
-    fn eval_weights_interval(&self, _min: Point3<f64>, _max: Point3<f64>) -> [(f64, f64); 3] {
-        [
-            (self.weights[0], self.weights[0]),
-            (self.weights[1], self.weights[1]),
-            (self.weights[2], self.weights[2]),
-        ]
-    }
-}
-
-/// Normalizes three non-negative spatial score [`IntervalField`]s `[g, d, a]` into weights
-/// `w_i(x) = u_i(x) / sum_j u_j(x)` (`u_i = max(raw_i, 0) + floor`), preserving exact
-/// conservative interval bounds.
-#[derive(Debug, Clone)]
-pub struct NormalizedWeightField<G, D, A> {
-    gyroid: G,
-    diamond: D,
-    auxetic: A,
-    floor: f64,
-}
-
-impl<G: IntervalField, D: IntervalField, A: IntervalField> NormalizedWeightField<G, D, A> {
-    /// Creates a normalized weight field with non-negative `floor` added to each raw score.
-    ///
-    /// Using a small positive `floor` (e.g. `1e-4`) guarantees smooth `C^0/C^2` normalization
-    /// without division by zero even when all raw scores approach zero.
-    pub fn new(gyroid: G, diamond: D, auxetic: A, floor: f64) -> OpResult<Self> {
-        if !floor.is_finite() || floor < 0.0 {
-            return Err(OpError::invalid_parameter(
-                "floor",
-                "weight normalization floor must be finite and >= 0",
-            ));
-        }
-        Ok(Self {
-            gyroid,
-            diamond,
-            auxetic,
-            floor,
-        })
-    }
-
-    /// Evaluates normalized weights with explicit finite and positive-sum checks.
-    pub fn try_eval_weights(&self, p: Point3<f64>) -> OpResult<[f64; 3]> {
-        if !p.coords.iter().all(|v| v.is_finite()) {
-            return Err(OpError::SdfError(format!(
-                "non-finite query point in NormalizedWeightField: {p:?}"
-            )));
-        }
-        let raw = [
-            self.gyroid.eval(p),
-            self.diamond.eval(p),
-            self.auxetic.eval(p),
-        ];
-        if !raw.iter().all(|v| v.is_finite()) {
-            return Err(OpError::SdfError(format!(
-                "non-finite raw topology weight at {p:?}: {raw:?}"
-            )));
-        }
-        let u = [
-            raw[0].max(0.0) + self.floor,
-            raw[1].max(0.0) + self.floor,
-            raw[2].max(0.0) + self.floor,
-        ];
-        let sum = u[0] + u[1] + u[2];
-        if sum <= 0.0 {
-            return Err(OpError::SdfError(format!(
-                "all topology weights collapsed to zero at {p:?}"
-            )));
-        }
-        Ok([u[0] / sum, u[1] / sum, u[2] / sum])
-    }
-}
-
-impl<G: IntervalField, D: IntervalField, A: IntervalField> TopologyWeightField
-    for NormalizedWeightField<G, D, A>
-{
-    fn eval_weights(&self, p: Point3<f64>) -> [f64; 3] {
-        let u0 = self.gyroid.eval(p).max(0.0) + self.floor;
-        let u1 = self.diamond.eval(p).max(0.0) + self.floor;
-        let u2 = self.auxetic.eval(p).max(0.0) + self.floor;
-        let sum = u0 + u1 + u2;
-        if !sum.is_finite() || sum <= 0.0 {
-            return [f64::NAN, f64::NAN, f64::NAN];
-        }
-        [u0 / sum, u1 / sum, u2 / sum]
-    }
-
-    fn eval_weights_interval(&self, min: Point3<f64>, max: Point3<f64>) -> [(f64, f64); 3] {
-        let (g_lo, g_hi) = self.gyroid.eval_interval(min, max);
-        let (d_lo, d_hi) = self.diamond.eval_interval(min, max);
-        let (a_lo, a_hi) = self.auxetic.eval_interval(min, max);
-
-        let u_lo = [
-            g_lo.max(0.0) + self.floor,
-            d_lo.max(0.0) + self.floor,
-            a_lo.max(0.0) + self.floor,
-        ];
-        let u_hi = [
-            g_hi.max(0.0) + self.floor,
-            d_hi.max(0.0) + self.floor,
-            a_hi.max(0.0) + self.floor,
-        ];
-        if !u_lo.iter().chain(&u_hi).all(|v| v.is_finite()) {
-            return [(f64::NAN, f64::NAN); 3];
-        }
-
-        let mut bounds = [(0.0, 1.0); 3];
-        for i in 0..3 {
-            let other_lo: f64 = (0..3).filter(|&j| j != i).map(|j| u_lo[j]).sum();
-            let other_hi: f64 = (0..3).filter(|&j| j != i).map(|j| u_hi[j]).sum();
-
-            let lo = if u_lo[i] == 0.0 {
-                0.0
-            } else {
-                (u_lo[i] / (u_lo[i] + other_hi)).clamp(0.0, 1.0)
-            };
-            let hi = if u_hi[i] == 0.0 {
-                0.0
-            } else if other_lo == 0.0 {
-                1.0
-            } else {
-                (u_hi[i] / (u_hi[i] + other_lo)).clamp(0.0, 1.0)
-            };
-            bounds[i] = (lo.min(hi), lo.max(hi));
-        }
-        bounds
-    }
-}
-
-/// Smooth `C^infty` softmax normalization of three unconstrained score [`IntervalField`]s:
-/// `w_i(p) = exp(s_i(p) / tau) / sum_j exp(s_j(p) / tau)`.
-#[derive(Debug, Clone)]
-pub struct SoftmaxWeightField<G, D, A> {
-    gyroid: G,
-    diamond: D,
-    auxetic: A,
-    temperature: f64,
-}
-
-impl<G: IntervalField, D: IntervalField, A: IntervalField> SoftmaxWeightField<G, D, A> {
-    /// Creates a softmax weight field with `temperature > 0.0`.
-    pub fn new(gyroid: G, diamond: D, auxetic: A, temperature: f64) -> OpResult<Self> {
-        if !temperature.is_finite() || temperature <= 0.0 {
-            return Err(OpError::invalid_parameter(
-                "temperature",
-                "softmax temperature must be finite and > 0",
-            ));
-        }
-        Ok(Self {
-            gyroid,
-            diamond,
-            auxetic,
-            temperature,
-        })
-    }
-}
-
-impl<G: IntervalField, D: IntervalField, A: IntervalField> TopologyWeightField
-    for SoftmaxWeightField<G, D, A>
-{
-    fn eval_weights(&self, p: Point3<f64>) -> [f64; 3] {
-        let s = [
-            self.gyroid.eval(p) / self.temperature,
-            self.diamond.eval(p) / self.temperature,
-            self.auxetic.eval(p) / self.temperature,
-        ];
-        if !s.iter().all(|v| v.is_finite()) {
-            return [f64::NAN, f64::NAN, f64::NAN];
-        }
-        let m = s[0].max(s[1]).max(s[2]);
-        let e = [(s[0] - m).exp(), (s[1] - m).exp(), (s[2] - m).exp()];
-        let sum = e[0] + e[1] + e[2];
-        [e[0] / sum, e[1] / sum, e[2] / sum]
-    }
-
-    fn eval_weights_interval(&self, min: Point3<f64>, max: Point3<f64>) -> [(f64, f64); 3] {
-        let ivs = [
-            self.gyroid.eval_interval(min, max),
-            self.diamond.eval_interval(min, max),
-            self.auxetic.eval_interval(min, max),
-        ];
-        if !ivs.iter().all(|(lo, hi)| lo.is_finite() && hi.is_finite()) {
-            return [(f64::NAN, f64::NAN); 3];
-        }
-        let inv_t = 1.0 / self.temperature;
-        let mut out = [(0.0, 1.0); 3];
-        for i in 0..3 {
-            let mut denom_hi = 1.0;
-            let mut denom_lo = 1.0;
-            for (j, &(sj_lo, sj_hi)) in ivs.iter().enumerate() {
-                if j == i {
-                    continue;
-                }
-                denom_hi += ((sj_hi - ivs[i].0) * inv_t).exp();
-                denom_lo += ((sj_lo - ivs[i].1) * inv_t).exp();
-            }
-            let lo = (1.0 / denom_hi).clamp(0.0, 1.0);
-            let hi = (1.0 / denom_lo).clamp(0.0, 1.0);
-            out[i] = (lo.min(hi), lo.max(hi));
-        }
-        out
-    }
-}
 
 /// Configuration for [`BlendedLatticeField`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -477,13 +191,12 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
         if points.is_empty() {
             return Ok(Vec::new());
         }
-        let g_vals = self.gyroid_base.eval_batch(points)?;
-        let d_vals = self.diamond_base.eval_batch(points)?;
-        let aux_cell = self.spec.cell_sizes_mm[2];
+        let mut rhos = Vec::with_capacity(points.len());
+        let mut weights = Vec::with_capacity(points.len());
+        let mut need_g = false;
+        let mut need_d = false;
 
-        let mut out = Vec::with_capacity(points.len());
-        for i in 0..points.len() {
-            let p = points[i];
+        for (i, &p) in points.iter().enumerate() {
             let rho = self.density.eval(p);
             if !rho.is_finite()
                 || !(UnitCellSpec::MIN_RELATIVE_DENSITY..=UnitCellSpec::MAX_RELATIVE_DENSITY)
@@ -495,13 +208,51 @@ impl<W: TopologyWeightField, D: IntervalField> BlendedLatticeField<W, D> {
                 ));
             }
             let w = self.weights.eval_weights(p);
-            let t_g = calibrate_density_param(TopologyKind::Gyroid, rho)?;
-            let t_d = calibrate_density_param(TopologyKind::OffsetDiamond, rho)?;
-            let r_a = calibrate_density_param(TopologyKind::ReEntrantAuxetic, rho)? * aux_cell;
+            if w[0] > 0.0 {
+                need_g = true;
+            }
+            if w[1] > 0.0 {
+                need_d = true;
+            }
+            rhos.push(rho);
+            weights.push(w);
+        }
 
-            let f_g = g_vals[i] - t_g / self.gyroid_grad_norm;
-            let f_d = d_vals[i] + t_d / self.diamond_grad_norm;
-            let f_a = eval_auxetic_at_radius(p, aux_cell, r_a);
+        let g_vals = if need_g {
+            self.gyroid_base.eval_batch(points)?
+        } else {
+            Vec::new()
+        };
+        let d_vals = if need_d {
+            self.diamond_base.eval_batch(points)?
+        } else {
+            Vec::new()
+        };
+        let aux_cell = self.spec.cell_sizes_mm[2];
+
+        let mut out = Vec::with_capacity(points.len());
+        for i in 0..points.len() {
+            let p = points[i];
+            let rho = rhos[i];
+            let w = weights[i];
+            let f_g = if w[0] > 0.0 {
+                let t_g = calibrate_density_param(TopologyKind::Gyroid, rho)?;
+                g_vals[i] - t_g / self.gyroid_grad_norm
+            } else {
+                0.0
+            };
+            let f_d = if w[1] > 0.0 {
+                let t_d = calibrate_density_param(TopologyKind::OffsetDiamond, rho)?;
+                d_vals[i] + t_d / self.diamond_grad_norm
+            } else {
+                0.0
+            };
+            let f_a = if w[2] > 0.0 {
+                let r_a = calibrate_density_param(TopologyKind::ReEntrantAuxetic, rho)? * aux_cell;
+                eval_auxetic_at_radius(p, aux_cell, r_a)
+            } else {
+                0.0
+            };
 
             let val = combine_sdf_values(w, [f_g, f_d, f_a], self.spec.transition_reinforcement_mm);
             if !val.is_finite() {
@@ -671,586 +422,6 @@ fn combine_sdf_values(w: [f64; 3], f: [f64; 3], reinforcement_mm: f64) -> f64 {
     }
 }
 
-/// Exact tight linear-programming bounds for `sum_i w_i * f_i` subject to
-/// `w_i in [w_lo, w_hi]`, `sum_i w_i = 1`, and `f_i in [f_lo, f_hi]`.
-fn simplex_weighted_interval(w_ivs: [(f64, f64); 3], f_ivs: [(f64, f64); 3]) -> (f64, f64) {
-    let w_lo = [
-        w_ivs[0].0.clamp(0.0, 1.0),
-        w_ivs[1].0.clamp(0.0, 1.0),
-        w_ivs[2].0.clamp(0.0, 1.0),
-    ];
-    let w_hi = [
-        w_ivs[0].1.clamp(w_lo[0], 1.0),
-        w_ivs[1].1.clamp(w_lo[1], 1.0),
-        w_ivs[2].1.clamp(w_lo[2], 1.0),
-    ];
-    let sum_lo = w_lo[0] + w_lo[1] + w_lo[2];
-    let sum_hi = w_hi[0] + w_hi[1] + w_hi[2];
-
-    // Guard against tiny floating-point overshoot breaking simplex feasibility.
-    if sum_lo <= 1.0 + 1e-12 && sum_hi >= 1.0 - 1e-12 {
-        let mut order_asc = [0usize, 1, 2];
-        order_asc.sort_by(|&a, &b| f_ivs[a].0.total_cmp(&f_ivs[b].0));
-        let mut rem = (1.0 - sum_lo).max(0.0);
-        let mut lo = 0.0;
-        for &idx in &order_asc {
-            let add = rem.min((w_hi[idx] - w_lo[idx]).max(0.0));
-            lo += (w_lo[idx] + add) * f_ivs[idx].0;
-            rem -= add;
-        }
-
-        let mut order_desc = [0usize, 1, 2];
-        order_desc.sort_by(|&a, &b| f_ivs[b].1.total_cmp(&f_ivs[a].1));
-        let mut rem_hi = (1.0 - sum_lo).max(0.0);
-        let mut hi = 0.0;
-        for &idx in &order_desc {
-            let add = rem_hi.min((w_hi[idx] - w_lo[idx]).max(0.0));
-            hi += (w_lo[idx] + add) * f_ivs[idx].1;
-            rem_hi -= add;
-        }
-        return (lo.min(hi), lo.max(hi));
-    }
-
-    // Conservative product fallback if weight bounds were slightly inconsistent.
-    let mut lo = 0.0;
-    let mut hi = 0.0;
-    for i in 0..3 {
-        let min_term = if f_ivs[i].0 >= 0.0 {
-            w_lo[i] * f_ivs[i].0
-        } else {
-            w_hi[i] * f_ivs[i].0
-        };
-        let max_term = if f_ivs[i].1 >= 0.0 {
-            w_hi[i] * f_ivs[i].1
-        } else {
-            w_lo[i] * f_ivs[i].1
-        };
-        lo += min_term;
-        hi += max_term;
-    }
-    (lo, hi)
-}
-
-/// Directional modulus selector for target-stiffness-to-density inversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum StiffnessTargetAxis {
-    /// Axial `+Z` effective modulus (`E_axial`, aligned with tibial pylon/build axis).
-    Axial,
-    /// Transverse/radial XY effective modulus (`E_radial`).
-    Radial,
-    /// Isotropic-equivalent Voigt average `(E_axial + 2 * E_radial) / 3`.
-    Mean,
-}
-
-/// Homogenized orthotropic unit-cell mechanical properties returned by an [`OrthotropicStiffnessLookup`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct OrthotropicCellEstimate {
-    /// Effective axial (`+Z`) Young's modulus (`MPa`).
-    pub e_axial_mpa: f64,
-    /// Effective radial/transverse (`X/Y`) Young's modulus (`MPa`).
-    pub e_radial_mpa: f64,
-    /// Effective axial-to-radial Poisson's ratio (`nu_zx` / `nu_zy`).
-    pub nu_axial_radial: f64,
-    /// Compressive buckling onset engineering strain in `(0.0, 1.0]`.
-    pub buckling_onset_strain: f64,
-}
-
-impl OrthotropicCellEstimate {
-    /// Validates that all orthotropic mechanical properties are finite and physically admissible.
-    pub fn validate(&self) -> OpResult<()> {
-        if !self.e_axial_mpa.is_finite() || self.e_axial_mpa <= 0.0 {
-            return Err(OpError::invalid_parameter(
-                "e_axial_mpa",
-                format!("axial modulus must be finite and > 0 MPa, got {}", self.e_axial_mpa),
-            ));
-        }
-        if !self.e_radial_mpa.is_finite() || self.e_radial_mpa <= 0.0 {
-            return Err(OpError::invalid_parameter(
-                "e_radial_mpa",
-                format!("radial modulus must be finite and > 0 MPa, got {}", self.e_radial_mpa),
-            ));
-        }
-        if !self.nu_axial_radial.is_finite() || !(-1.0..=0.55).contains(&self.nu_axial_radial) {
-            return Err(OpError::invalid_parameter(
-                "nu_axial_radial",
-                format!(
-                    "axial-radial Poisson ratio must be finite and in [-1.0, 0.55], got {}",
-                    self.nu_axial_radial
-                ),
-            ));
-        }
-        if !self.buckling_onset_strain.is_finite()
-            || self.buckling_onset_strain <= 0.0
-            || self.buckling_onset_strain > 1.0
-        {
-            return Err(OpError::invalid_parameter(
-                "buckling_onset_strain",
-                format!(
-                    "buckling onset strain must be finite and in (0.0, 1.0], got {}",
-                    self.buckling_onset_strain
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Selects the modulus (`MPa`) corresponding to `axis`.
-    #[inline]
-    pub const fn modulus(&self, axis: StiffnessTargetAxis) -> f64 {
-        match axis {
-            StiffnessTargetAxis::Axial => self.e_axial_mpa,
-            StiffnessTargetAxis::Radial => self.e_radial_mpa,
-            StiffnessTargetAxis::Mean => (self.e_axial_mpa + 2.0 * self.e_radial_mpa) / 3.0,
-        }
-    }
-}
-
-/// Abstract orthotropic RVE lookup provider (implemented by `op_rve` on native and adaptable on WASM).
-pub trait OrthotropicStiffnessLookup: Send + Sync {
-    /// Queries homogenized orthotropic properties for `(topology, relative_density)`.
-    fn lookup_orthotropic(
-        &self,
-        topology: TopologyKind,
-        relative_density: f64,
-    ) -> OpResult<OrthotropicCellEstimate>;
-
-    /// Returns the valid `[min_density, max_density]` range supported for `topology`.
-    fn density_bounds(&self, _topology: TopologyKind) -> (f64, f64) {
-        (
-            UnitCellSpec::MIN_RELATIVE_DENSITY,
-            UnitCellSpec::MAX_RELATIVE_DENSITY,
-        )
-    }
-}
-
-impl<T: OrthotropicStiffnessLookup + ?Sized> OrthotropicStiffnessLookup for Arc<T> {
-    #[inline]
-    fn lookup_orthotropic(
-        &self,
-        topology: TopologyKind,
-        relative_density: f64,
-    ) -> OpResult<OrthotropicCellEstimate> {
-        (**self).lookup_orthotropic(topology, relative_density)
-    }
-
-    #[inline]
-    fn density_bounds(&self, topology: TopologyKind) -> (f64, f64) {
-        (**self).density_bounds(topology)
-    }
-}
-
-impl<T: OrthotropicStiffnessLookup + ?Sized> OrthotropicStiffnessLookup for Box<T> {
-    #[inline]
-    fn lookup_orthotropic(
-        &self,
-        topology: TopologyKind,
-        relative_density: f64,
-    ) -> OpResult<OrthotropicCellEstimate> {
-        (**self).lookup_orthotropic(topology, relative_density)
-    }
-
-    #[inline]
-    fn density_bounds(&self, topology: TopologyKind) -> (f64, f64) {
-        (**self).density_bounds(topology)
-    }
-}
-
-/// Piecewise-linear orthotropic stiffness lookup built from sorted `(relative_density, props)`
-/// curves for `[Gyroid, OffsetDiamond, ReEntrantAuxetic]`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TabulatedStiffnessLookup {
-    curves: [Vec<(f64, OrthotropicCellEstimate)>; 3],
-}
-
-impl TabulatedStiffnessLookup {
-    /// Builds and validates a piecewise-linear lookup from 3 topology curves.
-    pub fn new(curves: [Vec<(f64, OrthotropicCellEstimate)>; 3]) -> OpResult<Self> {
-        for (idx, curve) in curves.iter().enumerate() {
-            if curve.len() < 2 {
-                return Err(OpError::invalid_parameter(
-                    "curves",
-                    format!("topology curve {idx} must have at least 2 density points"),
-                ));
-            }
-            let mut prev_rho = f64::NEG_INFINITY;
-            let mut prev_axial = 0.0_f64;
-            let mut prev_radial = 0.0_f64;
-            for (k, &(rho, props)) in curve.iter().enumerate() {
-                if !rho.is_finite()
-                    || !(UnitCellSpec::MIN_RELATIVE_DENSITY..=UnitCellSpec::MAX_RELATIVE_DENSITY)
-                        .contains(&rho)
-                {
-                    return Err(OpError::invalid_parameter(
-                        "relative_density",
-                        format!("curve {idx} knot {k} density {rho} out of [0.15, 0.60]"),
-                    ));
-                }
-                if rho <= prev_rho {
-                    return Err(OpError::invalid_parameter(
-                        "relative_density",
-                        format!("curve {idx} densities must be strictly increasing"),
-                    ));
-                }
-                props.validate()?;
-                if k > 0 && (props.e_axial_mpa < prev_axial || props.e_radial_mpa < prev_radial) {
-                    return Err(OpError::invalid_parameter(
-                        "curves",
-                        format!("curve {idx} stiffness must be monotonically non-decreasing at knot {k}"),
-                    ));
-                }
-                prev_rho = rho;
-                prev_axial = props.e_axial_mpa;
-                prev_radial = props.e_radial_mpa;
-            }
-        }
-        Ok(Self { curves })
-    }
-
-    const fn topology_idx(topology: TopologyKind) -> usize {
-        match topology {
-            TopologyKind::Gyroid => 0,
-            TopologyKind::OffsetDiamond => 1,
-            TopologyKind::ReEntrantAuxetic => 2,
-        }
-    }
-}
-
-impl OrthotropicStiffnessLookup for TabulatedStiffnessLookup {
-    fn lookup_orthotropic(
-        &self,
-        topology: TopologyKind,
-        relative_density: f64,
-    ) -> OpResult<OrthotropicCellEstimate> {
-        let curve = &self.curves[Self::topology_idx(topology)];
-        let min_rho = curve[0].0;
-        let max_rho = curve[curve.len() - 1].0;
-        if !relative_density.is_finite() || relative_density < min_rho || relative_density > max_rho
-        {
-            return Err(OpError::invalid_parameter(
-                "relative_density",
-                format!(
-                    "relative density {relative_density} outside tabulated bounds [{min_rho}, {max_rho}]"
-                ),
-            ));
-        }
-
-        for pair in curve.windows(2) {
-            let (r0, p0) = pair[0];
-            let (r1, p1) = pair[1];
-            if relative_density <= r1 {
-                let t = ((relative_density - r0) / (r1 - r0)).clamp(0.0, 1.0);
-                return Ok(OrthotropicCellEstimate {
-                    e_axial_mpa: p0.e_axial_mpa + t * (p1.e_axial_mpa - p0.e_axial_mpa),
-                    e_radial_mpa: p0.e_radial_mpa + t * (p1.e_radial_mpa - p0.e_radial_mpa),
-                    nu_axial_radial: p0.nu_axial_radial
-                        + t * (p1.nu_axial_radial - p0.nu_axial_radial),
-                    buckling_onset_strain: p0.buckling_onset_strain
-                        + t * (p1.buckling_onset_strain - p0.buckling_onset_strain),
-                });
-            }
-        }
-        Ok(curve[curve.len() - 1].1)
-    }
-
-    fn density_bounds(&self, topology: TopologyKind) -> (f64, f64) {
-        let curve = &self.curves[Self::topology_idx(topology)];
-        (curve[0].0, curve[curve.len() - 1].0)
-    }
-}
-
-/// Inverts a pure-topology target modulus `target_modulus_mpa` (`MPa`) into relative density `rho`
-/// by deterministic bisection over the lookup table's valid density domain.
-pub fn invert_target_stiffness_to_density(
-    lookup: &dyn OrthotropicStiffnessLookup,
-    topology: TopologyKind,
-    target_modulus_mpa: f64,
-    axis: StiffnessTargetAxis,
-) -> OpResult<f64> {
-    let w = ConstantWeights::pure(topology).weights();
-    invert_blended_stiffness_to_density(lookup, w, target_modulus_mpa, axis)
-}
-
-/// Inverts a Voigt-blended target modulus `sum_i w_i * E_i(rho) == target_modulus_mpa` (`MPa`)
-/// into relative density `rho` via deterministic bisection over the shared density domain.
-pub fn invert_blended_stiffness_to_density(
-    lookup: &dyn OrthotropicStiffnessLookup,
-    weights: [f64; 3],
-    target_modulus_mpa: f64,
-    axis: StiffnessTargetAxis,
-) -> OpResult<f64> {
-    if !target_modulus_mpa.is_finite() || target_modulus_mpa <= 0.0 {
-        return Err(OpError::invalid_parameter(
-            "target_modulus_mpa",
-            format!("target modulus must be finite and > 0 MPa, got {target_modulus_mpa}"),
-        ));
-    }
-    let mut sum_w = 0.0;
-    for (i, &wi) in weights.iter().enumerate() {
-        if !wi.is_finite() || wi < -1e-12 {
-            return Err(OpError::invalid_parameter(
-                "weights",
-                format!("topology weight {i} must be finite and >= 0, got {wi}"),
-            ));
-        }
-        sum_w += wi.max(0.0);
-    }
-    if (sum_w - 1.0).abs() > 1e-6 {
-        return Err(OpError::invalid_parameter(
-            "weights",
-            format!("topology weights must sum to 1.0, got {sum_w}"),
-        ));
-    }
-
-    let (mut rho_lo, mut rho_hi) = shared_density_bounds(lookup)?;
-    let e_lo = eval_blended_modulus(lookup, weights, rho_lo, axis)?;
-    let e_hi = eval_blended_modulus(lookup, weights, rho_hi, axis)?;
-
-    if target_modulus_mpa < e_lo - 1e-9 || target_modulus_mpa > e_hi + 1e-9 {
-        return Err(OpError::invalid_parameter(
-            "target_modulus_mpa",
-            format!(
-                "target modulus {target_modulus_mpa:.4} MPa outside achievable range [{e_lo:.4}, {e_hi:.4}] MPa for weights {weights:?}"
-            ),
-        ));
-    }
-    if target_modulus_mpa <= e_lo {
-        return Ok(rho_lo);
-    }
-    if target_modulus_mpa >= e_hi {
-        return Ok(rho_hi);
-    }
-
-    for _ in 0..48 {
-        let mid = 0.5 * (rho_lo + rho_hi);
-        let e_mid = eval_blended_modulus(lookup, weights, mid, axis)?;
-        if e_mid < target_modulus_mpa {
-            rho_lo = mid;
-        } else {
-            rho_hi = mid;
-        }
-    }
-    Ok(0.5 * (rho_lo + rho_hi))
-}
-
-fn shared_density_bounds(lookup: &dyn OrthotropicStiffnessLookup) -> OpResult<(f64, f64)> {
-    let mut rho_lo = UnitCellSpec::MIN_RELATIVE_DENSITY;
-    let mut rho_hi = UnitCellSpec::MAX_RELATIVE_DENSITY;
-    for topo in TopologyKind::all() {
-        let (lo, hi) = lookup.density_bounds(topo);
-        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-            return Err(OpError::invalid_parameter(
-                "density_bounds",
-                format!("invalid density bounds ({lo}, {hi}) for {topo:?}"),
-            ));
-        }
-        rho_lo = rho_lo.max(lo);
-        rho_hi = rho_hi.min(hi);
-    }
-    if rho_lo >= rho_hi {
-        return Err(OpError::invalid_parameter(
-            "density_bounds",
-            "topologies do not share a valid density interval",
-        ));
-    }
-    Ok((rho_lo, rho_hi))
-}
-
-fn eval_blended_modulus(
-    lookup: &dyn OrthotropicStiffnessLookup,
-    weights: [f64; 3],
-    rho: f64,
-    axis: StiffnessTargetAxis,
-) -> OpResult<f64> {
-    let topos = TopologyKind::all();
-    let mut sum = 0.0;
-    for (i, &wi) in weights.iter().enumerate() {
-        if wi > 0.0 {
-            let props = lookup.lookup_orthotropic(topos[i], rho)?;
-            sum += wi * props.modulus(axis);
-        }
-    }
-    Ok(sum)
-}
-
-/// Spatial relative-density [`IntervalField`] obtained by inverting a target modulus field
-/// `E_target(x)` (`MPa`) against an [`OrthotropicStiffnessLookup`] (such as `op-rve`'s
-/// pre-baked TPU table) and a [`TopologyWeightField`].
-#[derive(Debug, Clone)]
-pub struct TargetStiffnessDensityField<W, E, L> {
-    weights: W,
-    target_modulus_mpa: E,
-    lookup: L,
-    axis: StiffnessTargetAxis,
-    rho_min: f64,
-    rho_max: f64,
-}
-
-impl<W: TopologyWeightField, E: IntervalField, L: OrthotropicStiffnessLookup>
-    TargetStiffnessDensityField<W, E, L>
-{
-    /// Creates a stiffness-driven density field with validated lookup bounds.
-    pub fn new(
-        weights: W,
-        target_modulus_mpa: E,
-        lookup: L,
-        axis: StiffnessTargetAxis,
-    ) -> OpResult<Self> {
-        let (rho_min, rho_max) = shared_density_bounds(&lookup)?;
-        // Validate lookup endpoints upfront across all 3 topologies.
-        for topo in TopologyKind::all() {
-            lookup.lookup_orthotropic(topo, rho_min)?.validate()?;
-            lookup.lookup_orthotropic(topo, rho_max)?.validate()?;
-        }
-        Ok(Self {
-            weights,
-            target_modulus_mpa,
-            lookup,
-            axis,
-            rho_min,
-            rho_max,
-        })
-    }
-
-    pub const fn axis(&self) -> StiffnessTargetAxis {
-        self.axis
-    }
-
-    pub const fn density_range(&self) -> (f64, f64) {
-        (self.rho_min, self.rho_max)
-    }
-
-    /// Evaluates the inverted relative density at point `p` (`mm`), returning a typed `OpError`
-    /// if the target stiffness falls outside the lookup table's achievable modulus envelope.
-    pub fn try_eval(&self, p: Point3<f64>) -> OpResult<f64> {
-        if !p.coords.iter().all(|v| v.is_finite()) {
-            return Err(OpError::SdfError(format!(
-                "non-finite query point in TargetStiffnessDensityField: {p:?}"
-            )));
-        }
-        let w = self.weights.eval_weights(p);
-        let target_e = self.target_modulus_mpa.eval(p);
-        invert_blended_stiffness_to_density(&self.lookup, w, target_e, self.axis)
-    }
-
-    /// Evaluates conservative `[rho_lo, rho_hi]` bounds over AABB `[min, max]` with explicit validation.
-    pub fn try_eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> OpResult<(f64, f64)> {
-        validate_aabb(min, max)?;
-        let (lo, hi) = self.eval_interval(min, max);
-        if !lo.is_finite() || !hi.is_finite() || lo > hi {
-            return Err(OpError::SdfError(format!(
-                "TargetStiffnessDensityField interval produced invalid bounds ({lo}, {hi})"
-            )));
-        }
-        Ok((lo, hi))
-    }
-
-    fn modulus_bounds_at_rho(&self, w_ivs: [(f64, f64); 3], rho: f64) -> Option<(f64, f64)> {
-        let topos = TopologyKind::all();
-        let mut e_ivs = [(0.0, 0.0); 3];
-        for i in 0..3 {
-            if w_ivs[i].1 > 0.0 {
-                let m = self.lookup.lookup_orthotropic(topos[i], rho).ok()?.modulus(self.axis);
-                e_ivs[i] = (m, m);
-            }
-        }
-        Some(simplex_weighted_interval(w_ivs, e_ivs))
-    }
-}
-
-impl<W: TopologyWeightField, E: IntervalField, L: OrthotropicStiffnessLookup> ScalarField
-    for TargetStiffnessDensityField<W, E, L>
-{
-    fn eval(&self, p: Point3<f64>) -> f64 {
-        self.try_eval(p).unwrap_or(f64::NAN)
-    }
-}
-
-impl<W: TopologyWeightField, E: IntervalField, L: OrthotropicStiffnessLookup> IntervalField
-    for TargetStiffnessDensityField<W, E, L>
-{
-    fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
-        if !min.coords.iter().all(|v| v.is_finite())
-            || !max.coords.iter().all(|v| v.is_finite())
-            || min.x > max.x
-            || min.y > max.y
-            || min.z > max.z
-        {
-            return (f64::NAN, f64::NAN);
-        }
-        let (e_lo, e_hi) = self.target_modulus_mpa.eval_interval(min, max);
-        if !e_lo.is_finite() || !e_hi.is_finite() || e_lo > e_hi || e_hi <= 0.0 {
-            return (f64::NAN, f64::NAN);
-        }
-        let w_ivs = self.weights.eval_weights_interval(min, max);
-        if !w_ivs
-            .iter()
-            .all(|(lo, hi)| lo.is_finite() && hi.is_finite() && *lo <= *hi)
-        {
-            return (f64::NAN, f64::NAN);
-        }
-
-        let Some((f_min_at_lo, f_max_at_lo)) = self.modulus_bounds_at_rho(w_ivs, self.rho_min) else {
-            return (f64::NAN, f64::NAN);
-        };
-        let Some((f_min_at_hi, f_max_at_hi)) = self.modulus_bounds_at_rho(w_ivs, self.rho_max) else {
-            return (f64::NAN, f64::NAN);
-        };
-        if e_hi < f_min_at_lo - 1e-9 || e_lo > f_max_at_hi + 1e-9 {
-            return (f64::NAN, f64::NAN);
-        }
-
-        // Solve f_max(rho_lo) = e_lo for the minimum possible density in the box.
-        let rho_lo = if e_lo <= f_max_at_lo {
-            self.rho_min
-        } else if e_lo >= f_max_at_hi {
-            self.rho_max
-        } else {
-            let mut a = self.rho_min;
-            let mut b = self.rho_max;
-            for _ in 0..40 {
-                let mid = 0.5 * (a + b);
-                let Some((_, f_max_mid)) = self.modulus_bounds_at_rho(w_ivs, mid) else {
-                    return (f64::NAN, f64::NAN);
-                };
-                if f_max_mid < e_lo {
-                    a = mid;
-                } else {
-                    b = mid;
-                }
-            }
-            a
-        };
-
-        // Solve f_min(rho_hi) = e_hi for the maximum possible density in the box.
-        let rho_hi = if e_hi >= f_min_at_hi {
-            self.rho_max
-        } else if e_hi <= f_min_at_lo {
-            self.rho_min
-        } else {
-            let mut a = self.rho_min;
-            let mut b = self.rho_max;
-            for _ in 0..40 {
-                let mid = 0.5 * (a + b);
-                let Some((f_min_mid, _)) = self.modulus_bounds_at_rho(w_ivs, mid) else {
-                    return (f64::NAN, f64::NAN);
-                };
-                if f_min_mid <= e_hi {
-                    a = mid;
-                } else {
-                    b = mid;
-                }
-            }
-            b
-        };
-
-        let eps = 1e-11;
-        (
-            (rho_lo - eps).clamp(self.rho_min, self.rho_max),
-            (rho_hi + eps).clamp(self.rho_min, self.rho_max),
-        )
-    }
-}
-
 fn gyroid_base_tree(cell_size_mm: f64) -> (Tree, f64) {
     let k = 2.0 * PI / cell_size_mm;
     let grad_norm = 1.35 * k;
@@ -1326,13 +497,13 @@ fn capsule_sdf_pt(p: [f64; 3], a: [f64; 3], b: [f64; 3], radius: f64) -> f64 {
     let paz = p[2] - a[2];
     let bax = b[0] - a[0];
     let bay = b[1] - a[1];
-    let baz = b[2] - a[2];
-    let ba2 = bax * bax + bay * bay + baz * baz;
-    let dot = pax * bax + pay * bay + paz * baz;
+    let ba_z = b[2] - a[2];
+    let ba2 = bax * bax + bay * bay + ba_z * ba_z;
+    let dot = pax * bax + pay * bay + paz * ba_z;
     let h = (dot / ba2).clamp(0.0, 1.0);
     let dx = pax - h * bax;
     let dy = pay - h * bay;
-    let dz = paz - h * baz;
+    let dz = paz - h * ba_z;
     (dx * dx + dy * dy + dz * dz).sqrt() - radius
 }
 
@@ -1503,90 +674,8 @@ mod tests {
     use super::*;
     use crate::bridge::{LatticeBridge, ShellRegion, UniformShellRegion};
     use crate::heuristic_field::{ClinicalHeuristicField, ClinicalLandmarks};
+    use crate::stiffness::eval_blended_modulus;
     use crate::unit_cells::{build_unit_cell_tree, eval_tree_points};
-
-    #[test]
-    fn blend_weight_normalization_and_interval_soundness() {
-        let f_g = LandmarkRbfField::new(
-            0.2,
-            RbfKernel::CompactWendlandC2,
-            vec![LandmarkRbfTerm::new(Point3::new(0.0, 40.0, -50.0), 30.0, 1.4).unwrap()],
-        )
-        .unwrap();
-        let f_d = LandmarkRbfField::new(
-            0.25,
-            RbfKernel::CompactWendlandC2,
-            vec![LandmarkRbfTerm::new(Point3::new(0.0, 45.0, 0.0), 28.0, 1.8).unwrap()],
-        )
-        .unwrap();
-        let f_a = LandmarkRbfField::new(
-            0.15,
-            RbfKernel::CompactWendlandC2,
-            vec![LandmarkRbfTerm::new(Point3::new(0.0, -45.0, -60.0), 38.0, 1.6).unwrap()],
-        )
-        .unwrap();
-
-        let norm = NormalizedWeightField::new(f_g.clone(), f_d.clone(), f_a.clone(), 0.02).unwrap();
-        let soft = SoftmaxWeightField::new(f_g, f_d, f_a, 0.5).unwrap();
-
-        let mut rng = DeterministicRng::new(0xB1E4_D001);
-        for _ in 0..60 {
-            let x0 = rng.range_f64(-60.0, 60.0);
-            let y0 = rng.range_f64(-60.0, 60.0);
-            let z0 = rng.range_f64(-150.0, 30.0);
-            let bmin = Point3::new(x0, y0, z0);
-            let bmax = Point3::new(
-                x0 + rng.range_f64(1.0, 18.0),
-                y0 + rng.range_f64(1.0, 18.0),
-                z0 + rng.range_f64(1.0, 18.0),
-            );
-
-            for wf in [&norm as &dyn TopologyWeightField, &soft as &dyn TopologyWeightField] {
-                let w_ivs = wf.eval_weights_interval(bmin, bmax);
-                for (lo, hi) in w_ivs {
-                    assert!(lo.is_finite() && hi.is_finite());
-                    assert!(lo >= -1e-12 && hi <= 1.0 + 1e-12 && lo <= hi);
-                }
-                for _ in 0..16 {
-                    let p = Point3::new(
-                        rng.range_f64(bmin.x, bmax.x),
-                        rng.range_f64(bmin.y, bmax.y),
-                        rng.range_f64(bmin.z, bmax.z),
-                    );
-                    let w = wf.eval_weights(p);
-                    let sum = w[0] + w[1] + w[2];
-                    assert!((sum - 1.0).abs() < 1e-12, "weights did not sum to 1: {w:?}");
-                    for i in 0..3 {
-                        assert!(w[i] >= 0.0 && w[i] <= 1.0);
-                        assert!(
-                            w[i] >= w_ivs[i].0 - 1e-12 && w[i] <= w_ivs[i].1 + 1e-12,
-                            "weight {i} value {} outside interval {:?}",
-                            w[i],
-                            w_ivs[i]
-                        );
-                    }
-                }
-            }
-        }
-
-        // Invalid parameters must return typed OpError.
-        assert!(ConstantWeights::new([-0.1, 0.5, 0.6]).is_err());
-        assert!(ConstantWeights::new([0.0, 0.0, 0.0]).is_err());
-        assert!(NormalizedWeightField::new(
-            ConstantField::new(0.0).unwrap(),
-            ConstantField::new(0.0).unwrap(),
-            ConstantField::new(0.0).unwrap(),
-            -0.01
-        )
-        .is_err());
-        assert!(SoftmaxWeightField::new(
-            ConstantField::new(0.0).unwrap(),
-            ConstantField::new(0.0).unwrap(),
-            ConstantField::new(0.0).unwrap(),
-            0.0
-        )
-        .is_err());
-    }
 
     #[test]
     fn blend_auxetic_parity_and_pure_topology_match() {

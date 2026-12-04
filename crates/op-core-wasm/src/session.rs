@@ -2,16 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use op_core::{math3d, mesh, OpError, OpResult, TriMesh, Vec3};
+use op_core::{math3d, mesh, OpError, OpResult, TriMesh};
+use op_mfg::{carver_cam, export_3mf, linter, LintReport};
 use op_rectify::recipe::{self, OpRecipe};
 use op_rectify::rectify;
-use op_rectify::scan_qa::{self, ScanQaReport};
+use op_rectify::scan_qa::{self, remap_landmarks, ScanQaReport};
 use op_rectify::shell;
 use op_rectify::synthetic;
-use serde::Serialize;
-use serde_json::{Map, Value};
-
-use op_mfg::{carver_cam, export_3mf, linter};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -35,6 +33,44 @@ pub struct MeshPayload {
     pub bounds: MeshBoundsPayload,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deltas: Option<Vec<f64>>,
+}
+
+/// Session initialization payload returned by `OpCoreWasm::load_sample`, `OpCoreWasm::upload_stl`,
+/// `GET /api/sample`, and `POST /api/upload`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SessionInitResponse {
+    pub session_id: String,
+    pub mesh: MeshPayload,
+    pub qa: ScanQaReport,
+    pub recipe: OpRecipe,
+}
+
+/// Response payload for `POST /api/rectify` and `OpCoreWasm::rectify`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RectifyResponse {
+    pub rectified: MeshPayload,
+}
+
+/// Response payload for `POST /api/diff` and `OpCoreWasm::diff_recipe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DiffResponse {
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub diff: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Response payload for `POST /api/build` and `OpCoreWasm::build`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BuildResponse {
+    pub rectified: MeshPayload,
+    pub shell: MeshPayload,
+    pub lint: LintReport,
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub hardware_metrics: serde_json::Map<String, serde_json::Value>,
+    pub downloads: BTreeMap<String, String>,
 }
 
 fn round3(v: f64) -> f64 {
@@ -152,12 +188,12 @@ impl WorkstationKernel {
         };
 
         rec.scan_sha256 = recipe::mesh_sha256_hex(&aligned);
-        let payload = serde_json::json!({
-            "session_id": "wasm-local",
-            "mesh": mesh_payload(&aligned, None),
-            "qa": qa_rep,
-            "recipe": rec,
-        });
+        let payload = SessionInitResponse {
+            session_id: "wasm-local".to_string(),
+            mesh: mesh_payload(&aligned, None),
+            qa: qa_rep.clone(),
+            recipe: rec.clone(),
+        };
 
         self.artifacts.clear();
         self.canonical_mesh = Some(aligned);
@@ -175,12 +211,12 @@ impl WorkstationKernel {
         let mut rec = recipe::default_recipe_for_device("tt", &BTreeMap::new());
         rec.scan_sha256 = recipe::mesh_sha256_hex(&aligned);
 
-        let payload = serde_json::json!({
-            "session_id": "wasm-local",
-            "mesh": mesh_payload(&aligned, None),
-            "qa": qa_rep,
-            "recipe": rec,
-        });
+        let payload = SessionInitResponse {
+            session_id: "wasm-local".to_string(),
+            mesh: mesh_payload(&aligned, None),
+            qa: qa_rep.clone(),
+            recipe: rec.clone(),
+        };
 
         self.artifacts.clear();
         self.canonical_mesh = Some(aligned);
@@ -215,9 +251,9 @@ impl WorkstationKernel {
         };
 
         self.current_recipe = Some(rec);
-        let payload = serde_json::json!({
-            "rectified": mesh_payload(&res.rectified_mesh, Some(&deltas)),
-        });
+        let payload = RectifyResponse {
+            rectified: mesh_payload(&res.rectified_mesh, Some(&deltas)),
+        };
         serde_json::to_string(&payload).map_err(OpError::from)
     }
 
@@ -229,7 +265,8 @@ impl WorkstationKernel {
             .ok_or_else(|| OpError::InvalidRecipe("No baseline recipe loaded".to_string()))?;
         let cur = OpRecipe::from_json(recipe_json)?;
         let diff = recipe::diff_recipes(baseline, &cur);
-        serde_json::to_string(&serde_json::json!({ "diff": diff })).map_err(OpError::from)
+        let payload = DiffResponse { diff };
+        serde_json::to_string(&payload).map_err(OpError::from)
     }
 
     /// Compiles watertight shell, `.3mf`, carver positive/G-code, safety lint, and PDF dossier.
@@ -284,7 +321,7 @@ impl WorkstationKernel {
         };
 
         self.artifacts.clear();
-        let mut downloads = Map::new();
+        let mut downloads = BTreeMap::new();
 
         self.artifacts.insert(
             "rectified_positive.stl".to_string(),
@@ -305,19 +342,19 @@ impl WorkstationKernel {
 
         downloads.insert(
             "Shell STL (device_shell.stl)".to_string(),
-            Value::String("device_shell.stl".to_string()),
+            "device_shell.stl".to_string(),
         );
         downloads.insert(
             format!("Slicer 3MF ({threemf_name})"),
-            Value::String(threemf_name),
+            threemf_name,
         );
         downloads.insert(
             "Rectified Positive STL".to_string(),
-            Value::String("rectified_positive.stl".to_string()),
+            "rectified_positive.stl".to_string(),
         );
         downloads.insert(
             "Recipe (.oprecipe.json)".to_string(),
-            Value::String("recipe.oprecipe.json".to_string()),
+            "recipe.oprecipe.json".to_string(),
         );
 
         if rec.device_type != "afo" {
@@ -340,11 +377,11 @@ impl WorkstationKernel {
                 .insert("carver_4axis.gcode".to_string(), cam.gcode.into_bytes());
             downloads.insert(
                 "Carver Positive STL".to_string(),
-                Value::String("carver_positive.stl".to_string()),
+                "carver_positive.stl".to_string(),
             );
             downloads.insert(
                 "Carver 4-Axis G-Code (.gcode)".to_string(),
-                Value::String("carver_4axis.gcode".to_string()),
+                "carver_4axis.gcode".to_string(),
             );
         }
 
@@ -366,47 +403,31 @@ impl WorkstationKernel {
 
         downloads.insert(
             "Dossier PDF (device_dossier.pdf)".to_string(),
-            Value::String("device_dossier.pdf".to_string()),
+            "device_dossier.pdf".to_string(),
         );
         downloads.insert(
             "Dossier Markdown".to_string(),
-            Value::String("device_dossier.md".to_string()),
+            "device_dossier.md".to_string(),
         );
         downloads.insert(
             "Dossier JSON".to_string(),
-            Value::String("device_dossier.json".to_string()),
+            "device_dossier.json".to_string(),
         );
 
         self.current_recipe = Some(rec);
 
-        let payload = serde_json::json!({
-            "rectified": mesh_payload(&res.rectified_mesh, None),
-            "shell": mesh_payload(&sh.shell_mesh, None),
-            "lint": lt,
-            "hardware_metrics": sh.hardware_metrics,
-            "downloads": Value::Object(downloads),
-        });
+        let payload = BuildResponse {
+            rectified: mesh_payload(&res.rectified_mesh, None),
+            shell: mesh_payload(&sh.shell_mesh, None),
+            lint: lt,
+            hardware_metrics: sh.hardware_metrics,
+            downloads,
+        };
         serde_json::to_string(&payload).map_err(OpError::from)
     }
 
     /// Returns generated artifact bytes (STL, 3MF, G-code, JSON, MD, PDF) by filename.
     pub fn artifact_bytes(&self, filename: &str) -> Option<&[u8]> {
         self.artifacts.get(filename).map(Vec::as_slice)
-    }
-}
-
-fn remap_landmarks(
-    indices: &BTreeMap<String, usize>,
-    original: &TriMesh,
-    aligned: &TriMesh,
-    fallback: &BTreeMap<String, Vec3>,
-) -> BTreeMap<String, Vec3> {
-    if aligned.vertices.len() == original.vertices.len() {
-        indices
-            .iter()
-            .map(|(k, &idx)| (k.clone(), aligned.vertices[idx]))
-            .collect()
-    } else {
-        fallback.clone()
     }
 }

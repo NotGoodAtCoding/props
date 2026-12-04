@@ -1,4 +1,4 @@
-[Home (README)](../README.md) | [Getting Started (Python)](./getting_started.md) | **Getting Started (Rust)** | [Lattice & Meshing](./lattice_and_meshing_guide.md) | [Biomechanical FEA & RVE](./biomechanical_fea_and_rve_guide.md) | [Manufacturing & DFM](./manufacturing_and_dfm_guide.md) | [Workstation & WASM](./workstation_and_wasm_guide.md)
+[Home (README)](../README.md) | [Getting Started](./getting_started.md) | **Getting Started (Rust)** | [CLI & Tools Reference](./cli_and_tools_reference.md) | [Lattice & Meshing](./lattice_and_meshing_guide.md) | [Biomechanical FEA & RVE](./biomechanical_fea_and_rve_guide.md) | [Manufacturing & DFM](./manufacturing_and_dfm_guide.md) | [Workstation & WASM](./workstation_and_wasm_guide.md)
 
 ---
 
@@ -36,6 +36,7 @@ sudo apt-get install -y binaryen   # provides wasm-opt
 | `op-rve` | Periodic voxel RVE homogenization + embedded `< 1 µs` orthotropic TPU lookup table | [Biomechanical FEA & RVE Guide](./biomechanical_fea_and_rve_guide.md) |
 | `op-macro-fea` | Radial-extruded liner FEA, Winkler soft-tissue limb, rigid socket contact, field-driven optimizer | [Biomechanical FEA & RVE Guide](./biomechanical_fea_and_rve_guide.md) |
 | `op-mfg` | FFF DFM gatekeeper, open-drainage & ISO 10328 checks, dual `.3mf`, PDF dossiers, 4-axis carver CAM | [Manufacturing & DFM Guide](./manufacturing_and_dfm_guide.md) |
+| `op-cli` | Headless CLI (`demo`, `qa`, `build`, `lint`, `diff`, `cam`, `compare`, `gait`) | [Crate README](../crates/op-cli/README.md) |
 | `op-ui` | Dual-target `eframe`/`egui` + `wgpu` 4-step clinician CAD/CAM wizard (native & WebGL2 WASM) | [Workstation & WASM Guide](./workstation_and_wasm_guide.md) |
 | `op-core-wasm` | Preserved `< 1.2 MB` Stage 1 `wasm-bindgen` kernel (`OpCoreWasm`) | [Workstation & WASM Guide](./workstation_and_wasm_guide.md) |
 
@@ -46,10 +47,13 @@ sudo apt-get install -y binaryen   # provides wasm-opt
 | Demo / Example | Command | What It Demonstrates |
 | :--- | :--- | :--- |
 | **3D Clinician Workstation (`op-ui`)** | `cargo run -p op-ui --release` | Interactive 4-step native CAD/CAM GUI (Scan QA, Rectify, Lattice + FEA, Dual `.3mf` Export). |
+| **Headless CAD/CAM CLI (`op-cli`)** | `cargo run -p op-cli --release -- demo --out-dir ./demo_tt --device tt` | Headless synthetic TT/TF/AFO build, QA, `.3mf`, carver mold, ICP comparison, and gait sizing. |
 | **Stage 1 Kernel (`op-rectify`)** | `cargo run -p op-rectify --release --example rectify_and_shell -- --out-dir ./demo_rust_stage1` | Synthetic TT scan QA, `M_0` recipe `v1 -> v2` diffing, watertight socket shell, CNC carver mold. |
+| **OpenLimb Normalizer (`op-rectify`)** | `cargo run -p op-rectify --release --example normalize_openlimb -- --help` | Scales and repairs OpenLimbTT/TF `.stl` scans to clinical millimeters with open proximal cuffs. |
 | **TPU RVE Lookup (`op-rve`)** | `cargo run -p op-rve --no-default-features --example tpu_rve_lookup` | WASM-clean `< 1 µs` orthotropic modulus & buckling lookup + inverse density query. |
 | **Blended Lattice Liner (`op-lattice`)** | `cargo run -p op-lattice --release --example lattice_liner_demo -- --out-dir ./demo_rust_lattice` | Landmark-driven Gyroid/Diamond/Auxetic blending, open-drainage verification, watertight meshing. |
 | **Full E2E Pipeline (`op-core`)** | `cargo run -p op-core --release --example end_to_end_pipeline -- --out-dir ./demo_rust_e2e` | Complete STL -> Macro-FEA optimizer -> `0.5 mm` liner + rigid socket -> DFM + Dual `.3mf` + PDF dossier. |
+| **Validation Suite (`op-core`)** | `cargo run -p op-core --release --example run_experiments` | Reproducible `EXP-1` through `EXP-5` quantitative accuracy, drift, watertightness, and CAM checks. |
 
 *(Always pass `--release` when running `op-lattice`, `op-macro-fea`, `op-ui`, or `end_to_end_pipeline` so octree meshing and sparse `faer` FEA solves execute at full speed.)*
 

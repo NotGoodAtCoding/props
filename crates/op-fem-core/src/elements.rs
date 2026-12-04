@@ -201,7 +201,8 @@ pub fn hex8_b_matrix(grads: &[Vector3<f64>; 8]) -> SMatrix<f64, 6, 24> {
     b
 }
 
-fn hex8_spatial_gradients_at(
+/// Computes physical reference shape-function gradients (`dN_a/dX`) and Jacobian determinant for a `Hex8` element.
+pub fn hex8_spatial_gradients_at(
     coords: &[Point3<f64>; 8],
     xi: f64,
     eta: f64,
