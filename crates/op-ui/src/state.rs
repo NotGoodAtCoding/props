@@ -1,13 +1,14 @@
 //! Clinician wizard state machine, clinical parameters, and Stage 1/2/3 workflow integration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use nalgebra::Point3;
+use nalgebra::{Point3, Rotation3, Vector3};
 use op_core::{
-    ClinicalAnnotation, ClinicalId, DensityOverrideTerm, FitHistoryEntry, LinerSocketInterface,
-    OpError, OpResult, RbfKernel, ResolutionStatus, SymptomType, TriMesh, Vec3,
+    ClinicalAnnotation, ClinicalId, DensityOverrideTerm, DeterministicRng, FitHistoryEntry,
+    LinerSocketInterface, OpError, OpResult, RbfKernel, ResolutionStatus, SymptomType, TriMesh,
+    Vec3,
 };
 use op_lattice::{
     BlendLatticeSpec, ClinicalLandmarks, HeuristicFieldConfig, HygieneSkinMode, UnitCellSpec,
@@ -20,10 +21,11 @@ use op_mfg::{
 };
 use op_rectify::{
     apply_annotation_suggestion, apply_recipe, build_coupled_liner_socket_sdfs,
-    collect_density_overrides, default_recipe_for_device, generate_foot_ankle_mesh,
-    generate_transfemoral_limb, generate_transtibial_limb, mesh_sha256_hex, recipe::sha256_hex,
-    remap_landmarks, remove_annotation_suggestion, run_scan_qa, scan_qa::measure_circumferences,
-    shell, CoupledSdfs, OpRecipe, RectificationResult, ScanQaReport, SuggestedAdjustment,
+    collect_density_overrides, compare_scans_longitudinal, default_recipe_for_device,
+    generate_foot_ankle_mesh, generate_transfemoral_limb, generate_transtibial_limb,
+    mesh_sha256_hex, recipe::sha256_hex, remap_landmarks, remove_annotation_suggestion,
+    run_scan_qa, scan_qa::measure_circumferences, shell, AtrophyDiffConfig, CoupledSdfs,
+    LongitudinalDiffResult, OpRecipe, RectificationResult, ScanQaReport, SuggestedAdjustment,
 };
 use serde::{Deserialize, Serialize};
 
@@ -430,6 +432,28 @@ pub struct LatticeJobInput {
     pub fea_plan: Option<Arc<op_macro_fea::OptimizedLinerPlan>>,
 }
 
+/// Candidate compensating snap-in volume-shim region queued by longitudinal atrophy diffing
+/// (`Delta d < -1.5 mm`) or slippage pins for Step 3/4 shim-kit generation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PendingShimRegion {
+    pub label: String,
+    /// Baseline mesh vertex indices belonging to this connected compensating patch.
+    pub vertex_indices: Vec<usize>,
+    /// Geometric centroid of the patch vertices (`mm`).
+    pub center_mm: Vec3,
+    /// Bounding radius from `center_mm` across patch vertices (`mm`).
+    pub radius_mm: f64,
+    /// Signed deviation threshold (`mm`, e.g. `-1.5`) used to extract this patch.
+    pub threshold_mm: f64,
+    /// Most negative signed surface deviation inside the patch (`mm`).
+    pub min_dev_mm: f64,
+    /// Mean signed surface deviation across the patch (`mm`).
+    pub mean_dev_mm: f64,
+    /// Axial Z span `[z_min, z_max]` (`mm`).
+    pub z_bounds_mm: [f64; 2],
+}
+
 /// Full stateful session for the 4-step dual-target O&P clinician wizard.
 #[derive(Debug, Clone)]
 pub struct ClinicianState {
@@ -460,6 +484,12 @@ pub struct ClinicianState {
     pub selected_annotation_id: Option<ClinicalId>,
     pub next_annotation_seq: u64,
     pub annotations_revision: u64,
+    pub followup_mesh: Option<TriMesh>,
+    pub followup_name: Option<String>,
+    pub followup_landmarks: BTreeMap<String, Vec3>,
+    pub longitudinal_diff: Option<LongitudinalDiffResult>,
+    pub atrophy_diff_revision: u64,
+    pub pending_shim_regions: Vec<PendingShimRegion>,
     pub status_message: String,
     pub last_error: Option<String>,
 }
@@ -501,6 +531,12 @@ impl ClinicianState {
             selected_annotation_id: None,
             next_annotation_seq: 1,
             annotations_revision: 1,
+            followup_mesh: None,
+            followup_name: None,
+            followup_landmarks: BTreeMap::new(),
+            longitudinal_diff: None,
+            atrophy_diff_revision: 1,
+            pending_shim_regions: Vec::new(),
             status_message: "Load a clinical sample or upload an STL scan to begin.".to_string(),
             last_error: None,
         }
@@ -649,6 +685,7 @@ impl ClinicianState {
         self.selected_annotation_id = None;
         self.next_annotation_seq = 1;
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
+        self.clear_longitudinal_diff();
         self.clear_downstream_from_rectify();
         if cfg!(target_arch = "wasm32") && device == DeviceKind::Transtibial {
             self.load_precomputed_fea_demo();
@@ -693,6 +730,7 @@ impl ClinicianState {
         self.selected_annotation_id = None;
         self.next_annotation_seq = 1;
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
+        self.clear_longitudinal_diff();
         self.clear_downstream_from_rectify();
         self.step = WizardStep::ImportAndAlign;
         self.last_error = None;
@@ -1414,6 +1452,272 @@ impl ClinicianState {
         Ok(entry)
     }
 
+    /// Default signed surface deviation threshold (`mm`) triggering compensating shim regions.
+    pub const ATROPHY_SHIM_THRESHOLD_MM: f64 = -1.5;
+
+    /// Clears cached follow-up scan, longitudinal atrophy diff results, and pending shim regions.
+    pub fn clear_longitudinal_diff(&mut self) {
+        self.followup_mesh = None;
+        self.followup_name = None;
+        self.followup_landmarks.clear();
+        self.longitudinal_diff = None;
+        self.pending_shim_regions.clear();
+        self.atrophy_diff_revision = self.atrophy_diff_revision.wrapping_add(1);
+    }
+
+    /// Parses follow-up STL bytes and runs longitudinal atrophy comparison against `canonical_mesh`.
+    pub fn load_followup_stl_bytes(&mut self, filename: &str, stl_bytes: &[u8]) -> OpResult<()> {
+        if self.canonical_mesh.is_none() {
+            return Err(OpError::InvalidGeometry(
+                "Load a baseline scan before importing a follow-up STL".to_string(),
+            ));
+        }
+        let followup = op_core::read_stl_bytes(stl_bytes, 1e-5)?;
+        followup.validate()?;
+        let clean = filename
+            .trim()
+            .trim_end_matches(".stl")
+            .trim_end_matches(".STL");
+        self.followup_mesh = Some(followup);
+        self.followup_name = Some(if clean.is_empty() {
+            "followup_scan".to_string()
+        } else {
+            clean.to_string()
+        });
+        self.followup_landmarks.clear();
+        let _ = self.run_longitudinal_diff()?;
+        Ok(())
+    }
+
+    /// Generates a deterministic synthetic radial-atrophy follow-up scan (e.g. `0.05` = `-5%`)
+    /// with an explicit `u64` seed and compares it longitudinally against `canonical_mesh`.
+    pub fn generate_synthetic_atrophy_followup(
+        &mut self,
+        radial_shrink_fraction: f64,
+        seed: u64,
+    ) -> OpResult<()> {
+        if !radial_shrink_fraction.is_finite() || !(0.005..=0.25).contains(&radial_shrink_fraction)
+        {
+            return Err(OpError::invalid_parameter(
+                "radial_shrink_fraction",
+                "must be finite and within [0.005, 0.25]",
+            ));
+        }
+        let baseline = self.canonical_mesh.as_ref().ok_or_else(|| {
+            OpError::InvalidGeometry(
+                "Load a baseline scan before generating a follow-up atrophy demo".to_string(),
+            )
+        })?;
+        baseline.validate()?;
+
+        let (bmin, bmax) = baseline.bounds();
+        let cx = 0.5 * (bmin.x + bmax.x);
+        let cy = 0.5 * (bmin.y + bmax.y);
+        let cz = 0.5 * (bmin.z + bmax.z);
+        let scale_xy = 1.0 - radial_shrink_fraction;
+
+        let mut rng = DeterministicRng::new(seed ^ 0x51a7_40f1_u64);
+        let yaw = rng.range_f64(-0.32, 0.32);
+        let pitch = rng.range_f64(-0.08, 0.08);
+        let roll = rng.range_f64(-0.08, 0.08);
+        let rot = Rotation3::from_euler_angles(roll, pitch, yaw);
+        let trans = Vector3::new(
+            rng.range_f64(-8.0, 8.0),
+            rng.range_f64(-8.0, 8.0),
+            rng.range_f64(-6.0, 6.0),
+        );
+
+        let transform_pt = |p: Vec3| -> Vec3 {
+            let shrunk = Point3::new(
+                cx + (p.x - cx) * scale_xy,
+                cy + (p.y - cy) * scale_xy,
+                p.z,
+            );
+            let centered = shrunk - Vector3::new(cx, cy, cz);
+            let posed = rot.transform_point(&centered) + Vector3::new(cx, cy, cz) + trans;
+            Vec3::new(posed.x, posed.y, posed.z)
+        };
+
+        let followup_verts: Vec<Vec3> = baseline.vertices.iter().copied().map(transform_pt).collect();
+        let followup = TriMesh::try_new(followup_verts, baseline.faces.clone())?;
+        let followup_lms: BTreeMap<String, Vec3> = self
+            .landmarks
+            .iter()
+            .map(|(k, &v)| (k.clone(), transform_pt(v)))
+            .collect();
+
+        let pct_label = (radial_shrink_fraction * 100.0).round();
+        self.followup_mesh = Some(followup);
+        self.followup_name = Some(format!("synthetic_atrophy_-{pct_label:.0}pct"));
+        self.followup_landmarks = followup_lms;
+        let _ = self.run_longitudinal_diff()?;
+        Ok(())
+    }
+
+    /// Runs landmark-weighted ICP + PCA multi-start longitudinal diff between `canonical_mesh` and `followup_mesh`.
+    pub fn run_longitudinal_diff(&mut self) -> OpResult<&LongitudinalDiffResult> {
+        let baseline = self.canonical_mesh.as_ref().ok_or_else(|| {
+            OpError::InvalidGeometry("No baseline scan loaded for longitudinal diff".to_string())
+        })?;
+        let followup = self.followup_mesh.as_ref().ok_or_else(|| {
+            OpError::InvalidGeometry("No follow-up scan loaded for longitudinal diff".to_string())
+        })?;
+
+        let cfg = AtrophyDiffConfig::default()
+            .with_landmarks(self.landmarks.clone(), self.followup_landmarks.clone());
+        let diff = compare_scans_longitudinal(baseline, followup, &cfg)?;
+        if diff.per_vertex_dev_mm.len() != baseline.vertices.len()
+            || !diff.per_vertex_dev_mm.iter().all(|d| d.is_finite())
+        {
+            return Err(OpError::InvalidGeometry(
+                "Longitudinal diff returned mismatched or non-finite vertex deviations".to_string(),
+            ));
+        }
+
+        self.status_message = format!(
+            "Follow-up diff complete: Delta V {:+.1} mL ({:+.2}%), RMSE {:.3} mm, {} Z-slices.",
+            diff.delta_volume_ml,
+            diff.volume_change_pct,
+            diff.rmse_mm,
+            diff.circumference_deltas.len()
+        );
+        self.longitudinal_diff = Some(diff);
+        self.pending_shim_regions.clear();
+        self.atrophy_diff_revision = self.atrophy_diff_revision.wrapping_add(1);
+        self.last_error = None;
+        Ok(self
+            .longitudinal_diff
+            .as_ref()
+            .expect("longitudinal_diff just stored"))
+    }
+
+    /// Extracts connected baseline mesh regions where signed surface deviation `Delta d < threshold_mm`
+    /// (typically `-1.5 mm`) and queues them in [`ClinicianState::pending_shim_regions`].
+    pub fn queue_compensating_shims_from_atrophy(&mut self, threshold_mm: f64) -> OpResult<usize> {
+        if !threshold_mm.is_finite() || threshold_mm >= 0.0 {
+            return Err(OpError::invalid_parameter(
+                "threshold_mm",
+                "atrophy shim threshold must be finite and < 0.0 mm",
+            ));
+        }
+        let baseline = self.canonical_mesh.as_ref().ok_or_else(|| {
+            OpError::InvalidGeometry("No baseline scan loaded for shim extraction".to_string())
+        })?;
+        let diff = self.longitudinal_diff.as_ref().ok_or_else(|| {
+            OpError::InvalidGeometry(
+                "Run a follow-up scan comparison before generating compensating shims".to_string(),
+            )
+        })?;
+        if diff.per_vertex_dev_mm.len() != baseline.vertices.len() {
+            return Err(OpError::InvalidGeometry(
+                "Longitudinal diff vertex count does not match baseline scan".to_string(),
+            ));
+        }
+
+        let n = baseline.vertices.len();
+        let mut active = vec![false; n];
+        let mut active_count = 0usize;
+        for (i, &dev) in diff.per_vertex_dev_mm.iter().enumerate() {
+            if !dev.is_finite() {
+                return Err(OpError::InvalidGeometry(format!(
+                    "Non-finite surface deviation at vertex {i}"
+                )));
+            }
+            if dev < threshold_mm {
+                active[i] = true;
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return Err(OpError::InvalidGeometry(format!(
+                "No surface vertices show atrophy worse than {threshold_mm:.2} mm"
+            )));
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &[a, b, c] in &baseline.faces {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+        }
+        for neighbors in &mut adj {
+            neighbors.sort_unstable();
+            neighbors.dedup();
+        }
+
+        let mut visited = vec![false; n];
+        let mut components: Vec<Vec<usize>> = Vec::new();
+        let mut queue = VecDeque::new();
+        for start in 0..n {
+            if !active[start] || visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            queue.push_back(start);
+            let mut comp = Vec::new();
+            while let Some(u) = queue.pop_front() {
+                comp.push(u);
+                for &v in &adj[u] {
+                    if active[v] && !visited[v] {
+                        visited[v] = true;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            components.push(comp);
+        }
+
+        components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+
+        let mut regions = Vec::with_capacity(components.len());
+        for (idx, comp) in components.into_iter().enumerate() {
+            let count_f = comp.len() as f64;
+            let mut sum = Vec3::default();
+            let mut sum_dev = 0.0_f64;
+            let mut min_dev = f64::INFINITY;
+            let mut z_min = f64::INFINITY;
+            let mut z_max = f64::NEG_INFINITY;
+            for &vi in &comp {
+                let p = baseline.vertices[vi];
+                sum.x += p.x;
+                sum.y += p.y;
+                sum.z += p.z;
+                let dev = diff.per_vertex_dev_mm[vi];
+                sum_dev += dev;
+                min_dev = min_dev.min(dev);
+                z_min = z_min.min(p.z);
+                z_max = z_max.max(p.z);
+            }
+            let center_mm = Vec3::new(sum.x / count_f, sum.y / count_f, sum.z / count_f);
+            let radius_mm = comp
+                .iter()
+                .map(|&vi| op_core::math3d::v_dist(baseline.vertices[vi], center_mm))
+                .fold(0.0_f64, f64::max)
+                .max(10.0);
+            regions.push(PendingShimRegion {
+                label: format!("Atrophy Patch {}", idx + 1),
+                vertex_indices: comp,
+                center_mm,
+                radius_mm,
+                threshold_mm,
+                min_dev_mm: min_dev,
+                mean_dev_mm: sum_dev / count_f,
+                z_bounds_mm: [z_min, z_max],
+            });
+        }
+
+        let total_verts: usize = regions.iter().map(|r| r.vertex_indices.len()).sum();
+        let region_count = regions.len();
+        self.pending_shim_regions = regions;
+        self.last_error = None;
+        self.status_message = format!(
+            "Queued {region_count} compensating shim region(s) ({total_verts} vertices with Delta d < {threshold_mm:.1} mm)."
+        );
+        Ok(region_count)
+    }
+
     /// Invalidates cached rectification, coupled SDFs, and downstream meshes/exports.
     pub fn invalidate_rectification(&mut self) {
         self.clear_downstream_from_rectify();
@@ -1899,5 +2203,77 @@ mod tests {
             .map(|(&a, &b)| op_core::math3d::v_dist(a, b))
             .fold(0.0_f64, f64::max);
         assert!(max_err < 1e-5, "expected exact round-trip < 1e-5 mm, got {max_err}");
+    }
+
+    #[test]
+    fn synthetic_atrophy_diff_and_auto_shim_queue_regions_deterministically() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+
+        // Generating shims before a diff must fail loudly.
+        assert!(state
+            .queue_compensating_shims_from_atrophy(ClinicianState::ATROPHY_SHIM_THRESHOLD_MM)
+            .is_err());
+
+        // -5% radial atrophy demo scan with explicit deterministic seed.
+        state.generate_synthetic_atrophy_followup(0.05, 42).unwrap();
+        let diff = state
+            .longitudinal_diff
+            .as_ref()
+            .expect("longitudinal_diff should be populated");
+        assert!(diff.delta_volume_ml < -50.0, "expected negative Delta V");
+        assert!(
+            (diff.volume_change_pct - (-9.75)).abs() < 1.5,
+            "expected ~-9.75% volume change for -5% radial shrink, got {}",
+            diff.volume_change_pct
+        );
+        assert!(diff.rmse_mm > 1.0 && diff.rmse_mm < 4.0);
+        assert!(diff.icp_convergence_rmse_mm < 0.25);
+        assert!(
+            !diff.circumference_deltas.is_empty(),
+            "expected 10 mm Z-interval circumference delta rows"
+        );
+        assert!(diff
+            .circumference_deltas
+            .iter()
+            .all(|r| r.delta_circumference_mm < 0.0));
+        let expected_verts: Vec<usize> = diff
+            .per_vertex_dev_mm
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (d < ClinicianState::ATROPHY_SHIM_THRESHOLD_MM).then_some(i))
+            .collect();
+
+        // Auto-shim handoff queues all vertices with Delta d < -1.5 mm deterministically.
+        let count = state
+            .queue_compensating_shims_from_atrophy(ClinicianState::ATROPHY_SHIM_THRESHOLD_MM)
+            .unwrap();
+        assert!(count >= 1);
+        let mut queued_verts: Vec<usize> = state
+            .pending_shim_regions
+            .iter()
+            .flat_map(|r| r.vertex_indices.iter().copied())
+            .collect();
+        queued_verts.sort_unstable();
+        assert_eq!(queued_verts, expected_verts);
+        for region in &state.pending_shim_regions {
+            assert!(region.min_dev_mm < ClinicianState::ATROPHY_SHIM_THRESHOLD_MM);
+            assert!(region.mean_dev_mm < ClinicianState::ATROPHY_SHIM_THRESHOLD_MM);
+            assert!(region.z_bounds_mm[0] <= region.z_bounds_mm[1]);
+        }
+
+        // Identical follow-up STL upload produces ~0 volume change and fails loudly on shim queue.
+        let baseline_stl =
+            op_core::try_write_binary_stl_bytes(state.canonical_mesh.as_ref().unwrap(), "base")
+                .unwrap();
+        state
+            .load_followup_stl_bytes("identical_followup.stl", &baseline_stl)
+            .unwrap();
+        let zero_diff = state.longitudinal_diff.as_ref().unwrap();
+        assert!(zero_diff.volume_change_pct.abs() < 0.25);
+        assert!(zero_diff.max_abs_dev_mm < 0.1);
+        assert!(state
+            .queue_compensating_shims_from_atrophy(ClinicianState::ATROPHY_SHIM_THRESHOLD_MM)
+            .is_err());
     }
 }

@@ -6,7 +6,7 @@ struct ViewportUniforms {
     view_proj: mat4x4<f32>,
     // xyz = world translation offset (mm) for exploded/side-by-side view, w = reserved
     model_offset: vec4<f32>,
-    // x = z_clip_mm, y = clip_enabled (0 or 1), z = heatmap_mode (0..3), w = slice_band_mm
+    // x = z_clip_mm, y = clip_enabled (0 or 1), z = heatmap_mode (0..4), w = slice_band_mm
     clip_params: vec4<f32>,
     // xyz = normalized key light direction, w = ambient strength
     light_dir: vec4<f32>,
@@ -83,7 +83,7 @@ fn heatmap_color(scalar: f32, mode: i32) -> vec3<f32> {
             vec3<f32>(0.18, 0.78, 0.78),
             vec3<f32>(0.68, 0.96, 0.78),
         );
-    } else {
+    } else if (mode == 3) {
         // 3: Socket / Liner Clearance (tight contact red-orange -> nominal green -> wide gap cobalt)
         return ramp4(
             scalar,
@@ -92,6 +92,17 @@ fn heatmap_color(scalar: f32, mode: i32) -> vec3<f32> {
             vec3<f32>(0.18, 0.58, 0.88),
             vec3<f32>(0.14, 0.24, 0.62),
         );
+    } else {
+        // 4: Longitudinal Atrophy Diff (Blue -5 mm -> White 0 mm -> Red +5 mm)
+        let t = clamp(scalar, 0.0, 1.0);
+        let blue = vec3<f32>(0.10, 0.36, 0.86);
+        let white = vec3<f32>(0.96, 0.96, 0.97);
+        let red = vec3<f32>(0.88, 0.18, 0.18);
+        if (t < 0.5) {
+            return mix(blue, white, t * 2.0);
+        } else {
+            return mix(white, red, (t - 0.5) * 2.0);
+        }
     }
 }
 

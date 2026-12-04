@@ -5,30 +5,37 @@ use std::sync::Arc;
 
 use egui::Color32;
 use nalgebra::Point3;
-use op_core::{DensityOverrideTerm, OpResult, ScalarField, TriMesh, Vec3};
+use op_core::{DensityOverrideTerm, OpError, OpResult, ScalarField, TriMesh, Vec3};
 use op_lattice::ClinicalHeuristicField;
 use op_rectify::{collect_density_overrides, CoupledSdfs, SdfGrid};
+use parry3d::query::PointQueryWithLocation;
+use parry3d::shape::TriMesh as ParryTriMesh;
 
 use crate::state::ClinicianState;
 use super::pipeline::{MeshRenderData, MeshVertex};
 
-/// Four clinical scalar heatmaps supported by the WebGL2-compatible shader.
+/// Maximum signed atrophy/swelling magnitude (`±5.0 mm`) mapped to `[0.0, 1.0]` in [`HeatmapMode::AtrophyDiff`].
+pub const ATROPHY_DIFF_RANGE_MM: f64 = 5.0;
+
+/// Five clinical scalar heatmaps supported by the WebGL2-compatible shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeatmapMode {
     HeuristicPressure,
     LatticeDensity,
     AirflowPorosity,
     SocketLinerClearance,
+    AtrophyDiff,
 }
 
 impl HeatmapMode {
-    /// All 4 clinical heatmap modes in toolbar display order.
-    pub const fn all() -> [Self; 4] {
+    /// All 5 clinical heatmap modes in toolbar display order.
+    pub const fn all() -> [Self; 5] {
         [
             Self::HeuristicPressure,
             Self::LatticeDensity,
             Self::AirflowPorosity,
             Self::SocketLinerClearance,
+            Self::AtrophyDiff,
         ]
     }
 
@@ -38,6 +45,7 @@ impl HeatmapMode {
             Self::LatticeDensity => "Lattice Density",
             Self::AirflowPorosity => "Airflow Porosity",
             Self::SocketLinerClearance => "Socket / Liner Clearance",
+            Self::AtrophyDiff => "Follow-Up Atrophy Diff (mm)",
         }
     }
 
@@ -47,6 +55,7 @@ impl HeatmapMode {
             Self::LatticeDensity => "Density",
             Self::AirflowPorosity => "Porosity",
             Self::SocketLinerClearance => "Clearance",
+            Self::AtrophyDiff => "Atrophy Diff",
         }
     }
 
@@ -56,6 +65,7 @@ impl HeatmapMode {
             Self::LatticeDensity => 1,
             Self::AirflowPorosity => 2,
             Self::SocketLinerClearance => 3,
+            Self::AtrophyDiff => 4,
         }
     }
 
@@ -65,6 +75,7 @@ impl HeatmapMode {
             Self::LatticeDensity => ("Soft (0.18)", "Stiff (0.55)"),
             Self::AirflowPorosity => ("Dense", "Open Breathable"),
             Self::SocketLinerClearance => ("Tight (0 mm)", "Open (>1.2 mm)"),
+            Self::AtrophyDiff => ("-5 mm (Atrophy)", "+5 mm (Swell)"),
         }
     }
 
@@ -93,6 +104,12 @@ impl HeatmapMode {
                 Color32::from_rgb(51, 204, 122),
                 Color32::from_rgb(46, 148, 224),
                 Color32::from_rgb(36, 61, 158),
+            ],
+            Self::AtrophyDiff => [
+                Color32::from_rgb(26, 92, 219),
+                Color32::from_rgb(172, 194, 238),
+                Color32::from_rgb(238, 179, 179),
+                Color32::from_rgb(224, 46, 46),
             ],
         }
     }
@@ -146,6 +163,7 @@ pub(crate) struct ScalarSyncKey {
     bony_relief_bits: u64,
     volume_swing_bits: u64,
     density_overrides_hash: u64,
+    atrophy_diff_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,9 +368,13 @@ pub(crate) fn compute_scalar_sync_key(state: &ClinicianState, mode: HeatmapMode)
         })
         .unwrap_or((0, 0));
 
-    let uses_heuristic = mode != HeatmapMode::SocketLinerClearance && !has_fea_plan;
+    let uses_heuristic = !matches!(
+        mode,
+        HeatmapMode::SocketLinerClearance | HeatmapMode::AtrophyDiff
+    ) && !has_fea_plan;
     let uses_density_overrides =
         matches!(mode, HeatmapMode::LatticeDensity | HeatmapMode::AirflowPorosity);
+    let uses_atrophy_diff = mode == HeatmapMode::AtrophyDiff;
 
     ScalarSyncKey {
         heatmap_mode: mode,
@@ -382,7 +404,60 @@ pub(crate) fn compute_scalar_sync_key(state: &ClinicianState, mode: HeatmapMode)
         } else {
             0
         },
+        atrophy_diff_revision: if uses_atrophy_diff {
+            state.atrophy_diff_revision
+        } else {
+            0
+        },
     }
+}
+
+/// Maps signed longitudinal deviation (`mm`) into normalized `[0.0, 1.0]` with `0.0 mm -> 0.5`.
+#[inline]
+pub fn normalize_atrophy_dev_mm(dev_mm: f64) -> OpResult<f32> {
+    if !dev_mm.is_finite() {
+        return Err(OpError::InvalidGeometry(
+            "Non-finite longitudinal surface deviation".to_string(),
+        ));
+    }
+    Ok(((dev_mm / ATROPHY_DIFF_RANGE_MM) * 0.5 + 0.5).clamp(0.0, 1.0) as f32)
+}
+
+fn build_atrophy_bvh_sampler<'a>(
+    baseline: &'a TriMesh,
+    devs: &'a [f64],
+) -> OpResult<impl Fn(Point3<f64>) -> f64 + 'a> {
+    let parry_verts: Vec<Point3<f32>> = baseline
+        .vertices
+        .iter()
+        .map(|v| Point3::new(v.x as f32, v.y as f32, v.z as f32))
+        .collect();
+    let parry_faces: Vec<[u32; 3]> = baseline
+        .faces
+        .iter()
+        .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
+        .collect();
+    let parry_mesh = ParryTriMesh::new(parry_verts, parry_faces)
+        .map_err(|err| OpError::SdfError(format!("parry3d atrophy sampler failed: {err}")))?;
+
+    Ok(move |p: Point3<f64>| -> f64 {
+        let q = Point3::new(p.x as f32, p.y as f32, p.z as f32);
+        let (_, loc) = parry_mesh.project_local_point_and_get_location(&q, false);
+        let face_idx = loc.0 as usize;
+        let Some(&[ia, ib, ic]) = baseline.faces.get(face_idx) else {
+            return 0.0;
+        };
+        let mut best_idx = ia;
+        let mut best_d2 = (p - baseline.vertices[ia].to_point3()).norm_squared();
+        for &cand in &[ib, ic] {
+            let d2 = (p - baseline.vertices[cand].to_point3()).norm_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = cand;
+            }
+        }
+        devs.get(best_idx).copied().unwrap_or(0.0)
+    })
 }
 
 pub(crate) fn build_clearance_grid(coupled: &CoupledSdfs) -> OpResult<Arc<SdfGrid>> {
@@ -449,7 +524,7 @@ pub(crate) fn build_scalar_grid_for_bounds(
                         let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                         1.0 - norm_d
                     }
-                    HeatmapMode::SocketLinerClearance => unreachable!(),
+                    HeatmapMode::SocketLinerClearance | HeatmapMode::AtrophyDiff => unreachable!(),
                 });
                 return Ok(Some(grid));
             }
@@ -473,7 +548,23 @@ pub(crate) fn build_scalar_grid_for_bounds(
                     let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                     1.0 - norm_d
                 }
-                HeatmapMode::SocketLinerClearance => unreachable!(),
+                HeatmapMode::SocketLinerClearance | HeatmapMode::AtrophyDiff => unreachable!(),
+            });
+            Ok(Some(grid))
+        }
+        HeatmapMode::AtrophyDiff => {
+            let (Some(ref baseline), Some(ref diff)) =
+                (&state.canonical_mesh, &state.longitudinal_diff)
+            else {
+                return Ok(None);
+            };
+            if diff.per_vertex_dev_mm.len() != baseline.vertices.len() {
+                return Ok(None);
+            }
+            let sampler = build_atrophy_bvh_sampler(baseline, &diff.per_vertex_dev_mm)?;
+            let grid = ScalarGrid3D::sample(bmin, bmax, SCALAR_GRID_PITCH_MM, |p| {
+                let dev = sampler(p);
+                f64::from(normalize_atrophy_dev_mm(dev).unwrap_or(0.5))
             });
             Ok(Some(grid))
         }
@@ -489,6 +580,26 @@ pub(crate) fn compute_vertex_scalars_with_caches(
     scalar_grid: Option<&ScalarGrid3D>,
     clearance_grid: Option<&SdfGrid>,
 ) -> OpResult<Vec<f32>> {
+    if mode == HeatmapMode::AtrophyDiff {
+        if let Some(ref diff) = state.longitudinal_diff {
+            if part_id < 0.5 && diff.per_vertex_dev_mm.len() == mesh.vertices.len() {
+                return diff
+                    .per_vertex_dev_mm
+                    .iter()
+                    .copied()
+                    .map(normalize_atrophy_dev_mm)
+                    .collect();
+            }
+        }
+        if let Some(grid) = scalar_grid {
+            return Ok(mesh
+                .vertices
+                .iter()
+                .map(|v| grid.eval(Point3::new(v.x, v.y, v.z)))
+                .collect());
+        }
+    }
+
     if let (
         HeatmapMode::HeuristicPressure
         | HeatmapMode::LatticeDensity
@@ -535,11 +646,27 @@ pub fn compute_vertex_scalars(
 ) -> OpResult<Vec<f32>> {
     mesh.validate()?;
 
+    if mode == HeatmapMode::AtrophyDiff {
+        if let Some(ref diff) = state.longitudinal_diff {
+            if part_id < 0.5 && diff.per_vertex_dev_mm.len() == mesh.vertices.len() {
+                return diff
+                    .per_vertex_dev_mm
+                    .iter()
+                    .copied()
+                    .map(normalize_atrophy_dev_mm)
+                    .collect();
+            }
+        } else {
+            return Ok(vec![0.5; mesh.vertices.len()]);
+        }
+    }
+
     if mesh.vertices.len() > LARGE_MESH_GRID_THRESHOLD {
         match mode {
             HeatmapMode::HeuristicPressure
             | HeatmapMode::LatticeDensity
-            | HeatmapMode::AirflowPorosity => {
+            | HeatmapMode::AirflowPorosity
+            | HeatmapMode::AtrophyDiff => {
                 let (bmin, bmax) = mesh.bounds_points()?;
                 if let Some(grid) = build_scalar_grid_for_bounds(bmin, bmax, state, mode)? {
                     return Ok(mesh
@@ -619,7 +746,9 @@ pub fn compute_vertex_scalars(
                                 let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                                 (1.0 - norm_d) as f32
                             }
-                            HeatmapMode::SocketLinerClearance => unreachable!(),
+                            HeatmapMode::SocketLinerClearance | HeatmapMode::AtrophyDiff => {
+                                unreachable!()
+                            }
                         }
                     })
                     .collect();
@@ -653,11 +782,39 @@ pub fn compute_vertex_scalars(
                             let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                             (1.0 - norm_d) as f32
                         }
-                        HeatmapMode::SocketLinerClearance => unreachable!(),
+                        HeatmapMode::SocketLinerClearance | HeatmapMode::AtrophyDiff => {
+                            unreachable!()
+                        }
                     }
                 })
                 .collect();
             Ok(scalars)
+        }
+        HeatmapMode::AtrophyDiff => {
+            let (Some(ref baseline), Some(ref diff)) =
+                (&state.canonical_mesh, &state.longitudinal_diff)
+            else {
+                return Ok(vec![0.5; mesh.vertices.len()]);
+            };
+            if part_id < 0.5 && diff.per_vertex_dev_mm.len() == mesh.vertices.len() {
+                return diff
+                    .per_vertex_dev_mm
+                    .iter()
+                    .copied()
+                    .map(normalize_atrophy_dev_mm)
+                    .collect();
+            }
+            if diff.per_vertex_dev_mm.len() != baseline.vertices.len() {
+                return Ok(vec![0.5; mesh.vertices.len()]);
+            }
+            let sampler = build_atrophy_bvh_sampler(baseline, &diff.per_vertex_dev_mm)?;
+            mesh.vertices
+                .iter()
+                .map(|v| {
+                    let d = sampler(Point3::new(v.x, v.y, v.z));
+                    normalize_atrophy_dev_mm(d)
+                })
+                .collect()
         }
         HeatmapMode::SocketLinerClearance => {
             if let Some(ref coupled) = state.coupled_sdfs {
@@ -799,13 +956,33 @@ mod tests {
                 min_s = min_s.min(v.scalar);
                 max_s = max_s.max(v.scalar);
             }
-            if mode != HeatmapMode::SocketLinerClearance {
+            if !matches!(
+                mode,
+                HeatmapMode::SocketLinerClearance | HeatmapMode::AtrophyDiff
+            ) {
                 assert!(
                     max_s > min_s + 0.05,
                     "expected spatial variation for {mode:?}, got [{min_s}, {max_s}]"
                 );
             }
         }
+
+        // Verify AtrophyDiff neutral 0.5 at zero deviation and diverging [0, 1] after -5% atrophy.
+        let neutral = compute_vertex_scalars(&mesh, &state, 0.0, HeatmapMode::AtrophyDiff).unwrap();
+        assert!(neutral.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert!((normalize_atrophy_dev_mm(-5.0).unwrap() - 0.0).abs() < 1e-6);
+        assert!((normalize_atrophy_dev_mm(0.0).unwrap() - 0.5).abs() < 1e-6);
+        assert!((normalize_atrophy_dev_mm(5.0).unwrap() - 1.0).abs() < 1e-6);
+
+        state.generate_synthetic_atrophy_followup(0.05, 42).unwrap();
+        let diff_scalars =
+            compute_vertex_scalars(state.canonical_mesh.as_ref().unwrap(), &state, 0.0, HeatmapMode::AtrophyDiff)
+                .unwrap();
+        assert!(diff_scalars.iter().all(|&s| s.is_finite() && (0.0..=1.0).contains(&s)));
+        assert!(
+            diff_scalars.iter().copied().fold(f32::INFINITY, f32::min) < 0.35,
+            "expected blue atrophy (< 0.35) scalars for -5% follow-up"
+        );
 
         // Verify SocketLinerClearance maps tight contact (~0 mm) < nominal (~0.4 mm) < open channel (>1.2 mm).
         let mut shifted = mesh.clone();

@@ -420,6 +420,7 @@ pub mod wasm {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum UploadKind {
         Stl,
+        FollowupStl,
         ProjectJson,
     }
 

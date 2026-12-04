@@ -966,19 +966,39 @@ impl ViewportState {
             legend_rect.left_top() + EguiVec2::new(8.0, 23.0),
             legend_rect.right_top() + EguiVec2::new(-8.0, 33.0),
         );
-        let stops = self.heatmap_mode.legend_stops();
-        let seg_w = bar_rect.width() / 3.0;
-        for i in 0..3 {
-            let x0 = bar_rect.left() + i as f32 * seg_w;
-            let x1 = x0 + seg_w;
-            let mut mesh = egui::Mesh::default();
-            mesh.colored_vertex(Pos2::new(x0, bar_rect.top()), stops[i]);
-            mesh.colored_vertex(Pos2::new(x1, bar_rect.top()), stops[i + 1]);
-            mesh.colored_vertex(Pos2::new(x1, bar_rect.bottom()), stops[i + 1]);
-            mesh.colored_vertex(Pos2::new(x0, bar_rect.bottom()), stops[i]);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            painter.add(egui::Shape::mesh(mesh));
+        if self.heatmap_mode == HeatmapMode::AtrophyDiff {
+            let blue = Color32::from_rgb(26, 92, 219);
+            let white = Color32::from_rgb(245, 245, 247);
+            let red = Color32::from_rgb(224, 46, 46);
+            let mid_x = bar_rect.center().x;
+            for (x0, x1, c0, c1) in [
+                (bar_rect.left(), mid_x, blue, white),
+                (mid_x, bar_rect.right(), white, red),
+            ] {
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(Pos2::new(x0, bar_rect.top()), c0);
+                mesh.colored_vertex(Pos2::new(x1, bar_rect.top()), c1);
+                mesh.colored_vertex(Pos2::new(x1, bar_rect.bottom()), c1);
+                mesh.colored_vertex(Pos2::new(x0, bar_rect.bottom()), c0);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        } else {
+            let stops = self.heatmap_mode.legend_stops();
+            let seg_w = bar_rect.width() / 3.0;
+            for i in 0..3 {
+                let x0 = bar_rect.left() + i as f32 * seg_w;
+                let x1 = x0 + seg_w;
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(Pos2::new(x0, bar_rect.top()), stops[i]);
+                mesh.colored_vertex(Pos2::new(x1, bar_rect.top()), stops[i + 1]);
+                mesh.colored_vertex(Pos2::new(x1, bar_rect.bottom()), stops[i + 1]);
+                mesh.colored_vertex(Pos2::new(x0, bar_rect.bottom()), stops[i]);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(egui::Shape::mesh(mesh));
+            }
         }
 
         let (lo_lbl, hi_lbl) = self.heatmap_mode.legend_endpoints();
@@ -1196,5 +1216,25 @@ mod tests {
             density_after < density_before - 0.05,
             "expected local density drop after Suggest Relief: before={density_before}, after={density_after}"
         );
+    }
+
+    #[test]
+    fn atrophy_diff_heatmap_syncs_neutral_then_blue_after_followup_without_rebuilding_geometry() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+
+        let mut vp = ViewportState::new();
+        vp.heatmap_mode = HeatmapMode::AtrophyDiff;
+        vp.sync_from_state(&state);
+        let d0 = Arc::clone(vp.primary_data.as_ref().unwrap());
+        assert!(d0.vertices.iter().all(|v| (v.scalar - 0.5).abs() < 1e-6));
+
+        state.generate_synthetic_atrophy_followup(0.05, 42).unwrap();
+        vp.sync_from_state(&state);
+        let d1 = Arc::clone(vp.primary_data.as_ref().unwrap());
+        assert_eq!(d1.geom_revision, d0.geom_revision);
+        assert!(Arc::ptr_eq(&d0.indices, &d1.indices));
+        assert!(d1.revision > d0.revision);
+        assert!(d1.vertices.iter().any(|v| v.scalar < 0.35));
     }
 }

@@ -11,7 +11,7 @@ use crate::project_io;
 use crate::state::{
     ClinicianState, DeviceKind, LinerSkinOption, WizardStep,
 };
-use crate::viewport::{symptom_color, ViewportState};
+use crate::viewport::{symptom_color, HeatmapMode, ViewportState};
 
 #[cfg(target_arch = "wasm32")]
 use std::{cell::RefCell, rc::Rc};
@@ -230,6 +230,19 @@ impl OpUiApp {
                                 Ok(()) => {
                                     self.reset_active_jobs();
                                     self.last_job_summary = None;
+                                }
+                                Err(err) => self.set_error(err),
+                            }
+                        }
+                        UploadKind::FollowupStl => {
+                            match self
+                                .state
+                                .load_followup_stl_bytes(&upload.filename, &upload.bytes)
+                            {
+                                Ok(()) => {
+                                    self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                                    self.viewport.heatmap_enabled = true;
+                                    ctx.request_repaint();
                                 }
                                 Err(err) => self.set_error(err),
                             }
@@ -455,6 +468,8 @@ impl OpUiApp {
                     if self.state.canonical_mesh.is_some() {
                         ui.add_space(8.0);
                         ui.separator();
+                        self.draw_atrophy_diff_section(ui);
+                        ui.add_space(6.0);
                         self.draw_pain_map_section(ui);
                         ui.add_space(6.0);
                         self.draw_fit_history_section(ui);
@@ -1422,6 +1437,213 @@ impl OpUiApp {
                     );
                     if !entry.notes.trim().is_empty() {
                         ui.small(&entry.notes);
+                    }
+                }
+            });
+    }
+
+    fn draw_atrophy_diff_section(&mut self, ui: &mut egui::Ui) {
+        let default_open = self.state.longitudinal_diff.is_some();
+        let header = if let Some(ref diff) = self.state.longitudinal_diff {
+            format!(
+                "Follow-Up Scan Compare (Delta V {:+.1}%)",
+                diff.volume_change_pct
+            )
+        } else {
+            "Follow-Up Scan Compare (Atrophy Diff)".to_string()
+        };
+        egui::CollapsingHeader::new(RichText::new(header).strong())
+            .id_salt("followup_scan_compare_section")
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if ui.button("Upload Follow-Up .STL...").clicked() {
+                        if let Some(path) = project_io::native::pick_open_stl() {
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("followup.stl");
+                                    match self.state.load_followup_stl_bytes(name, &bytes) {
+                                        Ok(()) => {
+                                            self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                                            self.viewport.heatmap_enabled = true;
+                                            ui.ctx().request_repaint();
+                                        }
+                                        Err(err) => self.set_error(err),
+                                    }
+                                }
+                                Err(err) => self.set_error(err),
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if ui.button("Upload Follow-Up .STL...").clicked() {
+                        if let Err(err) = project_io::wasm::trigger_upload(
+                            ".stl,.STL",
+                            UploadKind::FollowupStl,
+                            Rc::clone(&self.wasm_upload_inbox),
+                        ) {
+                            self.set_error(err);
+                        }
+                    }
+
+                    if ui.button("Generate -5% Atrophy Demo").clicked() {
+                        let seed = self.state.params.advanced.seed;
+                        match self.state.generate_synthetic_atrophy_followup(0.05, seed) {
+                            Ok(()) => {
+                                self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                                self.viewport.heatmap_enabled = true;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => self.set_error(err),
+                        }
+                    }
+                });
+
+                let Some(diff) = self.state.longitudinal_diff.clone() else {
+                    ui.small("Import a follow-up scan STL or generate a deterministic -5% atrophy demo to quantify Delta V, 10 mm girth changes, and compensating shims.");
+                    return;
+                };
+
+                if let Some(ref name) = self.state.followup_name {
+                    ui.small(format!("Follow-up scan: {name}"));
+                }
+                let vol_color = if diff.delta_volume_ml < 0.0 {
+                    Color32::from_rgb(120, 185, 255)
+                } else {
+                    Color32::from_rgb(255, 145, 145)
+                };
+                ui.colored_label(
+                    vol_color,
+                    format!(
+                        "Delta V: {:+.1} mL ({:+.2}%) | {:.1} -> {:.1} mL",
+                        diff.delta_volume_ml,
+                        diff.volume_change_pct,
+                        diff.baseline_volume_ml,
+                        diff.followup_volume_ml
+                    ),
+                );
+                ui.label(format!(
+                    "Surface RMSE: {:.3} mm | Mean Delta d: {:+.2} mm | Max |Delta d|: {:.2} mm",
+                    diff.rmse_mm, diff.mean_signed_dev_mm, diff.max_abs_dev_mm
+                ));
+                ui.small(format!(
+                    "Alignment: {} ({} ICP iters, common Z [{:.1}, {:.1}] mm)",
+                    if diff.used_landmark_init {
+                        "landmark-weighted ICP"
+                    } else {
+                        "PCA multi-start ICP"
+                    },
+                    diff.icp_iterations,
+                    diff.common_z_range_mm[0],
+                    diff.common_z_range_mm[1]
+                ));
+
+                ui.add_space(4.0);
+                if ui
+                    .button("Show Atrophy Heatmap (Blue/White/Red)")
+                    .clicked()
+                {
+                    self.viewport.heatmap_mode = HeatmapMode::AtrophyDiff;
+                    self.viewport.heatmap_enabled = true;
+                    ui.ctx().request_repaint();
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("10 mm Z-Interval Circumference Deltas").strong());
+                if diff.circumference_deltas.is_empty() {
+                    ui.small("No common Z slices found.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("atrophy_circumference_scroll")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("atrophy_circumference_table")
+                                .striped(true)
+                                .spacing([10.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Z (mm)");
+                                    ui.strong("Base");
+                                    ui.strong("Follow");
+                                    ui.strong("Delta C");
+                                    ui.strong("Delta %");
+                                    ui.end_row();
+
+                                    for row in &diff.circumference_deltas {
+                                        ui.small(format!("{:.1}", row.z_mm));
+                                        ui.small(format!("{:.1}", row.baseline_circumference_mm));
+                                        ui.small(format!("{:.1}", row.followup_circumference_mm));
+                                        let col = if row.delta_circumference_mm <= -1.5 {
+                                            Color32::from_rgb(120, 185, 255)
+                                        } else if row.delta_circumference_mm >= 1.5 {
+                                            Color32::from_rgb(255, 145, 145)
+                                        } else {
+                                            Color32::LIGHT_GRAY
+                                        };
+                                        ui.colored_label(
+                                            col,
+                                            RichText::new(format!(
+                                                "{:+.2}",
+                                                row.delta_circumference_mm
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.colored_label(
+                                            col,
+                                            RichText::new(format!(
+                                                "{:+.1}%",
+                                                row.delta_circumference_pct
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Generate Compensating Shims").clicked() {
+                        match self.state.queue_compensating_shims_from_atrophy(
+                            ClinicianState::ATROPHY_SHIM_THRESHOLD_MM,
+                        ) {
+                            Ok(_) => {
+                                self.state.last_error = None;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => self.set_error(err),
+                        }
+                    }
+                    if ui.button("Clear Follow-Up").clicked() {
+                        self.state.clear_longitudinal_diff();
+                        ui.ctx().request_repaint();
+                    }
+                });
+
+                if !self.state.pending_shim_regions.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        Color32::LIGHT_GREEN,
+                        format!(
+                            "Queued {} compensating shim region(s) (Delta d < {:.1} mm):",
+                            self.state.pending_shim_regions.len(),
+                            ClinicianState::ATROPHY_SHIM_THRESHOLD_MM
+                        ),
+                    );
+                    for region in &self.state.pending_shim_regions {
+                        ui.small(format!(
+                            "• {} ({} verts, min {:+.2} mm, mean {:+.2} mm, Z [{:.0}, {:.0}] mm)",
+                            region.label,
+                            region.vertex_indices.len(),
+                            region.min_dev_mm,
+                            region.mean_dev_mm,
+                            region.z_bounds_mm[0],
+                            region.z_bounds_mm[1]
+                        ));
                     }
                 }
             });
