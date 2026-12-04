@@ -30,6 +30,8 @@ pub struct DrainagePort {
 }
 
 impl DrainagePort {
+    /// Minimum hydraulic drainage port radius (`mm`) satisfying `>= 2.0 mm` flushable pore diameter.
+    pub const MIN_HYDRAULIC_RADIUS_MM: f64 = 1.0;
     /// Minimum recommended FFF drainage port radius (`mm`) for reliable flushing and printability.
     pub const MIN_RECOMMENDED_RADIUS_MM: f64 = 1.5;
 
@@ -198,6 +200,12 @@ impl HygieneSkinConfig {
     pub const MIN_SKIN_THICKNESS_MM: f64 = 0.4;
     /// Default clinical membrane thickness (`mm`, within `0.8-1.2 mm`).
     pub const DEFAULT_SKIN_THICKNESS_MM: f64 = 1.0;
+    /// Minimum hydraulic pore / flush-channel diameter (`mm`) enforced on hygiene presets.
+    pub const MIN_HYDRAULIC_PORE_DIAMETER_MM: f64 = 2.0;
+    /// Minimum internal flush-flute half-width radius (`mm`, yielding `>= 2.0 mm` channel width).
+    pub const MIN_FLUSH_FLUTE_RADIUS_MM: f64 = 1.0;
+    /// Default internal flush-flute half-width radius (`mm`, `2.3 mm` width with margin for `0.5 mm` voxelization).
+    pub const DEFAULT_FLUSH_FLUTE_RADIUS_MM: f64 = 1.15;
 
     /// Builds a `MembraneWithDrainage` configuration (`1.0 mm` inner/outer skins) with a
     /// deterministic distal drainage port cluster around `distal_apex` and internal flush flutes.
@@ -211,11 +219,34 @@ impl HygieneSkinConfig {
             liner_thickness_mm,
             inner_skin_mm: Self::DEFAULT_SKIN_THICKNESS_MM,
             outer_skin_mm: Self::DEFAULT_SKIN_THICKNESS_MM,
-            skin_fillet_mm: 0.75,
+            skin_fillet_mm: 1.15,
             z_bounds_mm: None,
             drainage_ports: ports,
-            flush_flute_count: 24,
-            flush_flute_radius_mm: 1.0,
+            flush_flute_count: 36,
+            flush_flute_radius_mm: Self::DEFAULT_FLUSH_FLUTE_RADIUS_MM,
+            flush_axis_xy: [distal_apex.x, distal_apex.y],
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Builds an `OpenChannel` configuration (`1.0 mm` inner comfort skin, open outer lattice
+    /// channels) with a deterministic distal drainage port cluster around `distal_apex`.
+    pub fn open_channel_with_distal_ports(
+        distal_apex: Point3<f64>,
+        liner_thickness_mm: f64,
+    ) -> OpResult<Self> {
+        let ports = DrainagePort::distal_cluster(distal_apex, liner_thickness_mm, 3.5)?;
+        let cfg = Self {
+            mode: HygieneSkinMode::OpenChannel,
+            liner_thickness_mm,
+            inner_skin_mm: Self::DEFAULT_SKIN_THICKNESS_MM,
+            outer_skin_mm: 0.0,
+            skin_fillet_mm: 1.15,
+            z_bounds_mm: None,
+            drainage_ports: ports,
+            flush_flute_count: 0,
+            flush_flute_radius_mm: Self::DEFAULT_FLUSH_FLUTE_RADIUS_MM,
             flush_axis_xy: [distal_apex.x, distal_apex.y],
         };
         cfg.validate()?;
@@ -229,11 +260,11 @@ impl HygieneSkinConfig {
             liner_thickness_mm,
             inner_skin_mm: Self::DEFAULT_SKIN_THICKNESS_MM,
             outer_skin_mm: 0.0,
-            skin_fillet_mm: 0.75,
+            skin_fillet_mm: 1.15,
             z_bounds_mm: None,
             drainage_ports: Vec::new(),
             flush_flute_count: 0,
-            flush_flute_radius_mm: 1.0,
+            flush_flute_radius_mm: Self::DEFAULT_FLUSH_FLUTE_RADIUS_MM,
             flush_axis_xy: [0.0, 0.0],
         };
         cfg.validate()?;
@@ -322,14 +353,31 @@ impl HygieneSkinConfig {
             let _ = AxialZSlab::new(z0, z1)?;
         }
 
-        for port in &self.drainage_ports {
+        for (idx, port) in self.drainage_ports.iter().enumerate() {
             port.validate()?;
+            if 2.0 * port.radius_mm + 1e-9 < Self::MIN_HYDRAULIC_PORE_DIAMETER_MM {
+                return Err(OpError::DrainageViolation(format!(
+                    "drainage_ports[{idx}] diameter {:.2} mm is < {:.2} mm minimum hydraulic pore clearance",
+                    2.0 * port.radius_mm,
+                    Self::MIN_HYDRAULIC_PORE_DIAMETER_MM
+                )));
+            }
         }
         if !self.flush_flute_radius_mm.is_finite() || self.flush_flute_radius_mm <= 0.0 {
             return Err(OpError::invalid_parameter(
                 "flush_flute_radius_mm",
                 "flush flute radius must be finite and > 0 mm",
             ));
+        }
+        if self.flush_flute_count > 0
+            && 2.0 * self.flush_flute_radius_mm + 1e-9 < Self::MIN_HYDRAULIC_PORE_DIAMETER_MM
+        {
+            return Err(OpError::DrainageViolation(format!(
+                "flush_flute_radius_mm {:.2} mm (channel width {:.2} mm) is < {:.2} mm minimum hydraulic pore clearance",
+                self.flush_flute_radius_mm,
+                2.0 * self.flush_flute_radius_mm,
+                Self::MIN_HYDRAULIC_PORE_DIAMETER_MM
+            )));
         }
         if !self.flush_axis_xy.iter().all(|v| v.is_finite()) {
             return Err(OpError::invalid_parameter(
@@ -350,6 +398,13 @@ impl HygieneSkinConfig {
         Ok(())
     }
 }
+
+/// Minimum XY radius (`mm`) from `center_xy` at which secondary (`2x`) flush flutes engage.
+const SECONDARY_FLUTE_MIN_RADIUS_MM: f64 = 28.0;
+/// Minimum XY radius (`mm`) from `center_xy` at which tertiary (`4x`) flush flutes engage,
+/// keeping circumferential flute spacing `~4-8 mm` across large proximal cross-sections without
+/// crowding the distal bowl.
+const TERTIARY_FLUTE_MIN_RADIUS_MM: f64 = 44.0;
 
 /// Exact 2D Euclidean distance from `(p.x, p.y)` to the nearest of `n_rays` radial rays
 /// emanating from `center_xy` at angles `m * 2*PI / n_rays`.
@@ -374,6 +429,31 @@ fn distance_to_radial_rays(p: Point3<f64>, center_xy: [f64; 2], n_rays: usize) -
     }
 }
 
+/// Multi-tier radial flush-flute SDF (`1-Lipschitz`): primary `n_rays / 2` rays extend into the
+/// distal bowl, `n_rays` engage for `r >= SECONDARY_FLUTE_MIN_RADIUS_MM`, and `2 * n_rays` engage
+/// on wide proximal regions (`r >= TERTIARY_FLUTE_MIN_RADIUS_MM`).
+#[inline]
+fn tiered_radial_flute_sdf(
+    p: Point3<f64>,
+    center_xy: [f64; 2],
+    n_rays: usize,
+    radius_mm: f64,
+) -> f64 {
+    if n_rays >= 12 && n_rays % 2 == 0 {
+        let d_primary = distance_to_radial_rays(p, center_xy, n_rays / 2) - radius_mm;
+        let dx = p.x - center_xy[0];
+        let dy = p.y - center_xy[1];
+        let r = dx.hypot(dy);
+        let d_secondary = (distance_to_radial_rays(p, center_xy, n_rays) - radius_mm)
+            .max(SECONDARY_FLUTE_MIN_RADIUS_MM - r);
+        let d_tertiary = (distance_to_radial_rays(p, center_xy, n_rays * 2) - radius_mm)
+            .max(TERTIARY_FLUTE_MIN_RADIUS_MM - r);
+        d_primary.min(d_secondary).min(d_tertiary)
+    } else {
+        distance_to_radial_rays(p, center_xy, n_rays) - radius_mm
+    }
+}
+
 #[inline]
 fn radial_flute_interval(
     min: Point3<f64>,
@@ -383,7 +463,7 @@ fn radial_flute_interval(
     radius_mm: f64,
 ) -> (f64, f64) {
     let (center, half_diag) = op_core::box_center_and_half_diag(min, max);
-    let val = distance_to_radial_rays(center, center_xy, n_rays) - radius_mm;
+    let val = tiered_radial_flute_sdf(center, center_xy, n_rays, radius_mm);
     op_core::lipschitz_interval(val, half_diag, 1.0)
 }
 
@@ -434,20 +514,21 @@ impl<S, L> HygieneSkinLiner<S, L> {
         let eff_outer = self.config.effective_outer_skin_mm();
         if eff_outer > 0.0 {
             let outer_hs = (t - eff_outer) - limb_d;
-            core = smooth_min(core, outer_hs, k);
+            core = smooth_min(core, outer_hs, k.min(0.75));
         }
         if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
-            let d_lo = (self.config.inner_skin_mm + 1.4).min(t - eff_outer - 0.5);
+            let d_lo = (self.config.inner_skin_mm + 0.8).min(t - eff_outer - 0.5);
             let d_hi = t - eff_outer;
             if d_hi > d_lo {
                 let d_mid = 0.5 * (d_lo + d_hi);
                 let d_half = 0.5 * (d_hi - d_lo);
                 let radial_band = (limb_d - d_mid).abs() - d_half;
-                let ray_sdf = distance_to_radial_rays(
+                let ray_sdf = tiered_radial_flute_sdf(
                     p,
                     self.config.flush_axis_xy,
                     self.config.flush_flute_count,
-                ) - self.config.flush_flute_radius_mm;
+                    self.config.flush_flute_radius_mm,
+                );
                 // Smooth-subtract internal flush flutes after skin union so razor tips do not detach.
                 let flute_sdf = ray_sdf.max(radial_band);
                 core = smooth_max(core, -flute_sdf, 0.30);
@@ -540,11 +621,12 @@ impl<S: IntervalField, L: IntervalField> HygieneSkinLiner<S, L> {
         if eff_outer > 0.0 {
             let out_lo = (t - eff_outer) - d_hi;
             let out_hi = (t - eff_outer) - d_lo;
-            c_lo = smooth_min(c_lo, out_lo, k);
-            c_hi = smooth_min(c_hi, out_hi, k);
+            let k_out = k.min(0.75);
+            c_lo = smooth_min(c_lo, out_lo, k_out);
+            c_hi = smooth_min(c_hi, out_hi, k_out);
         }
         if self.config.flush_flute_count > 0 && eff_outer > 0.0 {
-            let d_lo_band = (self.config.inner_skin_mm + 1.4).min(t - eff_outer - 0.5);
+            let d_lo_band = (self.config.inner_skin_mm + 0.8).min(t - eff_outer - 0.5);
             let d_hi_band = t - eff_outer;
             if d_hi_band > d_lo_band {
                 let d_mid = 0.5 * (d_lo_band + d_hi_band);
@@ -1015,5 +1097,50 @@ mod tests {
         )
         .expect_err("sealed hollow shell must fail drainage check");
         assert!(matches!(err, OpError::DrainageViolation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn open_channel_with_distal_ports_and_pore_clearance_validation() {
+        let apex = Point3::new(0.0, 0.0, -160.0);
+        let open_cfg = HygieneSkinConfig::open_channel_with_distal_ports(apex, 6.0)
+            .expect("open_channel_with_distal_ports must succeed");
+        assert_eq!(open_cfg.mode, HygieneSkinMode::OpenChannel);
+        assert_eq!(open_cfg.effective_outer_skin_mm(), 0.0);
+        assert_eq!(open_cfg.drainage_ports.len(), 5);
+        for port in &open_cfg.drainage_ports {
+            assert!(
+                2.0 * port.radius_mm >= HygieneSkinConfig::MIN_HYDRAULIC_PORE_DIAMETER_MM,
+                "auto-placed port diameter {} < 2.0 mm",
+                2.0 * port.radius_mm
+            );
+        }
+
+        let mem_cfg = HygieneSkinConfig::membrane_with_distal_ports(apex, 6.0)
+            .expect("membrane_with_distal_ports must succeed");
+        assert_eq!(mem_cfg.drainage_ports.len(), 5);
+        assert!(
+            2.0 * mem_cfg.flush_flute_radius_mm >= HygieneSkinConfig::MIN_HYDRAULIC_PORE_DIAMETER_MM
+        );
+
+        // Under-sized drainage port (< 2.0 mm diameter) must fail with DrainageViolation.
+        let narrow_port = DrainagePort::new(
+            Point3::new(0.0, 0.0, -150.0),
+            Point3::new(0.0, 0.0, -172.0),
+            0.75,
+        )
+        .unwrap();
+        let err_port = open_cfg
+            .clone()
+            .with_drainage_ports(vec![narrow_port])
+            .expect_err("< 2.0 mm port diameter must fail validation");
+        assert!(matches!(err_port, OpError::DrainageViolation(_)));
+
+        // Under-sized flush flute (< 2.0 mm channel width) must fail with DrainageViolation.
+        let mut narrow_flute = mem_cfg;
+        narrow_flute.flush_flute_radius_mm = 0.75;
+        let err_flute = narrow_flute
+            .validate()
+            .expect_err("< 2.0 mm flush flute width must fail validation");
+        assert!(matches!(err_flute, OpError::DrainageViolation(_)));
     }
 }
