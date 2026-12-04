@@ -2,6 +2,7 @@
 //! procedural anatomical generators, and watertight socket/AFO shelling.
 
 pub mod annotations;
+pub mod brim;
 pub mod gait_bridge;
 pub mod metrology;
 pub mod recipe;
@@ -17,6 +18,12 @@ pub use annotations::{
     annotation_operation_id, apply_annotation_suggestion, collect_density_overrides,
     deterministic_modifier_id, remove_annotation_suggestion, suggest_action_for_annotation,
     SuggestedAdjustment, RECOMMENDED_SHIM_THICKNESSES_MM,
+};
+pub use brim::{
+    estimate_trimline_center_xy, vec3_slice_to_points, BrimDistanceField, BrimTargetTopology,
+    BrimWeightField, ComfortBrimSpec, FlexionSectorField, FlexionSectorTag, MeshBrimDistances,
+    TrimlineCurve, MAX_BRIM_DENSITY, MAX_FLARE_MM, MAX_TRANSITION_BAND_MM, MIN_BRIM_DENSITY,
+    MIN_FLARE_MM, MIN_TRANSITION_BAND_MM, TRIMLINE_HARMONICS,
 };
 pub use gait_bridge::{
     analyze_gait_mot, analyze_gait_mot_str, parse_opensim_mot, parse_opensim_mot_str,
