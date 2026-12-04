@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod brim;
 pub mod gait_bridge;
 pub mod metrology;
+pub mod patch;
 pub mod recipe;
 pub mod rectify;
 pub mod repair;
@@ -33,6 +34,11 @@ pub use metrology::{
     clipped_signed_volume_mm3, compare_scans, compare_scans_longitudinal, horn_rigid_transform,
     icp_align_scans, weighted_horn_rigid_transform, AtrophyDiffConfig, CircumferenceDeltaRow,
     LongitudinalDiffResult, ScanComparisonResult, DEFAULT_BONY_LANDMARKS,
+};
+pub use patch::{
+    extract_pressure_tolerant_patch, extract_pressure_tolerant_patch_with_feather,
+    extract_pressure_tolerant_patches, AnatomicalPatch, PatchMaskSdf, PatchSelection,
+    DEFAULT_FEATHER_BORDER_MM,
 };
 pub use recipe::{default_recipe_for_device, diff_recipes, mesh_sha256_hex, OpRecipe};
 pub use rectify::{apply_afo_posture, apply_recipe, taubin_smooth_mesh, RectificationResult};
