@@ -3425,6 +3425,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "op-orthotics"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "op-core",
+ "op-lattice",
+ "op-mfg",
+ "op-rectify",
+ "serde",
+]
+
+[[package]]
 name = "op-rectify"
 version = "0.1.0"
 dependencies = [

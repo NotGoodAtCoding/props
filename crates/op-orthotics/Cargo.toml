@@ -1,0 +1,18 @@
+[package]
+name = "op-orthotics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Open-lattice upper-limb orthotics: synthetic forearm/wrist/hand fixtures, Gothic-arch trimlines, FFF-tuned splint shells, and strap slots."
+
+[features]
+default = ["native"]
+native = ["op-lattice/native", "op-mfg/parallel"]
+
+[dependencies]
+nalgebra.workspace = true
+op-core = { path = "../op-core" }
+op-lattice = { path = "../op-lattice", default-features = false }
+op-mfg = { path = "../op-mfg", default-features = false }
+op-rectify = { path = "../op-rectify" }
+serde.workspace = true
