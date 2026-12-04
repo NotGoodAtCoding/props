@@ -3,15 +3,17 @@
 
 pub mod camera;
 pub mod heatmap;
+pub mod picking;
 pub mod pipeline;
 
+use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use eframe::egui_wgpu;
 use eframe::wgpu;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2 as EguiVec2};
-use nalgebra::Point3;
-use op_core::{OpResult, TriMesh};
+use nalgebra::{Point3, Vector3};
+use op_core::{ClinicalId, OpResult, ResolutionStatus, SymptomType, TriMesh};
 use op_rectify::SdfGrid;
 
 use crate::state::ClinicianState;
@@ -22,10 +24,31 @@ use heatmap::{
     select_primary_mesh, update_render_data_scalars, ClearanceGridKey, PartFingerprint,
     ScalarSyncKey, LARGE_MESH_GRID_THRESHOLD,
 };
+use picking::{MeshPickBvh, RaycastHit};
 use pipeline::{MeshRenderData, ViewportCallback, VIEWPORT_DEPTH_FORMAT};
 
 pub use heatmap::{build_mesh_render_data, compute_vertex_scalars, HeatmapMode};
 pub use pipeline::{init_gpu_resources, VIEWPORT_DEPTH_BUFFER_BITS};
+
+/// Outcome of a single frame's 3D viewport pointer interaction.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ViewportInteraction {
+    /// Raycast hit on the primary limb/liner BVH when `annotate_mode` is active and clicked.
+    pub dropped_pin: Option<RaycastHit>,
+    /// Existing clinical annotation clicked directly in the 3D viewport.
+    pub selected_annotation: Option<ClinicalId>,
+}
+
+/// Returns the deterministic UI color assigned to each clinical symptom category.
+pub const fn symptom_color(symptom: SymptomType) -> Color32 {
+    match symptom {
+        SymptomType::BonyPain => Color32::from_rgb(235, 64, 52),
+        SymptomType::Redness => Color32::from_rgb(255, 130, 46),
+        SymptomType::Blister => Color32::from_rgb(245, 200, 48),
+        SymptomType::Pinching => Color32::from_rgb(200, 88, 225),
+        SymptomType::Slippage => Color32::from_rgb(56, 189, 248),
+    }
+}
 
 /// Stateful 3D viewport controller owning camera, Z-clip plane, heatmap mode, exploded toggle, and GPU cache.
 pub struct ViewportState {
@@ -39,9 +62,13 @@ pub struct ViewportState {
     pub show_primary: bool,
     pub show_socket: bool,
     pub show_landmarks: bool,
+    pub show_annotations: bool,
+    pub annotate_mode: bool,
+    pub hover_preview_radius_mm: f64,
     target_format: Option<wgpu::TextureFormat>,
     primary_data: Option<Arc<MeshRenderData>>,
     socket_data: Option<Arc<MeshRenderData>>,
+    primary_bvh: Option<(PartFingerprint, Arc<MeshPickBvh>)>,
     next_geom_revision: u64,
     next_revision: u64,
     last_primary_fp: Option<PartFingerprint>,
@@ -70,9 +97,13 @@ impl ViewportState {
             show_primary: true,
             show_socket: true,
             show_landmarks: true,
+            show_annotations: true,
+            annotate_mode: false,
+            hover_preview_radius_mm: 18.0,
             target_format: None,
             primary_data: None,
             socket_data: None,
+            primary_bvh: None,
             next_geom_revision: 1,
             next_revision: 1,
             last_primary_fp: None,
@@ -193,6 +224,19 @@ impl ViewportState {
         }
 
         self.last_build_error = None;
+
+        if primary_geom_changed {
+            self.primary_bvh = match primary_mesh {
+                Some(mesh) => match MeshPickBvh::try_new(mesh) {
+                    Ok(bvh) => Some((primary_fp.clone(), Arc::new(bvh))),
+                    Err(err) => {
+                        self.last_build_error = Some(err.to_string());
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
 
         let need_primary = primary_mesh.is_some() && (primary_geom_changed || scalars_changed);
         let need_socket = state.socket_mesh.is_some() && (socket_geom_changed || scalars_changed);
@@ -373,8 +417,30 @@ impl ViewportState {
         self.last_scalar_key = Some(scalar_key);
     }
 
+    /// Raycasts `pos` inside `rect` against the active primary limb/liner BVH, accounting for
+    /// exploded view offsets and active Z-slice clipping.
+    pub fn pick_primary_at(&self, pos: Pos2, rect: Rect) -> Option<RaycastHit> {
+        if !self.show_primary {
+            return None;
+        }
+        let (_, bvh) = self.primary_bvh.as_ref()?;
+        let (origin, dir) = self.camera.unproject_ray(pos, rect)?;
+        let (p_off, _) = self.part_offsets();
+        let z_clip = self.z_clip_enabled.then_some(self.z_clip_mm);
+        bvh.cast_ray(origin, dir, p_off, z_clip, f64::from(self.camera.far_mm))
+    }
+
     /// Renders the 3D viewport toolbar, GPU/fallback canvas, colorbar legend, and landmarks.
     pub fn show(&mut self, ui: &mut egui::Ui, state: &ClinicianState) {
+        let _ = self.show_with_picking(ui, state);
+    }
+
+    /// Renders the 3D viewport and returns any pin-drop raycast hit or pin selection made this frame.
+    pub fn show_with_picking(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &ClinicianState,
+    ) -> ViewportInteraction {
         self.sync_from_state(state);
         let prev_mode = self.heatmap_mode;
         self.draw_toolbar(ui, state);
@@ -382,7 +448,7 @@ impl ViewportState {
             self.sync_from_state(state);
         }
         ui.separator();
-        self.draw_canvas(ui, state);
+        self.draw_canvas(ui, state)
     }
 
     fn draw_toolbar(&mut self, ui: &mut egui::Ui, state: &ClinicianState) {
@@ -447,6 +513,16 @@ impl ViewportState {
             if ui.checkbox(&mut self.show_landmarks, "Landmarks").changed() {
                 repaint_needed = true;
             }
+            if ui.checkbox(&mut self.show_annotations, "Pins").changed() {
+                repaint_needed = true;
+            }
+            if ui
+                .toggle_value(&mut self.annotate_mode, "Pin Symptom")
+                .on_hover_text("Click directly on the 3D limb or liner surface to drop a Pain & Redness pin")
+                .changed()
+            {
+                repaint_needed = true;
+            }
             if ui.button("Fit View").clicked() {
                 self.camera.reset_angles();
                 if let Some((bmin, bmax)) = self.current_combined_bounds() {
@@ -460,7 +536,8 @@ impl ViewportState {
         });
     }
 
-    fn draw_canvas(&mut self, ui: &mut egui::Ui, state: &ClinicianState) {
+    fn draw_canvas(&mut self, ui: &mut egui::Ui, state: &ClinicianState) -> ViewportInteraction {
+        let mut interaction = ViewportInteraction::default();
         let avail = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(
             EguiVec2::new(avail.x.max(200.0), avail.y.max(200.0)),
@@ -470,6 +547,9 @@ impl ViewportState {
         let bounds = self.current_combined_bounds();
         if self.camera.handle_egui_input(ui, &response, bounds) {
             ui.ctx().request_repaint();
+        }
+        if self.annotate_mode && response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
         let painter = ui.painter_at(rect);
@@ -483,7 +563,7 @@ impl ViewportState {
                 egui::FontId::proportional(14.0),
                 Color32::LIGHT_RED,
             );
-            return;
+            return interaction;
         }
 
         let (p_off, s_off) = self.part_offsets();
@@ -511,7 +591,18 @@ impl ViewportState {
                 egui::FontId::proportional(16.0),
                 Color32::GRAY,
             );
-            return;
+            return interaction;
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(click_pos) = response.interact_pointer_pos() {
+                if self.annotate_mode {
+                    interaction.dropped_pin = self.pick_primary_at(click_pos, rect);
+                } else if self.show_annotations {
+                    interaction.selected_annotation =
+                        self.find_clicked_annotation(click_pos, rect, state, p_off);
+                }
+            }
         }
 
         if let Some(target_format) = self.target_format {
@@ -538,7 +629,39 @@ impl ViewportState {
         if self.show_landmarks {
             self.draw_landmark_overlay(&painter, rect, state, p_off);
         }
+        if self.show_annotations {
+            self.draw_annotation_overlay(&painter, rect, state, p_off);
+        }
+        if self.annotate_mode && response.hovered() {
+            if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
+                if rect.contains(hover_pos) {
+                    if let Some(hover_hit) = self.pick_primary_at(hover_pos, rect) {
+                        let ring_color = Color32::from_rgba_unmultiplied(255, 235, 100, 210);
+                        self.draw_tangent_ring(
+                            &painter,
+                            rect,
+                            hover_hit.position_mm,
+                            hover_hit.normal,
+                            self.hover_preview_radius_mm.max(1.0),
+                            p_off,
+                            Stroke::new(1.8, ring_color),
+                        );
+                        if let Some(px) = self.camera.project_to_rect(
+                            [
+                                hover_hit.position_mm.x as f32 + p_off[0],
+                                hover_hit.position_mm.y as f32 + p_off[1],
+                                hover_hit.position_mm.z as f32 + p_off[2],
+                            ],
+                            rect,
+                        ) {
+                            painter.circle_filled(px, 4.0, ring_color);
+                        }
+                    }
+                }
+            }
+        }
         self.draw_hud_overlay(&painter, rect, state);
+        interaction
     }
 
     fn draw_headless_wireframe(
@@ -617,6 +740,173 @@ impl ViewportState {
                     Color32::from_rgb(255, 232, 128),
                 );
             }
+        }
+    }
+
+    fn find_clicked_annotation(
+        &self,
+        click_pos: Pos2,
+        rect: Rect,
+        state: &ClinicianState,
+        primary_offset: [f32; 3],
+    ) -> Option<ClinicalId> {
+        let mut best: Option<(f32, ClinicalId)> = None;
+        for ann in &state.annotations {
+            let z = ann.position_mm.z as f32;
+            if self.z_clip_enabled && z + primary_offset[2] > self.z_clip_mm {
+                continue;
+            }
+            let world = [
+                ann.position_mm.x as f32 + primary_offset[0],
+                ann.position_mm.y as f32 + primary_offset[1],
+                z + primary_offset[2],
+            ];
+            if let Some(pos) = self.camera.project_to_rect(world, rect) {
+                let d = pos.distance(click_pos);
+                if d <= 14.0 && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, ann.id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    fn draw_annotation_overlay(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        state: &ClinicianState,
+        primary_offset: [f32; 3],
+    ) {
+        for ann in &state.annotations {
+            let z = ann.position_mm.z as f32;
+            if self.z_clip_enabled && z + primary_offset[2] > self.z_clip_mm {
+                continue;
+            }
+
+            let base_color = symptom_color(ann.symptom);
+            let is_selected = state.selected_annotation_id == Some(ann.id);
+            let is_resolved = ann.status == ResolutionStatus::Resolved;
+            let color = if is_resolved {
+                Color32::from_rgba_unmultiplied(
+                    base_color.r(),
+                    base_color.g(),
+                    base_color.b(),
+                    145,
+                )
+            } else {
+                base_color
+            };
+
+            let normal = self
+                .primary_bvh
+                .as_ref()
+                .map(|(_, bvh)| bvh.nearest_surface_normal(ann.position_mm))
+                .unwrap_or_else(|| {
+                    let radial = Vector3::new(ann.position_mm.x, ann.position_mm.y, 0.0);
+                    let len = radial.norm();
+                    if len > 1e-6 {
+                        radial / len
+                    } else {
+                        Vector3::y()
+                    }
+                });
+
+            let ring_stroke = Stroke::new(if is_selected { 2.6 } else { 1.5 }, color);
+            self.draw_tangent_ring(
+                painter,
+                rect,
+                ann.position_mm,
+                normal,
+                ann.radius_mm,
+                primary_offset,
+                ring_stroke,
+            );
+
+            let world = [
+                ann.position_mm.x as f32 + primary_offset[0],
+                ann.position_mm.y as f32 + primary_offset[1],
+                z + primary_offset[2],
+            ];
+            if let Some(pos) = self.camera.project_to_rect(world, rect) {
+                let pin_radius = if is_selected { 6.0 } else { 4.5 };
+                painter.circle_filled(pos, pin_radius, color);
+                let outline = if is_selected {
+                    Stroke::new(2.0, Color32::WHITE)
+                } else if is_resolved {
+                    Stroke::new(1.5, Color32::LIGHT_GREEN)
+                } else {
+                    Stroke::new(1.2, Color32::BLACK)
+                };
+                painter.circle_stroke(pos, pin_radius + 0.8, outline);
+
+                let relief_tag = if ann.linked_modifier_id.is_some() {
+                    " [Relief]"
+                } else {
+                    ""
+                };
+                let status_tag = match ann.status {
+                    ResolutionStatus::Open => "",
+                    ResolutionStatus::Improved => " (Improved)",
+                    ResolutionStatus::Resolved => " (Resolved)",
+                };
+                painter.text(
+                    pos + EguiVec2::new(8.0, -5.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!(
+                        "{} S{}{}{}",
+                        ann.symptom.as_str(),
+                        ann.severity,
+                        relief_tag,
+                        status_tag
+                    ),
+                    egui::FontId::proportional(11.5),
+                    if is_selected { Color32::WHITE } else { color },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tangent_ring(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        center_mm: Point3<f64>,
+        normal: Vector3<f64>,
+        radius_mm: f64,
+        primary_offset: [f32; 3],
+        stroke: Stroke,
+    ) {
+        let n = if normal.norm() > 1e-6 {
+            normal.normalize()
+        } else {
+            Vector3::y()
+        };
+        let ref_axis = if n.z.abs() < 0.9 {
+            Vector3::z()
+        } else {
+            Vector3::x()
+        };
+        let u = ref_axis.cross(&n).normalize();
+        let v = n.cross(&u).normalize();
+        let lifted_center = center_mm + n * 0.35;
+
+        const SEGMENTS: usize = 28;
+        let mut prev: Option<Pos2> = None;
+        for i in 0..=SEGMENTS {
+            let theta = TAU * (i as f64) / (SEGMENTS as f64);
+            let p = lifted_center + (u * theta.cos() + v * theta.sin()) * radius_mm;
+            let world = [
+                p.x as f32 + primary_offset[0],
+                p.y as f32 + primary_offset[1],
+                p.z as f32 + primary_offset[2],
+            ];
+            let cur = self.camera.project_to_rect(world, rect);
+            if let (Some(a), Some(b)) = (prev, cur) {
+                painter.line_segment([a, b], stroke);
+            }
+            prev = cur;
         }
     }
 
@@ -836,5 +1126,75 @@ mod tests {
         }
         assert!(max_p_err < 0.05, "pressure grid error too high: {max_p_err}");
         assert!(max_c_err < 0.08, "clearance grid error too high: {max_c_err}");
+    }
+
+    #[test]
+    fn viewport_picking_and_suggest_relief_refresh_density_scalars() {
+        let mut state = ClinicianState::new();
+        state.load_sample(DeviceKind::Transtibial).unwrap();
+        state.apply_rectification().unwrap();
+
+        let mut vp = ViewportState::new();
+        vp.heatmap_mode = HeatmapMode::LatticeDensity;
+        vp.sync_from_state(&state);
+        assert!(vp.primary_bvh.is_some());
+
+        let rect_px = Rect::from_min_size(Pos2::ZERO, EguiVec2::new(800.0, 600.0));
+        let hit = vp
+            .pick_primary_at(rect_px.center(), rect_px)
+            .expect("center screen click should raycast onto TT limb");
+
+        // Exploded view shifts the primary mesh in -X, yet pick_primary_at returns the same anatomical point.
+        let rect_only = state.rectification.as_ref().unwrap().rectified_mesh.clone();
+        state.liner_mesh = Some(rect_only.clone());
+        state.socket_mesh = Some(rect_only);
+        vp.exploded_view = true;
+        vp.sync_from_state(&state);
+        let (p_off, _) = vp.part_offsets();
+        let exploded_world = [
+            hit.position_mm.x as f32 + p_off[0],
+            hit.position_mm.y as f32 + p_off[1],
+            hit.position_mm.z as f32 + p_off[2],
+        ];
+        let exploded_px = vp
+            .camera
+            .project_to_rect(exploded_world, rect_px)
+            .expect("exploded hit point should project");
+        let exploded_hit = vp
+            .pick_primary_at(exploded_px, rect_px)
+            .expect("exploded view click should pick primary BVH");
+        assert!(
+            (exploded_hit.position_mm - hit.position_mm).norm() < 0.5,
+            "expected anatomical coordinate match in exploded view, diff={}",
+            (exploded_hit.position_mm - hit.position_mm).norm()
+        );
+
+        // Suggest Relief on a pin dropped at hit.position_mm updates density scalars locally.
+        state.liner_mesh = None;
+        state.socket_mesh = None;
+        vp.exploded_view = false;
+        vp.sync_from_state(&state);
+
+        let rect_mesh = &state.rectification.as_ref().unwrap().rectified_mesh;
+        let near_idx = rect_mesh.nearest_vertex(op_core::Vec3::from_point3(hit.position_mm));
+        let density_before = vp.primary_data.as_ref().unwrap().vertices[near_idx].scalar;
+
+        let ann_id = state
+            .add_annotation(
+                hit.position_mm,
+                20.0,
+                SymptomType::BonyPain,
+                5,
+                "Pin drop test",
+            )
+            .unwrap();
+        state.suggest_relief_for_annotation(ann_id).unwrap();
+        vp.sync_from_state(&state);
+
+        let density_after = vp.primary_data.as_ref().unwrap().vertices[near_idx].scalar;
+        assert!(
+            density_after < density_before - 0.05,
+            "expected local density drop after Suggest Relief: before={density_before}, after={density_after}"
+        );
     }
 }

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use nalgebra::Point3;
-use op_core::{validate_aabb, IntervalField, OpError, OpResult, ScalarField, TriMesh};
+use op_core::{validate_aabb, DensityOverrideTerm, IntervalField, OpError, OpResult, ScalarField, TriMesh};
 use op_lattice::{
     AfoLinerConfig, AfoLinerField, AfoRigidShellConfig, AfoRigidShellField, AfoTrimConfig,
     BlendedLatticeField, ClinicalHeuristicField, ConstantWeights, HygieneSkinConfig,
@@ -112,6 +112,75 @@ pub enum JobPoll {
     Failed(String),
 }
 
+struct OverriddenDensityField {
+    base: Arc<dyn IntervalField>,
+    overrides: Vec<DensityOverrideTerm>,
+    min_density: f64,
+    max_density: f64,
+}
+
+impl OverriddenDensityField {
+    fn wrap(
+        base: Arc<dyn IntervalField>,
+        overrides: Vec<DensityOverrideTerm>,
+        min_density: f64,
+        max_density: f64,
+    ) -> Arc<dyn IntervalField> {
+        if overrides.is_empty() {
+            return base;
+        }
+        Arc::new(Self {
+            base,
+            overrides,
+            min_density,
+            max_density,
+        })
+    }
+}
+
+impl ScalarField for OverriddenDensityField {
+    #[inline]
+    fn eval(&self, p: Point3<f64>) -> f64 {
+        let base_val = self.base.eval(p);
+        if !base_val.is_finite() {
+            return base_val;
+        }
+        let mut delta = 0.0;
+        for term in &self.overrides {
+            let d = term.eval(p);
+            if !d.is_finite() {
+                return f64::NAN;
+            }
+            delta += d;
+        }
+        (base_val + delta).clamp(self.min_density, self.max_density)
+    }
+}
+
+impl IntervalField for OverriddenDensityField {
+    #[inline]
+    fn eval_interval(&self, min: Point3<f64>, max: Point3<f64>) -> (f64, f64) {
+        let (b_lo, b_hi) = self.base.eval_interval(min, max);
+        if !b_lo.is_finite() || !b_hi.is_finite() || b_lo > b_hi {
+            return (f64::NAN, f64::NAN);
+        }
+        let mut d_lo = 0.0;
+        let mut d_hi = 0.0;
+        for term in &self.overrides {
+            let (t_lo, t_hi) = term.eval_interval(min, max);
+            if !t_lo.is_finite() || !t_hi.is_finite() || t_lo > t_hi {
+                return (f64::NAN, f64::NAN);
+            }
+            d_lo += t_lo;
+            d_hi += t_hi;
+        }
+        (
+            (b_lo + d_lo).clamp(self.min_density, self.max_density),
+            (b_hi + d_hi).clamp(self.min_density, self.max_density),
+        )
+    }
+}
+
 struct PreparedFields {
     bounds_min: Point3<f64>,
     bounds_max: Point3<f64>,
@@ -187,10 +256,15 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
         let mut afo_spec = input.heuristic_config.blend_spec;
         afo_spec.min_relative_density = input.heuristic_config.min_relative_density;
         afo_spec.max_relative_density = input.heuristic_config.max_relative_density;
-        let gyroid_weights: Arc<dyn TopologyWeightField> =
+        let weights: Arc<dyn TopologyWeightField> =
             Arc::new(ConstantWeights::pure(TopologyKind::Gyroid));
-        let afo_density: Arc<dyn IntervalField> = Arc::new(heuristic.density_field().clone());
-        let afo_lattice = BlendedLatticeField::new(afo_spec, gyroid_weights, afo_density)?;
+        let afo_density = OverriddenDensityField::wrap(
+            Arc::new(heuristic.density_field().clone()),
+            input.density_overrides.clone(),
+            afo_spec.min_relative_density,
+            afo_spec.max_relative_density,
+        );
+        let afo_lattice = BlendedLatticeField::new(afo_spec, weights, afo_density)?;
 
         let max_skin = (0.42 * (input.liner_thickness_mm - 0.6)).max(0.4);
         let base_skin = if is_preview {
@@ -279,7 +353,24 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             spec.min_relative_density = plan.config.min_relative_density;
             spec.max_relative_density = plan.config.max_relative_density;
             let weights: Arc<dyn TopologyWeightField> = Arc::new(plan.weights_field().clone());
-            let density: Arc<dyn IntervalField> = Arc::new(plan.density_field().clone());
+            let extra_overrides: Vec<DensityOverrideTerm> = if plan.density_overrides()
+                == input.density_overrides.as_slice()
+            {
+                Vec::new()
+            } else {
+                input
+                    .density_overrides
+                    .iter()
+                    .filter(|t| !plan.density_overrides().contains(t))
+                    .copied()
+                    .collect()
+            };
+            let density = OverriddenDensityField::wrap(
+                Arc::new(plan.density_field().clone()),
+                extra_overrides,
+                spec.min_relative_density,
+                spec.max_relative_density,
+            );
             BlendedLatticeField::new(spec, weights, density)?
         } else {
             let heuristic = ClinicalHeuristicField::new(
@@ -290,7 +381,12 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             spec.min_relative_density = input.heuristic_config.min_relative_density;
             spec.max_relative_density = input.heuristic_config.max_relative_density;
             let weights: Arc<dyn TopologyWeightField> = Arc::new(heuristic.weights_field().clone());
-            let density: Arc<dyn IntervalField> = Arc::new(heuristic.density_field().clone());
+            let density = OverriddenDensityField::wrap(
+                Arc::new(heuristic.density_field().clone()),
+                input.density_overrides.clone(),
+                spec.min_relative_density,
+                spec.max_relative_density,
+            );
             BlendedLatticeField::new(spec, weights, density)?
         }
         #[cfg(target_arch = "wasm32")]
@@ -303,7 +399,12 @@ fn prepare_fields(input: &LatticeJobInput, is_preview: bool) -> OpResult<Prepare
             spec.min_relative_density = input.heuristic_config.min_relative_density;
             spec.max_relative_density = input.heuristic_config.max_relative_density;
             let weights: Arc<dyn TopologyWeightField> = Arc::new(heuristic.weights_field().clone());
-            let density: Arc<dyn IntervalField> = Arc::new(heuristic.density_field().clone());
+            let density = OverriddenDensityField::wrap(
+                Arc::new(heuristic.density_field().clone()),
+                input.density_overrides.clone(),
+                spec.min_relative_density,
+                spec.max_relative_density,
+            );
             BlendedLatticeField::new(spec, weights, density)?
         }
     };
@@ -942,6 +1043,7 @@ pub mod native_fea {
             blend_spec: input.blend_spec,
             min_relative_density: input.blend_spec.min_relative_density,
             max_relative_density: input.blend_spec.max_relative_density,
+            density_overrides: input.density_overrides.clone(),
             verify_volume_swing: false,
             ..OptimizerConfig::default()
         };

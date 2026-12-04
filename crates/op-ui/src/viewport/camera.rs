@@ -168,6 +168,51 @@ impl OrbitCamera {
         rect.contains(pos).then_some(pos)
     }
 
+    /// Unprojects a viewport logical pixel coordinate into a world-space ray `(origin_mm, unit_dir)`.
+    ///
+    /// Returns `None` when `rect` is degenerate, `pos` lies outside `rect`, or the projection
+    /// matrix is non-invertible.
+    pub fn unproject_ray(
+        &self,
+        pos: egui::Pos2,
+        rect: egui::Rect,
+    ) -> Option<(Point3<f64>, Vector3<f64>)> {
+        if rect.width() <= 1.0
+            || rect.height() <= 1.0
+            || !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || !rect.contains(pos)
+        {
+            return None;
+        }
+        let aspect = rect.width() / rect.height();
+        let vp = (self.proj_matrix(aspect) * self.view_matrix()).cast::<f64>();
+        let inv_vp = vp.try_inverse()?;
+
+        let ndc_x = ((f64::from(pos.x) - f64::from(rect.left())) / f64::from(rect.width())) * 2.0
+            - 1.0;
+        let ndc_y = 1.0
+            - ((f64::from(pos.y) - f64::from(rect.top())) / f64::from(rect.height())) * 2.0;
+
+        let p_far_h = inv_vp * Vector4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if !p_far_h.w.is_finite() || p_far_h.w.abs() <= 1e-12 {
+            return None;
+        }
+        let p_far = Point3::new(
+            p_far_h.x / p_far_h.w,
+            p_far_h.y / p_far_h.w,
+            p_far_h.z / p_far_h.w,
+        );
+        let eye = self.eye_position();
+        let origin = Point3::new(f64::from(eye.x), f64::from(eye.y), f64::from(eye.z));
+        let delta = p_far - origin;
+        let norm = delta.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return None;
+        }
+        Some((origin, delta / norm))
+    }
+
     /// Applies egui orbit/pan/zoom/reset interactions on `response`; returns `true` if updated.
     pub fn handle_egui_input(
         &mut self,
@@ -267,5 +312,56 @@ mod tests {
         assert!(cam.distance_mm >= OrbitCamera::MIN_DISTANCE_MM);
         cam.zoom(-100_000.0);
         assert!(cam.distance_mm <= OrbitCamera::MAX_DISTANCE_MM);
+    }
+
+    #[test]
+    fn unproject_ray_round_trips_projected_world_points_and_rejects_invalid_rects() {
+        let mut cam = OrbitCamera::default();
+        cam.fit_to_bounds([-55.0, -60.0, 0.0], [55.0, 60.0, 180.0]);
+        let rect = egui::Rect::from_min_size(egui::pos2(120.0, 40.0), egui::vec2(800.0, 600.0));
+
+        // Center pixel ray must pass through cam.target.
+        let (c_origin, c_dir) = cam
+            .unproject_ray(rect.center(), rect)
+            .expect("center pixel ray");
+        assert!((c_dir.norm() - 1.0).abs() < 1e-9);
+        let target_f64 = Point3::new(
+            f64::from(cam.target.x),
+            f64::from(cam.target.y),
+            f64::from(cam.target.z),
+        );
+        let t_target = (target_f64 - c_origin).dot(&c_dir);
+        assert!(t_target > 0.0);
+        let closest_target = c_origin + c_dir * t_target;
+        assert!((closest_target - target_f64).norm() < 1e-2);
+
+        // Any projected world point must lie within < 1e-2 mm of its unprojected ray.
+        for world in [
+            [25.0_f32, 40.0, 120.0],
+            [-30.0, -15.0, 50.0],
+            [12.0, 48.0, 95.0],
+        ] {
+            let px = cam
+                .project_to_rect(world, rect)
+                .expect("point should project inside viewport");
+            let (origin, dir) = cam.unproject_ray(px, rect).expect("ray should unproject");
+            let w64 = Point3::new(f64::from(world[0]), f64::from(world[1]), f64::from(world[2]));
+            let t = (w64 - origin).dot(&dir);
+            assert!(t > 0.0);
+            let perp = (origin + dir * t - w64).norm();
+            assert!(
+                perp < 5e-3,
+                "expected ray to pass through {world:?}, got perp error {perp}"
+            );
+        }
+
+        // Out-of-rect and degenerate rects must return None.
+        assert!(cam.unproject_ray(egui::pos2(10.0, 10.0), rect).is_none());
+        assert!(cam
+            .unproject_ray(
+                egui::pos2(0.5, 0.5),
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, 1.0))
+            )
+            .is_none());
     }
 }

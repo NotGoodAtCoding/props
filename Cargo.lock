@@ -3470,6 +3470,7 @@ dependencies = [
  "op-mfg",
  "op-rectify",
  "op-rve",
+ "parry3d",
  "rfd",
  "serde",
  "serde_json",

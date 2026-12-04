@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use egui::Color32;
 use nalgebra::Point3;
-use op_core::{OpResult, ScalarField, TriMesh, Vec3};
+use op_core::{DensityOverrideTerm, OpResult, ScalarField, TriMesh, Vec3};
 use op_lattice::ClinicalHeuristicField;
-use op_rectify::{CoupledSdfs, SdfGrid};
+use op_rectify::{collect_density_overrides, CoupledSdfs, SdfGrid};
 
 use crate::state::ClinicianState;
 use super::pipeline::{MeshRenderData, MeshVertex};
@@ -145,6 +145,7 @@ pub(crate) struct ScalarSyncKey {
     landmarks_hash: u64,
     bony_relief_bits: u64,
     volume_swing_bits: u64,
+    density_overrides_hash: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +306,33 @@ pub(crate) fn select_primary_mesh(state: &ClinicianState) -> (u8, Option<&TriMes
     }
 }
 
+fn density_overrides_hash(state: &ClinicianState) -> u64 {
+    let Ok(overrides) = collect_density_overrides(&state.annotations) else {
+        return state.annotations_revision ^ 0xdead_beef;
+    };
+    let mut h = (overrides.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for t in &overrides {
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ t.center_mm.x.to_bits();
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ t.center_mm.y.to_bits();
+        h = h.wrapping_mul(0xd6e8_feb8_6659_fd93) ^ t.center_mm.z.to_bits();
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ t.radius_mm.to_bits();
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ t.density_delta.to_bits();
+    }
+    h
+}
+
+#[inline]
+fn eval_override_delta(overrides: &[DensityOverrideTerm], p: Point3<f64>) -> f64 {
+    let mut delta = 0.0;
+    for t in overrides {
+        let d = t.eval(p);
+        if d.is_finite() {
+            delta += d;
+        }
+    }
+    delta
+}
+
 pub(crate) fn compute_scalar_sync_key(state: &ClinicianState, mode: HeatmapMode) -> ScalarSyncKey {
     #[cfg(not(target_arch = "wasm32"))]
     let has_fea_plan = state.fea_plan.is_some();
@@ -323,6 +351,8 @@ pub(crate) fn compute_scalar_sync_key(state: &ClinicianState, mode: HeatmapMode)
         .unwrap_or((0, 0));
 
     let uses_heuristic = mode != HeatmapMode::SocketLinerClearance && !has_fea_plan;
+    let uses_density_overrides =
+        matches!(mode, HeatmapMode::LatticeDensity | HeatmapMode::AirflowPorosity);
 
     ScalarSyncKey {
         heatmap_mode: mode,
@@ -344,6 +374,11 @@ pub(crate) fn compute_scalar_sync_key(state: &ClinicianState, mode: HeatmapMode)
         },
         volume_swing_bits: if uses_heuristic {
             state.params.volume_swing_accommodation.to_bits()
+        } else {
+            0
+        },
+        density_overrides_hash: if uses_density_overrides {
+            density_overrides_hash(state)
         } else {
             0
         },
@@ -378,22 +413,40 @@ pub(crate) fn build_scalar_grid_for_bounds(
         HeatmapMode::HeuristicPressure
         | HeatmapMode::LatticeDensity
         | HeatmapMode::AirflowPorosity => {
+            let overrides = collect_density_overrides(&state.annotations)?;
+
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(ref plan) = state.fea_plan {
                 let min_d = plan.config.min_relative_density;
-                let span_d = (plan.config.max_relative_density - min_d).max(1e-6);
+                let max_d = plan.config.max_relative_density;
+                let span_d = (max_d - min_d).max(1e-6);
                 let p_norm_ref = plan.baseline_peak_pressure_mpa.max(1e-6);
                 let p_field = plan.pressure_field();
                 let d_field = plan.density_field();
+                let extra_overrides: Vec<DensityOverrideTerm> = if plan.density_overrides()
+                    == overrides.as_slice()
+                {
+                    Vec::new()
+                } else {
+                    overrides
+                        .iter()
+                        .filter(|t| !plan.density_overrides().contains(t))
+                        .copied()
+                        .collect()
+                };
                 let grid = ScalarGrid3D::sample(bmin, bmax, SCALAR_GRID_PITCH_MM, |p| match mode {
                     HeatmapMode::HeuristicPressure => {
                         (p_field.eval(p) / p_norm_ref).clamp(0.0, 1.0)
                     }
                     HeatmapMode::LatticeDensity => {
-                        ((d_field.eval(p) - min_d) / span_d).clamp(0.0, 1.0)
+                        let d = (d_field.eval(p) + eval_override_delta(&extra_overrides, p))
+                            .clamp(min_d, max_d);
+                        ((d - min_d) / span_d).clamp(0.0, 1.0)
                     }
                     HeatmapMode::AirflowPorosity => {
-                        let norm_d = ((d_field.eval(p) - min_d) / span_d).clamp(0.0, 1.0);
+                        let d = (d_field.eval(p) + eval_override_delta(&extra_overrides, p))
+                            .clamp(min_d, max_d);
+                        let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                         1.0 - norm_d
                     }
                     HeatmapMode::SocketLinerClearance => unreachable!(),
@@ -405,14 +458,19 @@ pub(crate) fn build_scalar_grid_for_bounds(
             let cfg = state.params.to_heuristic_config()?;
             let heuristic = ClinicalHeuristicField::new(landmarks, cfg.clone())?;
             let min_d = cfg.min_relative_density;
-            let span_d = (cfg.max_relative_density - cfg.min_relative_density).max(1e-6);
+            let max_d = cfg.max_relative_density;
+            let span_d = (max_d - min_d).max(1e-6);
             let grid = ScalarGrid3D::sample(bmin, bmax, SCALAR_GRID_PITCH_MM, |p| match mode {
                 HeatmapMode::HeuristicPressure => heuristic.eval_pressure(p).clamp(0.0, 1.0),
                 HeatmapMode::LatticeDensity => {
-                    ((heuristic.eval_density(p) - min_d) / span_d).clamp(0.0, 1.0)
+                    let d = (heuristic.eval_density(p) + eval_override_delta(&overrides, p))
+                        .clamp(min_d, max_d);
+                    ((d - min_d) / span_d).clamp(0.0, 1.0)
                 }
                 HeatmapMode::AirflowPorosity => {
-                    let norm_d = ((heuristic.eval_density(p) - min_d) / span_d).clamp(0.0, 1.0);
+                    let d = (heuristic.eval_density(p) + eval_override_delta(&overrides, p))
+                        .clamp(min_d, max_d);
+                    let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                     1.0 - norm_d
                 }
                 HeatmapMode::SocketLinerClearance => unreachable!(),
@@ -518,13 +576,27 @@ pub fn compute_vertex_scalars(
         HeatmapMode::HeuristicPressure
         | HeatmapMode::LatticeDensity
         | HeatmapMode::AirflowPorosity => {
+            let overrides = collect_density_overrides(&state.annotations)?;
+
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(ref plan) = state.fea_plan {
                 let min_d = plan.config.min_relative_density;
-                let span_d = (plan.config.max_relative_density - min_d).max(1e-6);
+                let max_d = plan.config.max_relative_density;
+                let span_d = (max_d - min_d).max(1e-6);
                 let p_norm_ref = plan.baseline_peak_pressure_mpa.max(1e-6);
                 let p_field = plan.pressure_field();
                 let d_field = plan.density_field();
+                let extra_overrides: Vec<DensityOverrideTerm> = if plan.density_overrides()
+                    == overrides.as_slice()
+                {
+                    Vec::new()
+                } else {
+                    overrides
+                        .iter()
+                        .filter(|t| !plan.density_overrides().contains(t))
+                        .copied()
+                        .collect()
+                };
                 let scalars = mesh
                     .vertices
                     .iter()
@@ -535,11 +607,15 @@ pub fn compute_vertex_scalars(
                                 (p_field.eval(p) / p_norm_ref).clamp(0.0, 1.0) as f32
                             }
                             HeatmapMode::LatticeDensity => {
-                                let d = d_field.eval(p);
+                                let d = (d_field.eval(p)
+                                    + eval_override_delta(&extra_overrides, p))
+                                .clamp(min_d, max_d);
                                 ((d - min_d) / span_d).clamp(0.0, 1.0) as f32
                             }
                             HeatmapMode::AirflowPorosity => {
-                                let d = d_field.eval(p);
+                                let d = (d_field.eval(p)
+                                    + eval_override_delta(&extra_overrides, p))
+                                .clamp(min_d, max_d);
                                 let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                                 (1.0 - norm_d) as f32
                             }
@@ -554,7 +630,8 @@ pub fn compute_vertex_scalars(
             let cfg = state.params.to_heuristic_config()?;
             let heuristic = ClinicalHeuristicField::new(landmarks, cfg.clone())?;
             let min_d = cfg.min_relative_density;
-            let span_d = (cfg.max_relative_density - cfg.min_relative_density).max(1e-6);
+            let max_d = cfg.max_relative_density;
+            let span_d = (max_d - min_d).max(1e-6);
 
             let scalars = mesh
                 .vertices
@@ -566,11 +643,13 @@ pub fn compute_vertex_scalars(
                             heuristic.eval_pressure(p).clamp(0.0, 1.0) as f32
                         }
                         HeatmapMode::LatticeDensity => {
-                            let d = heuristic.eval_density(p);
+                            let d = (heuristic.eval_density(p) + eval_override_delta(&overrides, p))
+                                .clamp(min_d, max_d);
                             ((d - min_d) / span_d).clamp(0.0, 1.0) as f32
                         }
                         HeatmapMode::AirflowPorosity => {
-                            let d = heuristic.eval_density(p);
+                            let d = (heuristic.eval_density(p) + eval_override_delta(&overrides, p))
+                                .clamp(min_d, max_d);
                             let norm_d = ((d - min_d) / span_d).clamp(0.0, 1.0);
                             (1.0 - norm_d) as f32
                         }

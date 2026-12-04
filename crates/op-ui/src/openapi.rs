@@ -2,14 +2,15 @@
 //! clinician wizard state, FFF DFM reports, and dual-part `.3mf` profiles.
 
 use op_core::{
-    EdgeTopology, KeywaySpec, LinerSocketInterface, Megapascals, Millimeters, Newtons,
-    RetentionBrimSpec, SliceSummary, TriMesh, Vec3,
+    ClinicalAnnotation, ClinicalId, DensityOverrideTerm, EdgeTopology, FitHistoryEntry,
+    KeywaySpec, LinerSocketInterface, Megapascals, Millimeters, Newtons, ResolutionStatus,
+    RetentionBrimSpec, SliceSummary, SymptomType, TriMesh, Vec3,
 };
 use op_mfg::{
     CarverCamResult, DfmReport, FffDfmConfig, LinerMaterialProfile, LintReport, PartRole,
     PrintProfileMetadata, SeamPosition, SlicerTarget, SocketMaterialProfile,
 };
-use op_rectify::{OpRecipe, RepairReport, ScanQaReport};
+use op_rectify::{OpRecipe, RepairReport, ScanQaReport, SuggestedAdjustment};
 use utoipa::OpenApi;
 
 use crate::project_io::{ProjectManifest, ProjectSnapshot};
@@ -30,6 +31,13 @@ use crate::state::{
         AdvancedParams,
         ClinicalParams,
         FeaOptimizationSummary,
+        ClinicalId,
+        SymptomType,
+        ResolutionStatus,
+        ClinicalAnnotation,
+        FitHistoryEntry,
+        DensityOverrideTerm,
+        SuggestedAdjustment,
         LinerSocketInterface,
         KeywaySpec,
         RetentionBrimSpec,
@@ -82,6 +90,13 @@ mod tests {
             "ProjectManifest",
             "ProjectSnapshot",
             "ClinicalParams",
+            "ClinicalId",
+            "SymptomType",
+            "ResolutionStatus",
+            "ClinicalAnnotation",
+            "FitHistoryEntry",
+            "DensityOverrideTerm",
+            "SuggestedAdjustment",
             "LinerSocketInterface",
             "FffDfmConfig",
             "DfmReport",
