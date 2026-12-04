@@ -3,15 +3,18 @@ name = "op-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Headless CLI for O&P scan QA, parametric rectification, shelling, .3mf/carver CAM, ICP scan comparison, and gait sizing."
+description = "Headless CLI for O&P scan QA, parametric rectification, shelling, .3mf/carver CAM, ICP scan comparison, gait sizing, hygiene validation, snap-in shims, and upper-limb splints."
 
 [[bin]]
 name = "op-cli"
 path = "src/main.rs"
 
 [dependencies]
+nalgebra.workspace = true
 op-core = { path = "../op-core" }
-op-mfg = { path = "../op-mfg" }
-op-rectify = { path = "../op-rectify", default-features = false }
+op-lattice = { path = "../op-lattice" }
+op-mfg = { path = "../op-mfg", features = ["parallel"] }
+op-orthotics = { path = "../op-orthotics" }
+op-rectify = { path = "../op-rectify" }
 serde.workspace = true
 serde_json.workspace = true
