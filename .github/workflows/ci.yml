@@ -65,7 +65,7 @@ jobs:
 
       - name: Check dual-target crates on wasm32-unknown-unknown (--no-default-features)
         run: |
-          cargo check -p op-core -p op-rectify -p op-lattice -p op-mfg -p op-ui -p op-core-wasm --target wasm32-unknown-unknown --no-default-features
+          cargo check -p op-core -p op-rectify -p op-lattice -p op-mfg -p op-orthotics -p op-ui -p op-core-wasm --target wasm32-unknown-unknown --no-default-features
 
       - name: Check feature-gated WASM crate variants (op-rve, op-rectify sdf, op-ui WebGL2)
         run: |

@@ -63,8 +63,21 @@ def run_wasm_opt(wasm_path: Path) -> bool:
         return False
 
     tmp_path = wasm_path.with_suffix(".opt.wasm")
-    # Try modern bulk-memory/sign-ext feature flags first, then plain -Oz.
+    # Try modern bulk-memory/sign-ext/multivalue feature flags first, then without multivalue, then plain -Oz.
     attempts = [
+        [
+            wasm_opt,
+            "-Oz",
+            "--enable-bulk-memory",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-mutable-globals",
+            "--enable-reference-types",
+            "--enable-multivalue",
+            str(wasm_path),
+            "-o",
+            str(tmp_path),
+        ],
         [
             wasm_opt,
             "-Oz",
@@ -137,7 +150,8 @@ def main(argv: list[str] | None = None) -> None:
         "--manifest-path",
         str(CRATE_DIR / "Cargo.toml"),
         "--lib",
-        "--release",
+        "--profile",
+        "wasm-release",
         "--target",
         "wasm32-unknown-unknown",
         "--crate-type",
@@ -148,7 +162,9 @@ def main(argv: list[str] | None = None) -> None:
 
     subprocess.run(build_cmd, check=True)
 
-    wasm_artifact = target_dir / "wasm32-unknown-unknown" / "release" / "op_ui.wasm"
+    wasm_artifact = (
+        target_dir / "wasm32-unknown-unknown" / "wasm-release" / "op_ui.wasm"
+    )
     if not wasm_artifact.exists():
         raise SystemExit(f"Expected compiled WASM artifact at {wasm_artifact}")
 
@@ -161,6 +177,8 @@ def main(argv: list[str] | None = None) -> None:
             wasm_bindgen,
             "--target",
             "web",
+            "--remove-name-section",
+            "--remove-producers-section",
             "--out-dir",
             str(PKG_DIR),
             str(wasm_artifact),
