@@ -1931,38 +1931,29 @@ pub fn validate_sdf_flushability<F: IntervalField + ?Sized, S: IntervalField + ?
             min_diam = config.min_hydraulic_pore_mm;
             let mut probe_d = config.min_hydraulic_pore_mm + h;
             let mut prev_core_sq = req_core_sq;
-            let mut candidates = Vec::new();
             while probe_d <= 8.0 {
                 let (c_sq, d_sq) = pore_diameter_to_thresholds(probe_d, h);
                 if c_sq != prev_core_sq {
                     prev_core_sq = c_sq;
-                    candidates.push((c_sq, d_sq));
+                    let ev = evaluate_opening(
+                        &grid,
+                        &solid_edt,
+                        &mut dilate_buf,
+                        interior_void_voxels,
+                        c_sq,
+                        d_sq,
+                        config.max_isolated_speck_voxels,
+                        true,
+                    );
+                    if ev.isolated_core_voxels <= config.max_isolated_speck_voxels
+                        && ev.flushable_void_fraction >= config.min_flushable_void_fraction
+                    {
+                        min_diam = min_diam.max(diameter_from_core_sq(c_sq, h));
+                    } else {
+                        break;
+                    }
                 }
                 probe_d += h;
-            }
-            let mut lo = 0usize;
-            let mut hi = candidates.len();
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let (c_sq, d_sq) = candidates[mid];
-                let ev = evaluate_opening(
-                    &grid,
-                    &solid_edt,
-                    &mut dilate_buf,
-                    interior_void_voxels,
-                    c_sq,
-                    d_sq,
-                    config.max_isolated_speck_voxels,
-                    true,
-                );
-                if ev.isolated_core_voxels <= config.max_isolated_speck_voxels
-                    && ev.flushable_void_fraction >= config.min_flushable_void_fraction
-                {
-                    min_diam = min_diam.max(diameter_from_core_sq(c_sq, h));
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
             }
         } else {
             let mut probe_d = h;
